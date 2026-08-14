@@ -1,0 +1,63 @@
+{
+  "generated_at": "2026-08-14 19:22:58.799",
+  "log": "E:\\TencentDATA\\xwechat_files\\wxid_syfdmcrg35se22_e197\\msg\\file\\2026-08\\signal-data-service (1).log",
+  "logs": [
+    "E:\\TencentDATA\\xwechat_files\\wxid_syfdmcrg35se22_e197\\msg\\file\\2026-08\\signal-data-service (1).log"
+  ],
+  "map": "E:\\Desktop\\workspace\\resource\\map\\gz\\0923483.map",
+  "station_prefix": "0923483",
+  "code_map_source": "postgresql://postgres@10.0.1.187:5432/teee_signal_dc/public.t_signal_code_map+public.t_tdcs_signal_code_map",
+  "stations": {
+    "092348308": {
+      "station_name": "江村机务折返点",
+      "first_time": "2026-08-10 19:08:30.843",
+      "last_time": "2026-08-10 21:57:55.732",
+      "frames": 10166,
+      "unique_snapshots": 1060,
+      "routes": 61,
+      "actual_routes": 51,
+      "candidate_routes": 10,
+      "unresolved_routes": 0
+    },
+    "092348310": {
+      "station_name": "江村南机务段",
+      "first_time": "2026-08-10 19:08:31.219",
+      "last_time": "2026-08-10 21:57:55.177",
+      "frames": 10165,
+      "unique_snapshots": 98,
+      "routes": 10,
+      "actual_routes": 8,
+      "candidate_routes": 2,
+      "unresolved_routes": 0
+    }
+  },
+  "definitions": {
+    "signal": {
+      "3": "开放",
+      "4": "关闭"
+    },
+    "switch": {
+      "2": "定位",
+      "3": "反位",
+      "4": "转换中/四开"
+    },
+    "track": {
+      "0": "空闲/常态",
+      "1": "占用",
+      "2": "锁闭且空闲"
+    },
+    "route_kind": "实际走行进路=候选路径获得后续轨道占用序列支持；候选进路=只有开放信号与拓扑/道岔条件支持",
+    "route_grouping": "同批信号必须拓扑连续且满足终端侧先开放、始端侧先关闭；每批仅保留最外侧始端的主进路记录",
+    "track_boundary_rule": "开放信号前方进路的首段和末段允许占用，不因首末段红光带否定开放信号或截断进路",
+    "limitation": "日志未提供按钮命令、进路号，且本样本未出现轨道值2的锁闭事件；分批使用信号生命周期+拓扑+道岔推断，轨道占用只做走行验证；帧CRC仅保留未校验。"
+  },
+  "totals": {
+    "signal_events": 417,
+    "switch_events": 310,
+    "track_events": 735,
+    "routes": 71,
+    "route_elements": 1127,
+    "anomalies": 4,
+    "duplicate_input_frames": 0
+  }
+}

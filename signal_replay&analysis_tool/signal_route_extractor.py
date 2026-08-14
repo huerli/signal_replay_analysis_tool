@@ -1,0 +1,1487 @@
+#!/usr/bin/env python3
+"""
+从 signal-data-service 或 signal-forward-server TDCS 日志、码位表和
+铁路平面图 .map 中提取信号/道岔/轨道电路状态变化，并推断进路。
+
+只使用 Python 标准库。PostgreSQL 密码从 --pg-password 或环境变量
+SIGNAL_PG_PASSWORD 读取，不会写入输出文件。
+
+示例：
+  python signal_route_extractor.py \
+    --log "signal-data-service (1).log" \
+    --map "0923483.map" \
+    --station-code 092348308 \
+    --pg-host 10.0.1.187 --pg-db teee_signal_dc --pg-user postgres \
+    --output-dir signal_route_output
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import csv
+import getpass
+import hashlib
+import heapq
+import hmac
+import json
+import os
+import re
+import socket
+import sqlite3
+import struct
+import sys
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Iterable, Optional
+
+
+LOG_RE = re.compile(
+    r"^(?P<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}).*?"
+    r"replayYDSignal stationCode:\s*(?P<station>\d+)\s*,\s*hex:\s*(?P<hex>[0-9a-fA-F ]+)"
+)
+STATION_RE = re.compile(r"replayYDSignal stationCode:\s*(\d+)")
+TDCS_CACHE_RE = re.compile(
+    r"^(?P<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}).*?"
+    r"update cache\.\s*staCode:\s*(?P<station>\d+)\s*,\s*"
+    r"lightValueMap:\s*(?P<lights>\{.*?\})\s*,\s*"
+    r"switchValueMap:\s*(?P<switches>\{.*?\})\s*,\s*"
+    r"railValueMap:\s*(?P<rails>\{.*?\})(?:\s*,\s*switchOccupyMap:|\s*$)"
+)
+TDCS_STATION_RE = re.compile(r"update cache\.\s*staCode:\s*(\d+)")
+SAFE_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+SIGNAL_LABEL = {3: "开放", 4: "关闭"}
+SWITCH_LABEL = {2: "定位", 3: "反位", 4: "转换中/四开"}
+TRACK_LABEL = {0: "空闲/常态", 1: "占用", 2: "锁闭且空闲"}
+
+
+def iso(dt: Optional[datetime]) -> str:
+    return dt.isoformat(sep=" ", timespec="milliseconds") if dt else ""
+
+
+def split_csv(value: Any) -> list[str]:
+    if value is None:
+        return []
+    return [x.strip() for x in str(value).split(",") if x.strip()]
+
+
+def parse_time(value: str) -> datetime:
+    return datetime.strptime(value, "%Y-%m-%d %H:%M:%S.%f")
+
+
+def parse_java_value_map(value: str) -> dict[str, int]:
+    """Parse Java Map.toString() output used by TDCS cache log records."""
+    text = value.strip()
+    if text.startswith("{") and text.endswith("}"):
+        text = text[1:-1]
+    if not text.strip():
+        return {}
+    result: dict[str, int] = {}
+    for item in text.split(", "):
+        if "=" not in item:
+            continue
+        name, raw_value = item.rsplit("=", 1)
+        try:
+            result[name.strip()] = int(raw_value.strip())
+        except ValueError:
+            continue
+    return result
+
+
+def normalize_tdcs_signal_value(value: int) -> int:
+    """Normalize TDCS aspects to the analyzer's open(3)/closed(4) states.
+
+    TDCS uses 1 for a red aspect, 2 for a permissive green/white aspect,
+    and the shunting indications already use 3/4 for white/blue.
+    """
+    if value in (2, 3):
+        return 3
+    if value in (1, 4):
+        return 4
+    return value
+
+
+def write_csv(path: Path, rows: list[dict[str, Any]], fields: list[str]) -> None:
+    with path.open("w", encoding="utf-8-sig", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({k: row.get(k, "") for k in fields})
+
+
+class PgError(RuntimeError):
+    pass
+
+
+class SimplePostgres:
+    """够用的 PostgreSQL v3 简单查询客户端，支持 SCRAM/MD5/明文认证。"""
+
+    def __init__(self, host: str, port: int, database: str, user: str, password: str,
+                 timeout: float = 10.0):
+        self.host, self.port = host, port
+        self.database, self.user, self.password = database, user, password
+        self.timeout = timeout
+        self.sock: Optional[socket.socket] = None
+
+    def _recv_exact(self, count: int) -> bytes:
+        assert self.sock is not None
+        chunks: list[bytes] = []
+        left = count
+        while left:
+            part = self.sock.recv(left)
+            if not part:
+                raise PgError("PostgreSQL 连接意外关闭")
+            chunks.append(part)
+            left -= len(part)
+        return b"".join(chunks)
+
+    def _message(self) -> tuple[bytes, bytes]:
+        kind = self._recv_exact(1)
+        size = struct.unpack("!I", self._recv_exact(4))[0]
+        return kind, self._recv_exact(size - 4)
+
+    def _send(self, kind: bytes, body: bytes) -> None:
+        assert self.sock is not None
+        self.sock.sendall(kind + struct.pack("!I", len(body) + 4) + body)
+
+    @staticmethod
+    def _error(body: bytes) -> str:
+        parts = body.rstrip(b"\0").split(b"\0")
+        return "; ".join(p[1:].decode("utf-8", "replace") for p in parts if len(p) > 1)
+
+    def connect(self) -> None:
+        self.sock = socket.create_connection((self.host, self.port), self.timeout)
+        params = (
+            b"user\0" + self.user.encode() + b"\0database\0" + self.database.encode()
+            + b"\0client_encoding\0UTF8\0application_name\0signal_route_extractor\0\0"
+        )
+        self.sock.sendall(struct.pack("!II", len(params) + 8, 196608) + params)
+        scram: dict[str, Any] = {}
+        while True:
+            kind, body = self._message()
+            if kind == b"R":
+                auth = struct.unpack("!I", body[:4])[0]
+                if auth == 0:
+                    continue
+                if auth == 3:
+                    self._send(b"p", self.password.encode() + b"\0")
+                elif auth == 5:
+                    salt = body[4:8]
+                    inner = hashlib.md5((self.password + self.user).encode()).hexdigest().encode()
+                    digest = hashlib.md5(inner + salt).hexdigest().encode()
+                    self._send(b"p", b"md5" + digest + b"\0")
+                elif auth == 10:
+                    mechanisms = body[4:].rstrip(b"\0").split(b"\0")
+                    if b"SCRAM-SHA-256" not in mechanisms:
+                        raise PgError("服务器未提供 SCRAM-SHA-256 认证")
+                    nonce = base64.b64encode(os.urandom(18)).decode()
+                    bare = f"n={self.user.replace('=', '=3D').replace(',', '=2C')},r={nonce}"
+                    first = "n,," + bare
+                    scram.update(nonce=nonce, bare=bare, first=first)
+                    payload = b"SCRAM-SHA-256\0" + struct.pack("!I", len(first)) + first.encode()
+                    self._send(b"p", payload)
+                elif auth == 11:
+                    server_first = body[4:].decode()
+                    attrs = dict(x.split("=", 1) for x in server_first.split(","))
+                    if not attrs.get("r", "").startswith(scram["nonce"]):
+                        raise PgError("SCRAM 服务端 nonce 校验失败")
+                    salt = base64.b64decode(attrs["s"])
+                    iterations = int(attrs["i"])
+                    final_no_proof = f"c=biws,r={attrs['r']}"
+                    auth_message = f"{scram['bare']},{server_first},{final_no_proof}"
+                    salted = hashlib.pbkdf2_hmac("sha256", self.password.encode(), salt, iterations)
+                    client_key = hmac.new(salted, b"Client Key", hashlib.sha256).digest()
+                    stored_key = hashlib.sha256(client_key).digest()
+                    signature = hmac.new(stored_key, auth_message.encode(), hashlib.sha256).digest()
+                    proof = bytes(a ^ b for a, b in zip(client_key, signature))
+                    server_key = hmac.new(salted, b"Server Key", hashlib.sha256).digest()
+                    scram["server_sig"] = hmac.new(server_key, auth_message.encode(), hashlib.sha256).digest()
+                    final = final_no_proof + ",p=" + base64.b64encode(proof).decode()
+                    self._send(b"p", final.encode())
+                elif auth == 12:
+                    attrs = dict(x.split("=", 1) for x in body[4:].decode().split(",") if "=" in x)
+                    if "e" in attrs:
+                        raise PgError("SCRAM 认证失败: " + attrs["e"])
+                    if base64.b64decode(attrs.get("v", "")) != scram.get("server_sig"):
+                        raise PgError("SCRAM 服务端签名校验失败")
+                else:
+                    raise PgError(f"不支持的 PostgreSQL 认证方式: {auth}")
+            elif kind == b"E":
+                raise PgError(self._error(body))
+            elif kind == b"Z":
+                return
+
+    def query(self, sql: str) -> list[dict[str, Optional[str]]]:
+        if not self.sock:
+            self.connect()
+        self._send(b"Q", sql.encode("utf-8") + b"\0")
+        columns: list[str] = []
+        rows: list[dict[str, Optional[str]]] = []
+        while True:
+            kind, body = self._message()
+            if kind == b"T":
+                count = struct.unpack("!H", body[:2])[0]
+                pos = 2
+                columns = []
+                for _ in range(count):
+                    end = body.index(b"\0", pos)
+                    columns.append(body[pos:end].decode("utf-8", "replace"))
+                    pos = end + 1 + 18
+            elif kind == b"D":
+                count = struct.unpack("!H", body[:2])[0]
+                pos, values = 2, []
+                for _ in range(count):
+                    length = struct.unpack("!i", body[pos:pos + 4])[0]
+                    pos += 4
+                    if length == -1:
+                        values.append(None)
+                    else:
+                        values.append(body[pos:pos + length].decode("utf-8", "replace"))
+                        pos += length
+                rows.append(dict(zip(columns, values)))
+            elif kind == b"E":
+                raise PgError(self._error(body))
+            elif kind == b"Z":
+                return rows
+
+    def close(self) -> None:
+        if self.sock:
+            try:
+                self._send(b"X", b"")
+            finally:
+                self.sock.close()
+                self.sock = None
+
+
+def normalize_log_paths(args: argparse.Namespace) -> list[Path]:
+    raw = getattr(args, "logs", None)
+    if not raw:
+        raw = getattr(args, "log", None)
+    values = [raw] if isinstance(raw, (str, Path)) else list(raw or [])
+    paths = [Path(value) for value in values if str(value).strip()]
+    if not paths:
+        raise ValueError("至少需要选择一份信号日志")
+    missing = [str(path) for path in paths if not path.is_file()]
+    if missing:
+        raise ValueError("信号日志不存在: " + ", ".join(missing))
+    return paths
+
+
+def discover_station_codes(log_paths: Iterable[Path], encoding: str,
+                           station_prefix: str = "") -> list[str]:
+    result: set[str] = set()
+    for log_path in log_paths:
+        with log_path.open("r", encoding=encoding, errors="replace") as fh:
+            for line in fh:
+                for pattern in (STATION_RE, TDCS_STATION_RE):
+                    match = pattern.search(line)
+                    if match and (not station_prefix or match.group(1).startswith(station_prefix)):
+                        result.add(match.group(1))
+    return sorted(result)
+
+
+def iter_log_records(log_paths: list[Path], encoding: str):
+    """Merge individually chronological logs into one timestamp-ordered stream."""
+    def records(path: Path, source_index: int):
+        with path.open("r", encoding=encoding, errors="replace") as fh:
+            for line_number, line in enumerate(fh, 1):
+                match = LOG_RE.search(line)
+                if match:
+                    yield parse_time(match.group("time")), source_index, line_number, line, "yd", match
+                    continue
+                match = TDCS_CACHE_RE.search(line)
+                if match:
+                    yield parse_time(match.group("time")), source_index, line_number, line, "tdcs", match
+
+    streams = [records(path, index) for index, path in enumerate(log_paths)]
+    yield from heapq.merge(*streams, key=lambda item: (item[0], item[1], item[2]))
+
+
+def resolve_map_path(map_dir: Path | str, station_code: str) -> Path:
+    """根据7位站码从地图目录定位 <站码>.map，必要时递归查找。"""
+    station_code = str(station_code).strip()
+    if len(station_code) != 7 or not station_code.isdigit():
+        raise ValueError("站码必须是7位数字")
+    root = Path(map_dir)
+    if not root.is_dir():
+        raise ValueError(f"地图文件夹不存在: {root}")
+    exact = root / f"{station_code}.map"
+    if exact.is_file():
+        return exact
+    matches = list(root.rglob(f"{station_code}.map"))
+    if not matches:
+        raise ValueError(f"地图文件夹中未找到 {station_code}.map")
+    if len(matches) > 1:
+        raise ValueError("找到多个同名地图，请缩小地图文件夹范围: " + ", ".join(str(x) for x in matches[:5]))
+    return matches[0]
+
+
+def normalize_code_map(raw: Any) -> dict[int, list[str]]:
+    if isinstance(raw, str):
+        raw = json.loads(raw)
+    if not isinstance(raw, dict):
+        raise ValueError("code_map_data 必须是 JSON 对象")
+    result: dict[int, list[str]] = {}
+    for key, value in raw.items():
+        try:
+            type_id = int(key)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(value, list):
+            continue
+        names: list[str] = []
+        for item in value:
+            if isinstance(item, str):
+                names.append(item.strip())
+            elif isinstance(item, dict):
+                name = item.get("name") or item.get("code") or item.get("signalName")
+                names.append(str(name).strip() if name is not None else "")
+            else:
+                names.append(str(item).strip())
+        result[type_id] = names
+    return result
+
+
+def merge_code_map(target: dict[str, dict[int, list[str]]], station_code: str,
+                   entry: dict[int, list[str]]) -> None:
+    """按数据库原顺序稳定合并同一场码的码位。"""
+    station_code = str(station_code)
+    for type_id in (2, 3, 12, 13):
+        values = entry.get(type_id, [])
+        if not values:
+            continue
+        output = target.setdefault(station_code, {}).setdefault(type_id, [])
+        for value in values:
+            if value and value not in output:
+                output.append(value)
+
+
+def parse_tdcs_code_map(raw: Any) -> dict[int, list[str]]:
+    if isinstance(raw, str):
+        raw = json.loads(raw)
+    if not isinstance(raw, dict):
+        return {}
+    result: dict[int, list[str]] = {}
+    for source_key, type_id in (("lightList", 3), ("switchList", 2), ("railwayList", 12)):
+        names = []
+        for value in raw.get(source_key, []):
+            if isinstance(value, str):
+                name = value.split(",", 1)[0].strip()
+                if name and name not in names:
+                    names.append(name)
+        if names:
+            result[type_id] = names
+    return result
+
+
+def load_code_maps_from_json(path: Path, station_codes: list[str]) -> dict[str, dict[int, list[str]]]:
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if len(station_codes) == 1 and any(str(k) in {"2", "3", "12", "13"} for k in data):
+        return {station_codes[0]: normalize_code_map(data)}
+    result = {}
+    for station in station_codes:
+        value = data.get(station)
+        if isinstance(value, dict) and "code_map_data" in value:
+            value = value["code_map_data"]
+        if value is not None:
+            result[station] = normalize_code_map(value)
+    return result
+
+
+def load_code_maps_from_pg(args: argparse.Namespace, station_codes: list[str]) -> dict[str, dict[int, list[str]]]:
+    tdcs_table = getattr(args, "pg_tdcs_table", "t_tdcs_signal_code_map")
+    if (not SAFE_IDENT.fullmatch(args.pg_schema) or not SAFE_IDENT.fullmatch(args.pg_table)
+            or not SAFE_IDENT.fullmatch(tdcs_table)):
+        raise ValueError("PostgreSQL schema/table 名称不合法")
+    password = args.pg_password or os.environ.get("SIGNAL_PG_PASSWORD", "")
+    if not password and sys.stdin.isatty():
+        password = getpass.getpass("PostgreSQL password: ")
+    if not password:
+        raise ValueError("缺少数据库密码：请设置 SIGNAL_PG_PASSWORD 或传入 --pg-password")
+    safe_codes = [c for c in station_codes if c.isdigit()]
+    prefixes = {c[:7] for c in safe_codes if len(c) >= 7}
+    if len(prefixes) == 1:
+        station_condition = f"station_code LIKE '{next(iter(prefixes))}%'"
+    else:
+        quoted = ",".join("'" + c + "'" for c in safe_codes)
+        station_condition = f"station_code IN ({quoted})"
+    signal_sql = (
+        f'SELECT station_code, station_name, code_map_data FROM "{args.pg_schema}"."{args.pg_table}" '
+        f"WHERE input_type=1 AND code_map_data IS NOT NULL AND {station_condition} ORDER BY station_code"
+    )
+    tdcs_sql = (
+        f'SELECT station_code, station_name, code_map_data, need_merge, merge_sta_code, top_sta_code '
+        f'FROM "{args.pg_schema}"."{tdcs_table}" '
+        f"WHERE code_map_data IS NOT NULL AND {station_condition} ORDER BY station_code"
+    )
+    pg = SimplePostgres(args.pg_host, args.pg_port, args.pg_db, args.pg_user, password, args.pg_timeout)
+    try:
+        signal_rows = pg.query(signal_sql)
+        tdcs_rows = pg.query(tdcs_sql)
+    finally:
+        pg.close()
+    result: dict[str, dict[int, list[str]]] = {}
+    for row in signal_rows:
+        station = str(row["station_code"])
+        raw = json.loads(row["code_map_data"] or "{}")
+        if isinstance(raw, dict) and isinstance(raw.get("child"), list):
+            for child in raw["child"]:
+                child_station = str(child.get("staCode", ""))
+                if len(child_station) >= 11:
+                    child_station = child_station[:9]
+                if child_station:
+                    merge_code_map(result, child_station, normalize_code_map(child.get("codeTable", {})))
+        else:
+            merge_code_map(result, station, normalize_code_map(raw))
+    for row in tdcs_rows:
+        station = str(row["station_code"])
+        raw_tdcs_map = json.loads(row["code_map_data"] or "{}")
+        try:
+            need_merge = int(row.get("need_merge") or 0)
+        except ValueError:
+            need_merge = 0
+        if need_merge == 1:
+            station = str(row.get("merge_sta_code") or row.get("top_sta_code") or station)
+        else:
+            # Input-type 4 rows can use an administrative suffix such as "-by".
+            # The TDCS cache log and map topology use the real nine-digit code,
+            # which is also carried by srcSpecialDict.tcStaCode when configured.
+            special = raw_tdcs_map.get("srcSpecialDict", {}) if isinstance(raw_tdcs_map, dict) else {}
+            topology_station = str(special.get("tcStaCode") or "") if isinstance(special, dict) else ""
+            if topology_station.isdigit() and len(topology_station) >= 9:
+                station = topology_station[:9]
+            else:
+                code_match = re.match(r"(\d{9})", station)
+                if code_match:
+                    station = code_match.group(1)
+        merge_code_map(result, station, parse_tdcs_code_map(raw_tdcs_map))
+    return result
+
+
+@dataclass
+class Edge:
+    edge_id: str
+    a: str
+    b: str
+    track_name: str
+    requirements: dict[str, int] = field(default_factory=dict)  # switch code -> 2/3
+    requirement_text: list[str] = field(default_factory=list)
+    ambiguous_requirement: bool = False
+
+
+@dataclass
+class Candidate:
+    start_node: str
+    end_node: str
+    end_signals: list[str]
+    end_signal_codes: list[str]
+    passed_signals: list[str]
+    passed_signal_codes: list[str]
+    track_names: list[str]
+    track_codes: list[str]
+    requirements: list[str]
+    switch_requirements: dict[str, int]
+    ambiguous: bool
+
+
+class StationTopology:
+    def __init__(self, conn: sqlite3.Connection, station_code: str):
+        self.station_code = station_code
+        whole_station = len(station_code) == 7
+        station_value = station_code + "%" if whole_station else station_code
+        station_op = "LIKE" if whole_station else "="
+        station = conn.execute(
+            f"SELECT name FROM t_station WHERE code {station_op} ? ORDER BY code LIMIT 1", (station_value,)
+        ).fetchone()
+        self.station_name = station[0] if station else ""
+        self.signals_by_name: dict[str, dict[str, Any]] = {}
+        self.signal_name_by_code: dict[str, str] = {}
+        self.signal_direction_by_code: dict[str, Optional[int]] = {}
+        self.signal_posi_side_by_code: dict[str, int] = {}
+        for row in conn.execute(
+            f"SELECT code,name,direction,COALESCE(posi_side,1) FROM t_signal_comm "
+            f"WHERE stcode {station_op} ? AND COALESCE(name,'')<>''",
+            (station_value,),
+        ):
+            item = {"code": row[0], "name": row[1].strip(), "direction": row[2]}
+            self.signals_by_name[item["name"]] = item
+            self.signal_name_by_code[item["code"]] = item["name"]
+            self.signal_direction_by_code[item["code"]] = item["direction"]
+            self.signal_posi_side_by_code[item["code"]] = int(row[3] or 1)
+        self.switch_name_by_code = {
+            row[0]: row[1].strip() for row in conn.execute(
+                f"SELECT code,name FROM t_switch_comm WHERE stcode {station_op} ? AND COALESCE(name,'')<>''",
+                (station_value,)
+            )
+        }
+        self.switch_code_by_name = {v: k for k, v in self.switch_name_by_code.items()}
+        self.nodes_by_signal_code: dict[str, list[str]] = defaultdict(list)
+        self.signals_by_node: dict[str, list[str]] = defaultdict(list)
+        self.signal_codes_by_node: dict[str, list[str]] = defaultdict(list)
+        self.signal_role_by_node: dict[tuple[str, str], str] = {}
+        for code, upsignal, downsignal in conn.execute(
+            f"SELECT code,upsignal,downsignal FROM t_insulation_comm WHERE stcode {station_op} ?", (station_value,)
+        ):
+            for signal_code, role in ((upsignal, "up"), (downsignal, "down")):
+                if signal_code:
+                    self.nodes_by_signal_code[signal_code].append(code)
+                    self.signal_role_by_node[(signal_code, code)] = role
+                    if signal_code not in self.signal_codes_by_node[code]:
+                        self.signal_codes_by_node[code].append(signal_code)
+                    name = self.signal_name_by_code.get(signal_code)
+                    if name and name not in self.signals_by_node[code]:
+                        self.signals_by_node[code].append(name)
+        self.edges: list[Edge] = []
+        self.adj: dict[str, list[int]] = defaultdict(list)
+        self.track_codes_by_name: dict[str, list[str]] = defaultdict(list)
+        edge_where = (
+            "stcode LIKE ? OR substr(from_code,1,7)=? OR substr(to_code,1,7)=?"
+            if whole_station else "stcode=?"
+        )
+        edge_params = ((station_value, station_code[:7], station_code[:7]) if whole_station else (station_value,))
+        for row in conn.execute(
+            "SELECT code,from_code,to_code,name,switches,positions FROM t_track_circuit_comm WHERE " + edge_where,
+            edge_params,
+        ):
+            edge_id, a, b, name, switches, positions = row
+            switch_codes, pos = split_csv(switches), split_csv(positions)
+            requirements: dict[str, int] = {}
+            req_text: list[str] = []
+            ambiguous = False
+            if switch_codes:
+                if len(pos) != 2 * len(switch_codes):
+                    ambiguous = True
+                else:
+                    for i, switch_code in enumerate(switch_codes):
+                        pair = {pos[2 * i], pos[2 * i + 1]}
+                        state = 2 if pair == {"1", "2"} else 3 if pair == {"1", "3"} else None
+                        switch_name = self.switch_name_by_code.get(switch_code, switch_code)
+                        if state is None:
+                            ambiguous = True
+                            req_text.append(f"{switch_name}=未知({pos[2*i]},{pos[2*i+1]})")
+                        else:
+                            requirements[switch_code] = state
+                            req_text.append(f"{switch_name}={SWITCH_LABEL[state]}")
+            edge = Edge(str(edge_id), str(a), str(b), (name or str(edge_id)).strip(), requirements, req_text, ambiguous)
+            self.track_codes_by_name[edge.track_name].append(edge.edge_id)
+            index = len(self.edges)
+            self.edges.append(edge)
+            self.adj[edge.a].append(index)
+            self.adj[edge.b].append(index)
+
+    def approach_tracks(self, signal_code: str) -> tuple[list[str], list[str]]:
+        """Return the tracks on the rear/approach side of a signal."""
+        codes: list[str] = []
+        names: list[str] = []
+        for node in self.nodes_by_signal_code.get(signal_code, []):
+            role = self.signal_role_by_node.get((signal_code, node))
+            if not role:
+                continue
+            # Route-forward: up leaves from_code, down leaves to_code.  The
+            # approach side is the opposite edge orientation at the signal node.
+            route_uses_from = role == "up"
+            for edge_index in self.adj.get(node, []):
+                edge = self.edges[edge_index]
+                is_route_forward = (
+                    (route_uses_from and edge.a == node)
+                    or (not route_uses_from and edge.b == node)
+                )
+                if is_route_forward or edge.edge_id in codes:
+                    continue
+                codes.append(edge.edge_id)
+                names.append(edge.track_name)
+        return names, codes
+
+    def candidates(self, signal_code: str, switch_states_by_code: dict[str, int],
+                   max_depth: int, max_candidates: int,
+                   pass_signal_codes: set[str] | None = None) -> list[Candidate]:
+        if signal_code not in self.signal_name_by_code:
+            return []
+        signal_name = self.signal_name_by_code[signal_code]
+        signal_direction = self.signal_direction_by_code.get(signal_code)
+        starts = self.nodes_by_signal_code.get(signal_code, [])
+        pass_signal_codes = pass_signal_codes or set()
+
+        def active(edge: Edge) -> bool:
+            # 已知状态必须匹配；跨场但日志未提供状态时保留为低可信候选，而不是截断整条进路。
+            return all(code not in switch_states_by_code or switch_states_by_code[code] == value
+                       for code, value in edge.requirements.items())
+
+        result: list[Candidate] = []
+        seen_signatures: set[tuple[Any, ...]] = set()
+        for start in starts:
+            def passed_signals(edges: list[Edge]) -> tuple[list[str], list[str]]:
+                current = start
+                codes: list[str] = []
+                for edge in edges:
+                    current = edge.b if edge.a == current else edge.a
+                    for code in self.signal_codes_by_node.get(current, []):
+                        if code in pass_signal_codes and code not in codes:
+                            codes.append(code)
+                return [self.signal_name_by_code.get(code, code) for code in codes], codes
+
+            stack: list[tuple[str, list[int], set[str]]] = [(start, [], {start})]
+            while stack and len(result) < max_candidates:
+                node, path, visited_nodes = stack.pop()
+                endpoint_codes = [
+                    code for code in self.signal_codes_by_node.get(node, [])
+                    if code != signal_code and self.signal_direction_by_code.get(code) == signal_direction
+                    and code not in pass_signal_codes
+                ]
+                endpoint_signals = [self.signal_name_by_code.get(code, code) for code in endpoint_codes]
+                if path and endpoint_codes:
+                    edges = [self.edges[i] for i in path]
+                    signature = (start, node, tuple(e.edge_id for e in edges))
+                    if signature not in seen_signatures:
+                        seen_signatures.add(signature)
+                        passed_names, passed_codes = passed_signals(edges)
+                        result.append(Candidate(
+                            start, node, endpoint_signals, endpoint_codes,
+                            passed_names, passed_codes,
+                            [e.track_name for e in edges],
+                            [e.edge_id for e in edges],
+                            list(dict.fromkeys(x for e in edges for x in e.requirement_text)),
+                            {code: value for e in edges for code, value in e.requirements.items()},
+                            any(e.ambiguous_requirement for e in edges)
+                            or any(code not in switch_states_by_code for e in edges for code in e.requirements),
+                        ))
+                    continue
+                if len(path) >= max_depth:
+                    continue
+                forward_signal_codes = (
+                    [signal_code] if not path else [
+                        code for code in self.signal_codes_by_node.get(node, [])
+                        if code in pass_signal_codes
+                        and self.signal_direction_by_code.get(code) == signal_direction
+                    ]
+                )
+
+                def faces_forward(edge: Edge) -> bool:
+                    orientations = []
+                    for code in forward_signal_codes:
+                        role = self.signal_role_by_node.get((code, node))
+                        if not role:
+                            continue
+                        # Traffic flow follows the graph's directed from/to topology:
+                        # an upsignal leaves from_code and a downsignal leaves to_code.
+                        # posi_side/angle describe how the symbol is drawn and must not
+                        # reverse the route.
+                        use_from = role == "up"
+                        orientations.append(use_from)
+                    if not orientations:
+                        return True
+                    return any(
+                        (use_from and edge.a == node)
+                        or (not use_from and edge.b == node)
+                        for use_from in orientations
+                    )
+
+                next_edges = []
+                for edge_index in self.adj.get(node, []):
+                    if edge_index in path:
+                        continue
+                    edge = self.edges[edge_index]
+                    other = edge.b if edge.a == node else edge.a
+                    if other in visited_nodes or not active(edge) or not faces_forward(edge):
+                        continue
+                    next_edges.append((edge_index, other))
+                if not next_edges and path:
+                    edges = [self.edges[i] for i in path]
+                    signature = (start, node, tuple(e.edge_id for e in edges))
+                    if signature not in seen_signatures:
+                        seen_signatures.add(signature)
+                        passed_names, passed_codes = passed_signals(edges)
+                        result.append(Candidate(
+                            start, node, [], [], passed_names, passed_codes,
+                            [e.track_name for e in edges], [e.edge_id for e in edges],
+                            list(dict.fromkeys(x for e in edges for x in e.requirement_text)),
+                            {code: value for e in edges for code, value in e.requirements.items()},
+                            any(e.ambiguous_requirement for e in edges)
+                            or any(code not in switch_states_by_code for e in edges for code in e.requirements),
+                        ))
+                for edge_index, other in next_edges:
+                    stack.append((other, path + [edge_index], visited_nodes | {other}))
+        return result
+
+
+def open_map(path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def parse_frame(hex_text: str) -> tuple[list[int], list[int], list[int]]:
+    try:
+        data = bytes.fromhex(hex_text)
+    except ValueError as exc:
+        raise ValueError(f"十六进制数据非法: {exc}") from exc
+    if len(data) < 12 or data[:4] != b"\xfd\xfd\xfd\x7d" or data[-1:] != b"\x7e":
+        raise ValueError("帧头/帧尾不正确")
+    pos, sections = 4, {}
+    for expected in (0xAA, 0xBB, 0xCC):
+        if pos + 2 > len(data) or data[pos] != expected:
+            raise ValueError(f"缺少 {expected:02X} 段")
+        length = data[pos + 1]
+        pos += 2
+        if pos + length > len(data):
+            raise ValueError(f"{expected:02X} 段长度越界")
+        sections[expected] = list(data[pos:pos + length])
+        pos += length
+    # 尾部为 2 字节校验值 + 7E；算法由设备协议定义，这里只做结构校验。
+    if len(data) - pos != 3:
+        raise ValueError(f"尾部长度异常: {len(data) - pos}")
+    return sections[0xAA], sections[0xBB], sections[0xCC]
+
+
+def lcs_length(left: list[str], right: list[str]) -> int:
+    if not left or not right:
+        return 0
+    dp = [0] * (len(right) + 1)
+    for a in left:
+        previous = 0
+        for j, b in enumerate(right, 1):
+            old = dp[j]
+            dp[j] = previous + 1 if a == b else max(dp[j], dp[j - 1])
+            previous = old
+    return dp[-1]
+
+
+def match_candidate(candidate: Candidate, occupied: list[tuple[str, str]]) -> tuple[int, list[tuple[str, str]], str]:
+    path = list(dict.fromkeys(
+        f"{code[:9]}|{name}" for code, name in zip(candidate.track_codes, candidate.track_names)
+    ))
+    path_set = set(path)
+    relevant = [(station, name) for station, name in occupied if f"{station}|{name}" in path_set]
+    relevant_keys = [f"{station}|{name}" for station, name in relevant]
+    forward = lcs_length(path, relevant_keys)
+    reverse = lcs_length(list(reversed(path)), relevant_keys)
+    direction = "正向" if forward >= reverse else "反向"
+    return max(forward, reverse), relevant, direction
+
+
+def analyze(args: argparse.Namespace) -> dict[str, Any]:
+    log_paths = normalize_log_paths(args)
+    map_path, output_dir = Path(args.map), Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    requested_codes = args.station_code or []
+    station_prefixes = [x for x in requested_codes if len(x) == 7 and x.isdigit()]
+    if station_prefixes:
+        if len(requested_codes) != 1:
+            raise ValueError("站级分析一次只允许输入一个7位站码")
+        station_prefix = station_prefixes[0]
+        station_codes = discover_station_codes(log_paths, args.encoding, station_prefix)
+    else:
+        station_prefix = ""
+        station_codes = requested_codes or discover_station_codes(log_paths, args.encoding)
+    if not station_codes:
+        detail = f"（7位站码 {station_prefix}）" if station_prefix else ""
+        raise ValueError("日志中未发现匹配的 replayYDSignal 或 TDCS 状态快照" + detail)
+    if args.code_map_json:
+        code_maps = load_code_maps_from_json(Path(args.code_map_json), station_codes)
+        code_map_source = str(Path(args.code_map_json).resolve())
+    else:
+        code_maps = load_code_maps_from_pg(args, station_codes)
+        tdcs_table = getattr(args, "pg_tdcs_table", "t_tdcs_signal_code_map")
+        code_map_source = (
+            f"postgresql://{args.pg_user}@{args.pg_host}:{args.pg_port}/{args.pg_db}/"
+            f"{args.pg_schema}.{args.pg_table}+{args.pg_schema}.{tdcs_table}"
+        )
+    missing_db = [x for x in station_codes if x not in code_maps]
+    if missing_db:
+        raise ValueError("码位表中找不到站场: " + ", ".join(missing_db))
+
+    conn = open_map(map_path)
+    try:
+        topologies = {code: StationTopology(conn, code) for code in station_codes}
+        station_topology = StationTopology(conn, station_prefix) if station_prefix else None
+    finally:
+        conn.close()
+
+    anomalies: list[dict[str, Any]] = []
+    mapping_report: dict[str, Any] = {}
+    for station in station_codes:
+        cm, topo = code_maps[station], topologies[station]
+        missing_signals = [x for x in cm.get(3, []) if x not in topo.signals_by_name]
+        missing_switches = [x for x in cm.get(2, []) if x not in topo.switch_code_by_name]
+        map_track_names = {e.track_name for e in topo.edges}
+        missing_tracks = [x for x in cm.get(12, []) if x not in map_track_names]
+        mapping_report[station] = {
+            "station_name": topo.station_name,
+            "code_map_counts": {str(k): len(v) for k, v in cm.items()},
+            "map_counts": {"signals": len(topo.signals_by_name), "switches": len(topo.switch_name_by_code),
+                           "track_circuit_edges": len(topo.edges), "track_circuit_names": len(map_track_names)},
+            "missing_in_map": {"signals": missing_signals, "switches": missing_switches, "track_circuits": missing_tracks},
+        }
+        for category, names in (("信号机码位未匹配地图", missing_signals),
+                                ("道岔码位未匹配地图", missing_switches),
+                                ("轨道电路码位未匹配地图", missing_tracks)):
+            for name in names:
+                anomalies.append({"time": "", "station_code": station, "category": category,
+                                  "object_name": name, "detail": "码位名称在 .map 对应对象中不存在"})
+
+    previous: dict[str, tuple[list[int], list[int], list[int]]] = {}
+    signal_events: list[dict[str, Any]] = []
+    switch_events: list[dict[str, Any]] = []
+    track_events: list[dict[str, Any]] = []
+    open_attempts: list[dict[str, Any]] = []
+    pending_signal: dict[tuple[str, str], dict[str, Any]] = {}
+    pending_switch4: dict[tuple[str, str], datetime] = {}
+    pending_occupied: dict[tuple[str, str], datetime] = {}
+    frame_count: dict[str, int] = defaultdict(int)
+    source_frame_count: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    unique_frames: dict[str, set[tuple[bytes, bytes, bytes]]] = defaultdict(set)
+    first_time: dict[str, datetime] = {}
+    last_time: dict[str, datetime] = {}
+    station_signal_states: dict[str, int] = {}
+    station_switch_states: dict[str, int] = {}
+    seen_input_frames: set[tuple[datetime, str, str]] = set()
+    duplicate_input_frames = 0
+
+    for timestamp, source_index, line_number, line, source_kind, match in iter_log_records(log_paths, args.encoding):
+            if match.group("station") not in code_maps:
+                continue
+            station = match.group("station")
+            cm = code_maps[station]
+            if source_kind == "tdcs":
+                light_map = parse_java_value_map(match.group("lights"))
+                switch_map = parse_java_value_map(match.group("switches"))
+                rail_map = parse_java_value_map(match.group("rails"))
+                aa = [normalize_tdcs_signal_value(light_map.get(name, 4)) for name in cm.get(3, [])]
+                bb = [switch_map.get(name, 2) for name in cm.get(2, [])]
+                cc = [rail_map.get(name, 0) for name in cm.get(12, [])]
+                fingerprint = hashlib.sha256(
+                    (match.group("lights") + match.group("switches") + match.group("rails")).encode("utf-8")
+                ).hexdigest()
+            else:
+                fingerprint = match.group("hex").replace(" ", "").upper()
+                try:
+                    aa, bb, cc = parse_frame(match.group("hex"))
+                except ValueError as exc:
+                    anomalies.append({"time": iso(timestamp), "station_code": station, "category": "帧格式错误",
+                                      "object_name": "", "detail":
+                                      f"{log_paths[source_index].name} 第{line_number}行: {exc}"})
+                    continue
+            input_key = (timestamp, station, fingerprint)
+            if input_key in seen_input_frames:
+                duplicate_input_frames += 1
+                continue
+            seen_input_frames.add(input_key)
+            first_time.setdefault(station, timestamp)
+            last_time[station] = timestamp
+            lengths = (("AA", aa, cm.get(3, [])), ("BB", bb, cm.get(2, [])), ("CC", cc, cm.get(12, [])))
+            bad = False
+            for section, values, names in lengths:
+                if len(values) != len(names):
+                    anomalies.append({"time": iso(timestamp), "station_code": station, "category": "码位长度不一致",
+                                      "object_name": section, "detail": f"帧={len(values)}, 码位表={len(names)}"})
+                    bad = True
+            if bad:
+                continue
+            frame_count[station] += 1
+            source_frame_count[station][source_kind] += 1
+            unique_frames[station].add((bytes(aa), bytes(bb), bytes(cc)))
+            current = (aa, bb, cc)
+            old = previous.get(station)
+            topo = topologies[station]
+            for name, value in zip(cm.get(3, []), aa):
+                signal_code = topo.signals_by_name.get(name, {}).get("code", "")
+                if signal_code:
+                    station_signal_states[signal_code] = value
+            for name, value in zip(cm.get(2, []), bb):
+                switch_code = topo.switch_code_by_name.get(name, "")
+                if switch_code:
+                    station_switch_states[switch_code] = value
+            groups = (
+                ("signal", cm.get(3, []), aa, old[0] if old else None, SIGNAL_LABEL, signal_events),
+                ("switch", cm.get(2, []), bb, old[1] if old else None, SWITCH_LABEL, switch_events),
+                ("track", cm.get(12, []), cc, old[2] if old else None, TRACK_LABEL, track_events),
+            )
+            for kind, names, values, old_values, labels, target in groups:
+                for index, (name, value) in enumerate(zip(names, values)):
+                    prior = old_values[index] if old_values is not None else None
+                    default = 4 if kind == "signal" else None
+                    # Persist every signal's first state so the GUI can color it from evidence.
+                    initial_interesting = kind in ("signal", "track") or (kind == "switch" and value == 4)
+                    if prior == value or (prior is None and not initial_interesting):
+                        continue
+                    event = {
+                        "time": iso(timestamp), "station_code": station, "station_name": topo.station_name,
+                        "object_name": name,
+                        "object_code": (
+                            topo.signals_by_name.get(name, {}).get("code", "") if kind == "signal" else
+                            topo.switch_code_by_name.get(name, "") if kind == "switch" else
+                            ",".join(topo.track_codes_by_name.get(name, []))
+                        ),
+                        "index": index, "old_value": "" if prior is None else prior,
+                        "new_value": value, "old_state": "初始" if prior is None else labels.get(prior, f"未知({prior})"),
+                        "new_state": labels.get(value, f"未知({value})"),
+                    }
+                    target.append(event)
+                    key = (station, name)
+                    if kind == "signal":
+                        if value == 3 and prior != 3:
+                            attempt = {"station": station, "name": name, "open": timestamp, "close": None,
+                                       "initial": prior is None,
+                                       "signal_code": topo.signals_by_name.get(name, {}).get("code", ""),
+                                       "signal_states_by_code": station_signal_states.copy(),
+                                       "switch_states_by_code": station_switch_states.copy()}
+                            open_attempts.append(attempt)
+                            pending_signal[key] = attempt
+                        elif value == 4 and prior == 3:
+                            attempt = pending_signal.pop(key, None)
+                            if attempt:
+                                attempt["close"] = timestamp
+                        if value not in SIGNAL_LABEL:
+                            anomalies.append({"time": iso(timestamp), "station_code": station, "category": "未知信号值",
+                                              "object_name": name, "detail": str(value)})
+                    elif kind == "switch":
+                        if value == 4:
+                            pending_switch4[key] = timestamp
+                        elif key in pending_switch4:
+                            duration = (timestamp - pending_switch4.pop(key)).total_seconds()
+                            if duration > args.switch_transition_timeout:
+                                anomalies.append({"time": iso(timestamp), "station_code": station, "category": "道岔转换超时",
+                                                  "object_name": name, "detail": f"持续 {duration:.3f} 秒"})
+                        if value not in SWITCH_LABEL:
+                            anomalies.append({"time": iso(timestamp), "station_code": station, "category": "未知道岔值",
+                                              "object_name": name, "detail": str(value)})
+                    else:
+                        if value == 1:
+                            pending_occupied[key] = timestamp
+                        elif prior == 1 and value != 1:
+                            pending_occupied.pop(key, None)
+                        if value not in TRACK_LABEL:
+                            anomalies.append({"time": iso(timestamp), "station_code": station, "category": "未知轨道值",
+                                              "object_name": name, "detail": str(value)})
+            previous[station] = current
+
+    for (station, name), attempt in pending_signal.items():
+        duration = (last_time[station] - attempt["open"]).total_seconds()
+        if duration > args.signal_open_timeout:
+            anomalies.append({"time": iso(last_time[station]), "station_code": station, "category": "信号持续开放/日志未见关闭",
+                              "object_name": name, "detail": f"已持续至少 {duration:.3f} 秒"})
+    for (station, name), start in pending_switch4.items():
+        duration = (last_time[station] - start).total_seconds()
+        if duration > args.switch_transition_timeout:
+            anomalies.append({"time": iso(last_time[station]), "station_code": station, "category": "道岔持续转换/四开",
+                              "object_name": name, "detail": f"已持续至少 {duration:.3f} 秒"})
+    for (station, name), start in pending_occupied.items():
+        duration = (last_time[station] - start).total_seconds()
+        if duration > args.track_occupied_timeout:
+            anomalies.append({"time": iso(last_time[station]), "station_code": station, "category": "轨道持续占用/日志未见出清",
+                              "object_name": name, "detail": f"已持续至少 {duration:.3f} 秒"})
+
+    occupied_events: list[tuple[datetime, str, str]] = []
+    for event in track_events:
+        if event["new_value"] == 1:
+            occupied_events.append((parse_time(event["time"]), event["station_code"], event["object_name"]))
+
+    route_rows: list[dict[str, Any]] = []
+    route_element_rows: list[dict[str, Any]] = []
+
+    def cascading_continuation_codes(attempt: dict[str, Any], gap_seconds: float) -> set[str]:
+        """Return earlier signals belonging to the same cascading establishment.
+
+        Interlocking indications normally open from the terminal side back towards
+        the outer start signal.  The configured gap therefore applies between
+        adjacent indication changes, not between every signal and the final start
+        signal.  Requiring every member to remain open at the reference instant
+        prevents a completed/released route from bridging into the new batch.
+        Topology direction and release order are checked later when routes are
+        searched and grouped.
+        """
+        station = attempt["station"]
+        opened = attempt["open"]
+        eligible = sorted(
+            (
+                other for other in open_attempts
+                if other is not attempt
+                and other.get("station") == station
+                and other.get("signal_code")
+                and other["open"] <= opened
+                and (other.get("close") is None or opened < other["close"])
+            ),
+            key=lambda other: other["open"],
+            reverse=True,
+        )
+        codes: set[str] = set()
+        frontier = opened
+        for other in eligible:
+            if (frontier - other["open"]).total_seconds() > gap_seconds:
+                break
+            codes.add(other["signal_code"])
+            frontier = other["open"]
+        return codes
+
+    for number, attempt in enumerate(open_attempts, 1):
+        station, opened = attempt["station"], attempt["open"]
+        topo = topologies[station]
+        route_topo = station_topology or topo
+        route_key = f"{station}|{attempt['name']}|{iso(opened)}"
+        route_id = "RT-" + station + "-" + hashlib.sha256(route_key.encode("utf-8")).hexdigest()[:16].upper()
+        chain_gap = float(getattr(args, "route_chain_gap", 5.0))
+        continuation_codes = cascading_continuation_codes(attempt, chain_gap)
+        candidates = route_topo.candidates(
+            attempt["signal_code"], attempt["switch_states_by_code"],
+            args.max_route_depth, args.max_candidates, continuation_codes,
+        )
+        window_end = opened + timedelta(seconds=args.route_window)
+        later_occupancy = [
+            (event_station, name) for time, event_station, name in occupied_events
+            if event_station.startswith(station[:7]) and opened <= time <= window_end
+        ]
+        scored = []
+        for candidate in candidates:
+            matched, relevant, direction = match_candidate(candidate, later_occupancy)
+            scored.append((matched, -len(candidate.track_names), candidate, relevant, direction))
+        scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        best = scored[0] if scored else None
+        approach_names, approach_codes = route_topo.approach_tracks(attempt["signal_code"])
+        if best:
+            matched, _, candidate, relevant, direction = best
+            relevant_set = set(relevant)
+            evidence_codes = [
+                code for code, name in zip(candidate.track_codes, candidate.track_names)
+                if (code[:9], name) in relevant_set
+            ]
+            evidence_occurrences = [
+                (time, event_station, name) for time, event_station, name in occupied_events
+                if event_station.startswith(station[:7]) and opened <= time <= window_end
+                and (event_station, name) in relevant_set
+            ]
+            route_kind = "实际走行进路" if matched else "候选进路"
+            if matched >= 2 and matched / max(1, len(set(candidate.track_names))) >= 0.5:
+                confidence = "高"
+            elif matched >= 1 or len(candidates) == 1:
+                confidence = "中"
+            else:
+                confidence = "低"
+            alternative_paths = ["→".join(item[2].track_names) for item in scored[1:4]]
+            note_parts = [f"占用匹配方向={direction}"]
+            if attempt["initial"]:
+                note_parts.append("日志首帧已开放，开放时刻早于或等于日志起点")
+            if candidate.ambiguous:
+                note_parts.append("路径包含无法解释的道岔位置约束")
+            if candidate.passed_signals:
+                note_parts.append("同批开放中间信号=" + "→".join(candidate.passed_signals))
+            if alternative_paths:
+                note_parts.append("备选=" + " | ".join(alternative_paths))
+            row = {
+                "route_id": route_id, "route_sequence": number,
+                "station_code": station, "station_name": topo.station_name,
+                "open_signal": attempt["name"],
+                "open_signal_code": attempt["signal_code"],
+                "approach_track_circuits": "→".join(approach_names),
+                "approach_track_circuit_codes": ",".join(approach_codes),
+                "open_time": iso(opened), "close_time": iso(attempt["close"]),
+                "end_signals": ",".join(candidate.end_signals),
+                "end_signal_codes": ",".join(candidate.end_signal_codes),
+                "via_signals": ",".join(candidate.passed_signals),
+                "via_signal_codes": ",".join(candidate.passed_signal_codes),
+                "track_circuits": "→".join(candidate.track_names),
+                "track_circuit_codes": ",".join(candidate.track_codes),
+                "required_switches": ",".join(candidate.requirements),
+                "required_switch_codes": ",".join(
+                    f"{code}={state}" for code, state in candidate.switch_requirements.items()
+                ),
+                "occupied_sequence": "→".join(name for _, name in relevant),
+                "evidence_track_codes": ",".join(dict.fromkeys(evidence_codes)),
+                "evidence_times": ",".join(iso(time) for time, _, _ in evidence_occurrences),
+                "matched_occupancy_count": matched, "candidate_count": len(candidates),
+                "route_kind": route_kind, "confidence": confidence, "notes": "; ".join(note_parts),
+                "_passed_signal_codes": candidate.passed_signal_codes,
+            }
+        else:
+            row = {
+                "route_id": route_id, "route_sequence": number,
+                "station_code": station, "station_name": topo.station_name,
+                "open_signal": attempt["name"],
+                "open_signal_code": attempt["signal_code"],
+                "approach_track_circuits": "→".join(approach_names),
+                "approach_track_circuit_codes": ",".join(approach_codes),
+                "open_time": iso(opened), "close_time": iso(attempt["close"]),
+                "end_signal_codes": "",
+                "end_signals": "", "via_signals": "", "via_signal_codes": "",
+                "track_circuits": "", "track_circuit_codes": "",
+                "required_switches": "", "required_switch_codes": "",
+                "occupied_sequence": "", "evidence_track_codes": "", "evidence_times": "",
+                "matched_occupancy_count": 0, "candidate_count": 0,
+                "route_kind": "未解析", "confidence": "低",
+                "notes": "地图未找到起始信号对应的可用拓扑路径",
+                "_passed_signal_codes": [],
+            }
+            anomalies.append({"time": iso(opened), "station_code": station, "category": "进路拓扑未解析",
+                              "object_name": attempt["name"], "detail": row["notes"]})
+        route_rows.append(row)
+
+        def add_element(element_type: str, element_code: str, element_name: str, role: str,
+                        required_state: str = "", evidence_time: str = "") -> None:
+            route_element_rows.append({
+                "route_id": route_id, "station_code": station, "station_name": topo.station_name,
+                "open_time": iso(opened), "route_kind": row["route_kind"], "confidence": row["confidence"],
+                "element_type": element_type, "element_code": element_code,
+                "element_name": element_name, "role": role,
+                "required_state": required_state, "evidence_time": evidence_time,
+            })
+
+        add_element("信号机", row["open_signal_code"], attempt["name"], "始端信号")
+        for approach_name, approach_code in zip(approach_names, approach_codes):
+            add_element("轨道电路", approach_code, approach_name, "始端信号外方接近区段")
+        if best:
+            for via_name, via_code in zip(candidate.passed_signals, candidate.passed_signal_codes):
+                add_element("信号机", via_code, via_name, "同批开放中间信号")
+            for end_name, end_code in zip(candidate.end_signals, candidate.end_signal_codes):
+                add_element("信号机", end_code, end_name, "终端信号")
+            for edge_code, edge_name in zip(candidate.track_codes, candidate.track_names):
+                add_element("轨道电路", edge_code, edge_name, "进路路径")
+            for switch_code, state in candidate.switch_requirements.items():
+                add_element("道岔", switch_code, route_topo.switch_name_by_code.get(switch_code, switch_code),
+                            "道岔条件", SWITCH_LABEL.get(state, str(state)))
+            for evidence_time, evidence_station, track_name in evidence_occurrences:
+                for edge_code, edge_name in zip(candidate.track_codes, candidate.track_names):
+                    if edge_code[:9] == evidence_station and edge_name == track_name:
+                        add_element("轨道电路", edge_code, track_name, "占用证据", evidence_time=iso(evidence_time))
+
+    def split_values(value: str, separator: str) -> list[str]:
+        return [item for item in str(value or "").split(separator) if item]
+
+    def merge_unique(left: list[str], right: list[str]) -> list[str]:
+        result = list(left)
+        for item in right:
+            if item not in result:
+                result.append(item)
+        return result
+
+    # Collapse the individual signal-open attempts belonging to one cascading route
+    # establishment into a single canonical record.  The upstream/start signal opens
+    # last and closes first; the candidate path must also physically pass the earlier
+    # signal.  This is stronger than a time-only merge and avoids joining independent
+    # routes which merely happen to overlap in time.
+    chain_gap = float(getattr(args, "route_chain_gap", 5.0))
+    subordinate_ids: set[str] = set()
+    grouped_names: dict[str, list[str]] = defaultdict(list)
+    grouped_rows: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for parent in route_rows:
+        parent_time = parse_time(parent["open_time"])
+        parent_close = parse_time(parent["close_time"]) if parent.get("close_time") else None
+        passed_codes = set(parent.get("_passed_signal_codes", []))
+        if not passed_codes:
+            continue
+        for child in route_rows:
+            if child is parent or child.get("station_code") != parent.get("station_code"):
+                continue
+            if child.get("open_signal_code") not in passed_codes:
+                continue
+            child_time = parse_time(child["open_time"])
+            # passed_codes has already been restricted to the topology-continuous
+            # cascading batch.  Its earliest member can be more than one configured
+            # gap away from the outer start signal even though every adjacent change
+            # is within the gap, so do not reapply an absolute parent/child cutoff.
+            if child_time > parent_time:
+                continue
+            child_close = parse_time(child["close_time"]) if child.get("close_time") else None
+            if parent_close and child_close and parent_close > child_close:
+                continue
+            subordinate_ids.add(child["route_id"])
+            grouped_names[parent["route_id"]].append(child.get("open_signal", ""))
+            grouped_rows[parent["route_id"]].append(child)
+
+    if subordinate_ids:
+        route_rows = [row for row in route_rows if row["route_id"] not in subordinate_ids]
+        kept_ids = {row["route_id"] for row in route_rows}
+        route_element_rows = [row for row in route_element_rows if row["route_id"] in kept_ids]
+    for number, row in enumerate(route_rows, 1):
+        row["route_sequence"] = number
+        member_rows = [row]
+        seen_member_ids = {row["route_id"]}
+        for member in grouped_rows.get(row["route_id"], []):
+            if member["route_id"] not in seen_member_ids:
+                seen_member_ids.add(member["route_id"])
+                member_rows.append(member)
+
+        # The route-full moment is the event time at which the maximum number of
+        # signals in this establishment batch are simultaneously open.  In a normal
+        # cascading establishment this is the last (outermost start) signal opening.
+        member_intervals = [
+            (parse_time(member["open_time"]),
+             parse_time(member["close_time"]) if member.get("close_time") else None)
+            for member in member_rows
+        ]
+        event_times = sorted({opened for opened, _ in member_intervals})
+        full_time = event_times[0]
+        full_count = 0
+        for event_time in event_times:
+            active_count = sum(
+                opened <= event_time and (closed is None or event_time < closed)
+                for opened, closed in member_intervals
+            )
+            if active_count > full_count:
+                full_count, full_time = active_count, event_time
+        close_times = sorted(closed for _, closed in member_intervals if closed is not None)
+        release_time = next((closed for closed in close_times if closed >= full_time), None)
+        end_time = close_times[-1] if close_times else None
+        evidence_times = sorted(
+            parse_time(value) for value in split_values(row.get("evidence_times", ""), ",")
+            if value
+        )
+        after_time = next((value for value in evidence_times if value > full_time), None)
+        if after_time is None:
+            after_time = release_time or end_time or full_time
+
+        row["route_set_start_time"] = iso(min(opened for opened, _ in member_intervals))
+        row["route_before_time"] = iso(full_time - timedelta(milliseconds=1))
+        row["route_full_open_time"] = iso(full_time)
+        row["route_after_time"] = iso(after_time)
+        row["route_release_start_time"] = iso(release_time)
+        row["route_end_time"] = iso(end_time)
+        row["route_group_signal_count"] = len(member_rows)
+        row["route_full_open_signal_count"] = full_count
+        row["open_time"] = iso(full_time)
+        if end_time is not None:
+            row["close_time"] = iso(end_time)
+
+        members = [name for name in grouped_names.get(row["route_id"], []) if name]
+        if members:
+            row["notes"] = str(row.get("notes", "")) + "; 同批办理信号=" + "→".join(members)
+        row["notes"] = str(row.get("notes", "")) + (
+            f"; 进路最全时刻={iso(full_time)}({full_count}/{len(member_rows)}信号开放)"
+        )
+
+    for row in route_rows:
+        chain_names = merge_unique(
+            [row.get("open_signal", "")], split_values(row.get("via_signals", ""), ",")
+        )
+        chain_names = merge_unique(chain_names, split_values(row.get("end_signals", ""), ","))
+        chain_codes = merge_unique(
+            [row.get("open_signal_code", "")], split_values(row.get("via_signal_codes", ""), ",")
+        )
+        chain_codes = merge_unique(chain_codes, split_values(row.get("end_signal_codes", ""), ","))
+        row["signal_chain"] = "→".join(x for x in chain_names if x)
+        row["signal_chain_codes"] = ",".join(x for x in chain_codes if x)
+
+    # Keep the interlocking route records separate, but also build a complete route
+    # chain for display.  Two records are linkable when the first record terminates at
+    # the second record's start signal and the entire second record is still open at
+    # the first record's fullest moment.  This recovers a complete train path without
+    # losing the original two-route boundary at the shared signal.
+    for row in route_rows:
+        reference_time = parse_time(row.get("route_full_open_time") or row["open_time"])
+        segments = [row]
+        seen_route_ids = {row["route_id"]}
+        current = row
+        while True:
+            endpoint_codes = set(split_values(current.get("end_signal_codes", ""), ","))
+            if not endpoint_codes:
+                break
+            choices: list[tuple[datetime, dict[str, Any]]] = []
+            for child in route_rows:
+                if child["route_id"] in seen_route_ids:
+                    continue
+                if child.get("station_code", "")[:7] != row.get("station_code", "")[:7]:
+                    continue
+                if child.get("open_signal_code") not in endpoint_codes:
+                    continue
+                child_full = parse_time(child.get("route_full_open_time") or child["open_time"])
+                if child_full > reference_time:
+                    continue
+                release_text = child.get("route_release_start_time") or child.get("route_end_time") or child.get("close_time")
+                if release_text and reference_time >= parse_time(release_text):
+                    continue
+                choices.append((child_full, child))
+            if not choices:
+                break
+            _, current = max(choices, key=lambda item: item[0])
+            segments.append(current)
+            seen_route_ids.add(current["route_id"])
+
+        complete_signal_names: list[str] = []
+        complete_signal_codes: list[str] = []
+        complete_track_names: list[str] = []
+        complete_track_codes: list[str] = []
+        complete_switches: list[str] = []
+        complete_switch_codes: list[str] = []
+        complete_evidence_codes: list[str] = []
+        complete_evidence_times: list[str] = []
+        for segment in segments:
+            complete_signal_names = merge_unique(
+                complete_signal_names, split_values(segment.get("signal_chain", ""), "→")
+            )
+            complete_signal_codes = merge_unique(
+                complete_signal_codes, split_values(segment.get("signal_chain_codes", ""), ",")
+            )
+            for code, name in zip(
+                split_values(segment.get("track_circuit_codes", ""), ","),
+                split_values(segment.get("track_circuits", ""), "→"),
+            ):
+                if code not in complete_track_codes:
+                    complete_track_codes.append(code)
+                    complete_track_names.append(name)
+            complete_switches = merge_unique(
+                complete_switches, split_values(segment.get("required_switches", ""), ",")
+            )
+            complete_switch_codes = merge_unique(
+                complete_switch_codes, split_values(segment.get("required_switch_codes", ""), ",")
+            )
+            complete_evidence_codes = merge_unique(
+                complete_evidence_codes, split_values(segment.get("evidence_track_codes", ""), ",")
+            )
+            complete_evidence_times = merge_unique(
+                complete_evidence_times, split_values(segment.get("evidence_times", ""), ",")
+            )
+        release_times = sorted(
+            parse_time(segment["route_release_start_time"])
+            for segment in segments if segment.get("route_release_start_time")
+        )
+        end_times = sorted(
+            parse_time(segment["route_end_time"])
+            for segment in segments if segment.get("route_end_time")
+        )
+        row["complete_route_ids"] = ",".join(segment["route_id"] for segment in segments)
+        row["complete_route_segment_count"] = len(segments)
+        row["complete_signal_chain"] = "→".join(complete_signal_names)
+        row["complete_signal_chain_codes"] = ",".join(complete_signal_codes)
+        row["complete_track_circuits"] = "→".join(complete_track_names)
+        row["complete_track_circuit_codes"] = ",".join(complete_track_codes)
+        row["complete_required_switches"] = ",".join(complete_switches)
+        row["complete_required_switch_codes"] = ",".join(complete_switch_codes)
+        row["complete_evidence_track_codes"] = ",".join(complete_evidence_codes)
+        row["complete_evidence_times"] = ",".join(complete_evidence_times)
+        row["complete_end_signals"] = segments[-1].get("end_signals", "")
+        row["complete_end_signal_codes"] = segments[-1].get("end_signal_codes", "")
+        row["complete_route_set_start_time"] = min(
+            segment.get("route_set_start_time") or segment["open_time"] for segment in segments
+        )
+        row["complete_route_full_open_time"] = iso(reference_time)
+        row["complete_route_release_start_time"] = iso(release_times[0]) if release_times else ""
+        row["complete_route_end_time"] = iso(end_times[-1]) if end_times else ""
+        row["complete_route_group_signal_count"] = sum(
+            int(segment.get("route_group_signal_count") or 1) for segment in segments
+        )
+        if len(segments) > 1:
+            row["notes"] = str(row.get("notes", "")) + (
+                "; 完整进路链=" + row["complete_signal_chain"]
+                + f"({len(segments)}段基本进路)"
+            )
+
+    event_fields = ["time", "station_code", "station_name", "object_name", "object_code", "index",
+                    "old_value", "new_value", "old_state", "new_state"]
+    write_csv(output_dir / "signal_events.csv", signal_events, event_fields)
+    write_csv(output_dir / "switch_events.csv", switch_events, event_fields)
+    write_csv(output_dir / "track_events.csv", track_events, event_fields)
+    route_fields = ["route_id", "route_sequence", "station_code", "station_name", "open_signal",
+                    "open_signal_code", "approach_track_circuits", "approach_track_circuit_codes",
+                    "open_time", "close_time", "end_signals", "end_signal_codes",
+                    "route_set_start_time", "route_before_time", "route_full_open_time", "route_after_time",
+                    "route_release_start_time", "route_end_time", "route_group_signal_count",
+                    "route_full_open_signal_count",
+                    "via_signals", "via_signal_codes",
+                    "signal_chain", "signal_chain_codes",
+                    "complete_route_ids", "complete_route_segment_count",
+                    "complete_signal_chain", "complete_signal_chain_codes",
+                    "complete_track_circuits", "complete_track_circuit_codes",
+                    "complete_required_switches", "complete_required_switch_codes",
+                    "complete_evidence_track_codes", "complete_evidence_times",
+                    "complete_end_signals", "complete_end_signal_codes",
+                    "complete_route_set_start_time", "complete_route_full_open_time",
+                    "complete_route_release_start_time", "complete_route_end_time",
+                    "complete_route_group_signal_count",
+                    "track_circuits", "track_circuit_codes", "required_switches", "required_switch_codes",
+                    "occupied_sequence", "evidence_track_codes", "evidence_times",
+                    "matched_occupancy_count", "candidate_count", "route_kind", "confidence", "notes"]
+    write_csv(output_dir / "route_events.csv", route_rows, route_fields)
+    write_csv(output_dir / "route_element_index.csv", route_element_rows,
+              ["route_id", "station_code", "station_name", "open_time", "route_kind", "confidence",
+               "element_type", "element_code", "element_name", "role", "required_state", "evidence_time"])
+    write_csv(output_dir / "anomalies.csv", anomalies, ["time", "station_code", "category", "object_name", "detail"])
+    (output_dir / "mapping_report.json").write_text(json.dumps(mapping_report, ensure_ascii=False, indent=2), encoding="utf-8")
+    # 可作为 --code-map-json 的离线输入；不包含连接信息或密码。
+    code_map_cache = {station: {str(k): v for k, v in data.items()} for station, data in code_maps.items()}
+    (output_dir / "code_map_cache.json").write_text(
+        json.dumps(code_map_cache, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    summary = {
+        "generated_at": iso(datetime.now()),
+        "log": str(log_paths[0].resolve()) if len(log_paths) == 1 else " | ".join(str(x.resolve()) for x in log_paths),
+        "logs": [str(path.resolve()) for path in log_paths], "map": str(map_path.resolve()),
+        "station_prefix": station_prefix, "code_map_source": code_map_source, "stations": {},
+        "definitions": {
+            "signal": SIGNAL_LABEL, "switch": SWITCH_LABEL, "track": TRACK_LABEL,
+            "log_compatibility": "支持 replayYDSignal 十六进制帧及 signal-forward-server TDCS update cache 完整状态快照，可混合按时间拼接",
+            "tdcs_signal_normalization": "TDCS灯态1/4按关闭处理，2/3按开放处理；道岔2/3、轨道0/1/2保持原值",
+            "route_kind": "实际走行进路=候选路径获得后续轨道占用序列支持；候选进路=只有开放信号与拓扑/道岔条件支持",
+            "route_grouping": "同批信号必须拓扑连续且满足终端侧先开放、始端侧先关闭；每批仅保留最外侧始端的主进路记录",
+            "track_boundary_rule": "开放信号前方进路的首段和末段允许占用，不因首末段红光带否定开放信号或截断进路",
+            "limitation": "日志未提供按钮命令和原始进路号；分批使用信号生命周期、拓扑及道岔状态推断，轨道占用用于走行验证；replayYDSignal帧CRC仅保留未校验，TDCS使用服务端已解析的完整状态快照。",
+        },
+        "totals": {"signal_events": len(signal_events), "switch_events": len(switch_events),
+                   "track_events": len(track_events), "routes": len(route_rows),
+                   "route_elements": len(route_element_rows), "anomalies": len(anomalies),
+                   "duplicate_input_frames": duplicate_input_frames},
+    }
+    for station in station_codes:
+        routes = [x for x in route_rows if x["station_code"] == station]
+        summary["stations"][station] = {
+            "station_name": topologies[station].station_name, "first_time": iso(first_time.get(station)),
+            "last_time": iso(last_time.get(station)), "frames": frame_count[station],
+            "source_frames": dict(source_frame_count[station]),
+            "unique_snapshots": len(unique_frames[station]), "routes": len(routes),
+            "actual_routes": sum(x["route_kind"] == "实际走行进路" for x in routes),
+            "candidate_routes": sum(x["route_kind"] == "候选进路" for x in routes),
+            "unresolved_routes": sum(x["route_kind"] == "未解析" for x in routes),
+        }
+    (output_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    return summary
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="从信号日志、码位表和 .map 拓扑提取进路及设备状态事件")
+    parser.add_argument("--log", action="append", required=True,
+                        help="signal-data-service/TDCS signal-forward-server 日志；可重复提供并按时间拼接")
+    map_group = parser.add_mutually_exclusive_group(required=True)
+    map_group.add_argument("--map", help="SQLite 格式的 .map 数据平面图路径（兼容旧用法）")
+    map_group.add_argument("--map-dir", help="地图文件夹；结合7位站码自动查找 <站码>.map")
+    parser.add_argument("--station-code", action="append",
+                        help="推荐输入一个7位站码并分析整站；仍兼容重复输入9位场码")
+    parser.add_argument("--output-dir", default="signal_route_output", help="输出目录")
+    parser.add_argument("--encoding", default="utf-8", help="日志编码，默认 utf-8")
+    parser.add_argument("--code-map-json", help="离线码位 JSON；提供后不连接 PostgreSQL")
+    parser.add_argument("--pg-host", default="10.0.1.187")
+    parser.add_argument("--pg-port", type=int, default=5432)
+    parser.add_argument("--pg-db", default="teee_signal_dc")
+    parser.add_argument("--pg-user", default="postgres")
+    parser.add_argument("--pg-password", help="不建议直接写命令行，优先使用 SIGNAL_PG_PASSWORD")
+    parser.add_argument("--pg-schema", default="public")
+    parser.add_argument("--pg-table", default="t_signal_code_map")
+    parser.add_argument("--pg-tdcs-table", default="t_tdcs_signal_code_map")
+    parser.add_argument("--pg-timeout", type=float, default=10.0)
+    parser.add_argument("--route-window", type=float, default=300.0, help="开放后匹配轨道占用的秒数")
+    parser.add_argument("--route-chain-gap", type=float, default=5.0,
+                        help="相邻信号在该秒数内开放时视为同一次进路办理，默认 5 秒")
+    parser.add_argument("--max-route-depth", type=int, default=128, help="拓扑搜索最大轨道电路段数")
+    parser.add_argument("--max-candidates", type=int, default=500, help="每次开放最多搜索候选数")
+    parser.add_argument("--signal-open-timeout", type=float, default=300.0)
+    parser.add_argument("--switch-transition-timeout", type=float, default=10.0)
+    parser.add_argument("--track-occupied-timeout", type=float, default=600.0)
+    return parser
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    try:
+        if args.map_dir:
+            if not args.station_code or len(args.station_code) != 1:
+                raise ValueError("使用 --map-dir 时必须提供一个7位 --station-code")
+            args.map = str(resolve_map_path(args.map_dir, args.station_code[0]))
+        summary = analyze(args)
+    except (OSError, sqlite3.Error, PgError, ValueError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

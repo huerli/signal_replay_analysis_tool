@@ -1,0 +1,803 @@
+#!/usr/bin/env python3
+"""Qt 站场平面图：读取 .map 中的 WKB 几何并高亮进路。"""
+
+from __future__ import annotations
+
+import csv
+import math
+import sqlite3
+import struct
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QBrush
+from PySide6.QtWidgets import (
+    QFrame, QGraphicsEllipseItem, QGraphicsItem, QGraphicsPathItem,
+    QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView, QHBoxLayout,
+    QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+)
+
+
+SIGNAL_ROTATE_180_CODES = {
+    "0923483080300001",  # D24
+    "0923483080300002",  # D26
+}
+
+
+@dataclass
+class MapFeature:
+    feature_type: str
+    code: str
+    name: str
+    parts: list[list[tuple[float, float]]]
+    angle: float = 0.0
+    category: int = 0
+    direction: int = 0
+    posi_side: int = 0
+    function_type: int = 0
+
+
+def _read_wkb(data: bytes, offset: int = 0) -> tuple[list[list[tuple[float, float]]], int]:
+    """读取 Point/LineString/MultiLineString；返回线段集合和结束偏移。"""
+    if not data or offset + 5 > len(data):
+        return [], offset
+    endian = "<" if data[offset] == 1 else ">"
+    geom_type = struct.unpack_from(endian + "I", data, offset + 1)[0]
+    offset += 5
+    base_type = geom_type & 0xFF
+    dimensions = 3 if geom_type & 0x80000000 else 2
+    if geom_type & 0x20000000:  # EWKB SRID
+        offset += 4
+    if base_type == 1:
+        values = struct.unpack_from(endian + "d" * dimensions, data, offset)
+        offset += 8 * dimensions
+        return [[(values[0], -values[1])]], offset
+    if base_type == 2:
+        count = struct.unpack_from(endian + "I", data, offset)[0]
+        offset += 4
+        points: list[tuple[float, float]] = []
+        for _ in range(count):
+            values = struct.unpack_from(endian + "d" * dimensions, data, offset)
+            offset += 8 * dimensions
+            points.append((values[0], -values[1]))
+        return [points], offset
+    if base_type == 5:
+        count = struct.unpack_from(endian + "I", data, offset)[0]
+        offset += 4
+        parts: list[list[tuple[float, float]]] = []
+        for _ in range(count):
+            child, offset = _read_wkb(data, offset)
+            parts.extend(child)
+        return parts, offset
+    return [], offset
+
+
+def parse_wkb(data: Optional[bytes]) -> list[list[tuple[float, float]]]:
+    if not data:
+        return []
+    try:
+        return _read_wkb(bytes(data))[0]
+    except (IndexError, struct.error, ValueError):
+        return []
+
+
+def load_station_features(map_path: str, station_code: str) -> tuple[str, dict[str, list[MapFeature]]]:
+    station_prefix = str(station_code)[:7]
+    conn = sqlite3.connect(f"file:{Path(map_path).as_posix()}?mode=ro", uri=True)
+    try:
+        station = conn.execute(
+            "SELECT name FROM t_station WHERE code LIKE ? ORDER BY CASE WHEN yard_code='00' THEN 0 ELSE 1 END,code LIMIT 1",
+            (station_prefix + "%",),
+        ).fetchone()
+        station_name = station[0] if station else station_prefix
+        result: dict[str, list[MapFeature]] = {
+            x: [] for x in ("轨道", "轨道电路", "信号机", "道岔", "绝缘节", "标签")
+        }
+        queries = (
+            ("轨道", "SELECT c.code,COALESCE(c.name,''),g.geom,0,0,0,0 FROM t_track_graph g "
+                   "JOIN t_track_comm c ON c.code=g.code WHERE c.stcode=?"),
+            ("轨道电路", "SELECT c.code,COALESCE(c.name,''),g.geom,0,0,0,0 FROM t_track_circuit_graph g "
+                       "JOIN t_track_circuit_comm c ON c.code=g.code WHERE c.stcode=?"),
+            ("信号机", "SELECT c.code,COALESCE(c.name,''),g.geom,COALESCE(g.angle,0),"
+                    "COALESCE(c.direction,0),COALESCE(c.posi_side,0),COALESCE(c.function_type,0) "
+                    "FROM t_signal_graph g "
+                    "JOIN t_signal_comm c ON c.code=g.code WHERE c.stcode=?"),
+            ("道岔", "SELECT c.code,COALESCE(c.name,''),g.geom,0,0,0,0 FROM t_switch_graph g "
+                   "JOIN t_switch_comm c ON c.code=g.code WHERE c.stcode=?"),
+            ("绝缘节", "SELECT c.code,COALESCE(c.name,''),g.geom,0,0,0,0 FROM t_insulation_graph g "
+                    "JOIN t_insulation_comm c ON c.code=g.code WHERE c.stcode=?"),
+        )
+        for feature_type, query in queries:
+            for code, name, geom, angle, direction, posi_side, function_type in conn.execute(
+                query.replace("c.stcode=?", "c.stcode LIKE ?"), (station_prefix + "%",)
+            ):
+                parts = parse_wkb(geom)
+                if parts:
+                    result[feature_type].append(MapFeature(
+                        feature_type, str(code), str(name), parts, float(angle or 0), 0,
+                        int(direction or 0), int(posi_side or 0), int(function_type or 0)
+                    ))
+        for name, stcode, category, lblcode, code, angle, geom in conn.execute(
+            "SELECT COALESCE(name,''),stcode,category,lblcode,code,COALESCE(angle,0),geom "
+            "FROM t_label_graph WHERE stcode LIKE ? AND category IN (2,3,50,96)",
+            (station_prefix + "%",),
+        ):
+            parts = parse_wkb(geom)
+            if not parts:
+                continue
+            linked_type = "道岔" if category == 2 else "信号机" if category == 3 else "标注"
+            linked_code = str(lblcode or code or "")
+            result["标签"].append(
+                MapFeature(linked_type, linked_code, str(name), parts, float(angle or 0), int(category or 0))
+            )
+        return station_name, result
+    finally:
+        conn.close()
+
+
+def _path(parts: list[list[tuple[float, float]]]) -> QPainterPath:
+    path = QPainterPath()
+    for points in parts:
+        if not points:
+            continue
+        path.moveTo(*points[0])
+        for point in points[1:]:
+            path.lineTo(*point)
+    return path
+
+
+def _feature_rect(feature: MapFeature) -> QRectF:
+    points = [point for part in feature.parts for point in part]
+    if not points:
+        return QRectF()
+    xs, ys = [p[0] for p in points], [p[1] for p in points]
+    return QRectF(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+
+
+def _pen(color: str, width: float, style: Qt.PenStyle = Qt.PenStyle.SolidLine) -> QPen:
+    pen = QPen(QColor(color), width, style, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    pen.setCosmetic(True)
+    return pen
+
+
+class MapGraphicsView(QGraphicsView):
+    viewScaled = Signal()
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        self.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
+        self.setBackgroundBrush(QColor("#111315"))
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.BoundingRectViewportUpdate)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        factor = 1.18 if event.angleDelta().y() > 0 else 1 / 1.18
+        current = self.transform().m11()
+        if (factor > 1 and current < 500000) or (factor < 1 and current > 0.01):
+            self.scale(factor, factor)
+            self.viewScaled.emit()
+
+class RouteMapPanel(QWidget):
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.map_path = ""
+        self.station_code = ""
+        self.station_name = ""
+        self.features: dict[str, list[MapFeature]] = {}
+        self.feature_by_code: dict[str, MapFeature] = {}
+        self.items_by_code: dict[str, list[QGraphicsItem]] = {}
+        self.route_items: list[QGraphicsItem] = []
+        self.detail_labels: list[QGraphicsSimpleTextItem] = []
+        self.route_bounds = QRectF()
+        self.configured_tracks_by_station: dict[str, set[str]] = {}
+        self.configured_track_count = 0
+        self.signal_heads_by_code: dict[str, QGraphicsEllipseItem] = {}
+        self.signal_events_by_code: dict[str, list[tuple[str, int, int | None]]] = {}
+        self.track_events_by_code: dict[str, list[tuple[str, int, int | None]]] = {}
+        self.signal_adjacent_tracks: dict[str, set[str]] = {}
+        self.current_route_row: dict[str, str] = {}
+        self.route_phase = "full"
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 8, 0, 0)
+        layout.setSpacing(8)
+        toolbar = QHBoxLayout()
+        self.title = QLabel("尚未载入站场平面图")
+        self.title.setObjectName("sectionTitle")
+        toolbar.addWidget(self.title)
+        toolbar.addStretch()
+        toolbar.addWidget(self._legend("#e03131", "红光带/占用"))
+        toolbar.addWidget(self._legend("#20c760", "白光带/锁闭（绿色）"))
+        toolbar.addWidget(self._legend("#85888c", "出清"))
+        self.before_button = QPushButton("开放前")
+        self.full_button = QPushButton("完整开放")
+        self.after_button = QPushButton("开放后/走行")
+        self.phase_buttons = {
+            "before": self.before_button, "full": self.full_button, "after": self.after_button,
+        }
+        for phase, button in self.phase_buttons.items():
+            button.setCheckable(True)
+            button.setEnabled(False)
+            button.clicked.connect(lambda _checked=False, value=phase: self.show_route_phase(value))
+            toolbar.addWidget(button)
+        self.fit_route_button = QPushButton("适配进路")
+        self.fit_route_button.clicked.connect(self.fit_route)
+        self.fit_route_button.setEnabled(False)
+        toolbar.addWidget(self.fit_route_button)
+        self.fit_station_button = QPushButton("全站视图")
+        self.fit_station_button.clicked.connect(self.fit_station)
+        toolbar.addWidget(self.fit_station_button)
+        layout.addLayout(toolbar)
+
+        self.scene = QGraphicsScene(self)
+        self.view = MapGraphicsView()
+        self.view.setScene(self.scene)
+        self.view.viewScaled.connect(self._update_label_visibility)
+        self.view.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        layout.addWidget(self.view, 1)
+        self.info = QLabel("选择一条进路后，地图将高亮路径、占用证据、信号和道岔条件。")
+        self.info.setObjectName("muted")
+        layout.addWidget(self.info)
+
+    @staticmethod
+    def _legend(color: str, text: str) -> QWidget:
+        widget = QWidget()
+        row = QHBoxLayout(widget)
+        row.setContentsMargins(3, 0, 8, 0)
+        row.setSpacing(5)
+        dot = QLabel()
+        dot.setFixedSize(9, 9)
+        dot.setStyleSheet(f"background:{color};border-radius:4px;")
+        row.addWidget(dot)
+        label = QLabel(text)
+        label.setObjectName("muted")
+        row.addWidget(label)
+        return widget
+
+    def set_code_map_cache(self, data: dict[str, Any]) -> None:
+        self.configured_tracks_by_station = {
+            str(station): {str(name).strip() for name in values.get("12", []) if str(name).strip()}
+            for station, values in (data or {}).items() if isinstance(values, dict)
+        }
+
+    def load_station(self, map_path: str, station_code: str) -> None:
+        station_prefix = str(station_code)[:7]
+        self.map_path, self.station_code = map_path, station_prefix
+        self.station_name, self.features = load_station_features(map_path, station_prefix)
+        self.signal_adjacent_tracks = self._load_signal_adjacency(map_path, station_prefix)
+        self.feature_by_code = {
+            f.code: f for group_name, group in self.features.items() if group_name != "标签" for f in group
+        }
+        self.scene.clear()
+        self.items_by_code.clear()
+        self.route_items.clear()
+        self.detail_labels.clear()
+        self.signal_heads_by_code.clear()
+        self.route_bounds = QRectF()
+        self.title.setText(f"{self.station_name}  ·  {station_prefix}（整站）")
+
+        all_points = [point for group in self.features.values() for feature in group
+                      for part in feature.parts for point in part]
+        if all_points:
+            xs, ys = [p[0] for p in all_points], [p[1] for p in all_points]
+            bounds = QRectF(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+            pad = max(bounds.width(), bounds.height(), 0.001) * 0.04
+            self.scene.setSceneRect(bounds.adjusted(-pad, -pad, pad, pad))
+
+        for feature in self.features.get("轨道", []):
+            item = self.scene.addPath(_path(feature.parts), _pen("#85888c", 2.0))
+            self._tag(item, feature)
+            item.setZValue(0)
+        self.configured_track_count = 0
+        for feature in self.features.get("轨道电路", []):
+            configured_names = self.configured_tracks_by_station.get(feature.code[:9], set())
+            if feature.name not in configured_names:
+                continue
+            item = self.scene.addPath(_path(feature.parts), _pen("#c7c9cc", 3.8))
+            self._tag(item, feature)
+            item.setZValue(0.7)
+            self.configured_track_count += 1
+        for feature in self.features.get("绝缘节", []):
+            self._add_point(feature, "#d7b500", 0.8, 1, filled=True)
+        for feature in self.features.get("道岔", []):
+            self._add_point(feature, "#21a33a", 1.4, 2, diamond=True, filled=True)
+        for feature in self.features.get("信号机", []):
+            self._add_signal(feature)
+        for feature in self.features.get("标签", []):
+            self._add_graph_label(feature)
+        self.fit_station()
+        counts = "、".join(f"{name}{len(items)}" for name, items in self.features.items())
+        self.info.setText(
+            f"已载入：{counts}；码位股道加粗 {self.configured_track_count} 条。"
+            "可滚轮缩放、按住鼠标左键拖动。"
+        )
+
+    @staticmethod
+    def _load_signal_adjacency(map_path: str, station_prefix: str) -> dict[str, set[str]]:
+        conn = sqlite3.connect(f"file:{Path(map_path).as_posix()}?mode=ro", uri=True)
+        try:
+            nodes_by_signal: dict[str, set[str]] = {}
+            for node_code, up_signal, down_signal in conn.execute(
+                "SELECT code,upsignal,downsignal FROM t_insulation_comm WHERE stcode LIKE ?",
+                (station_prefix + "%",),
+            ):
+                for signal_code in (up_signal, down_signal):
+                    if signal_code:
+                        nodes_by_signal.setdefault(str(signal_code), set()).add(str(node_code))
+            tracks_by_node: dict[str, set[str]] = {}
+            for edge_code, from_code, to_code in conn.execute(
+                "SELECT code,from_code,to_code FROM t_track_circuit_comm "
+                "WHERE stcode LIKE ? OR substr(from_code,1,7)=? OR substr(to_code,1,7)=?",
+                (station_prefix + "%", station_prefix, station_prefix),
+            ):
+                for node_code in (from_code, to_code):
+                    if node_code:
+                        tracks_by_node.setdefault(str(node_code), set()).add(str(edge_code))
+            return {
+                signal_code: set().union(*(tracks_by_node.get(node, set()) for node in nodes))
+                for signal_code, nodes in nodes_by_signal.items()
+            }
+        finally:
+            conn.close()
+
+    def _add_graph_label(self, feature: MapFeature) -> None:
+        if not feature.parts or not feature.parts[0] or not feature.name:
+            return
+        x, y = feature.parts[0][0]
+        label = QGraphicsSimpleTextItem(feature.name)
+        if feature.category == 50:
+            font = QFont("Microsoft YaHei UI", 11, QFont.Weight.Bold)
+            color = "#e1dc00"
+        elif feature.category == 96:
+            font = QFont("Microsoft YaHei UI", 9, QFont.Weight.DemiBold)
+            color = "#d8d300"
+        elif feature.category == 3:
+            font = QFont("Microsoft YaHei UI", 8, QFont.Weight.DemiBold)
+            color = "#e1dc00"
+            self.detail_labels.append(label)
+        elif feature.category == 2:
+            font = QFont("Microsoft YaHei UI", 8, QFont.Weight.Bold)
+            color = "#55c765"
+            self.detail_labels.append(label)
+        else:
+            font = QFont("Microsoft YaHei UI", 8)
+            color = "#d8d300"
+            self.detail_labels.append(label)
+        label.setFont(font)
+        label.setBrush(QColor(color))
+        label.setPos(x, y)
+        # graph表中的angle用于确定图元侧向，参考平面图中的设备名称保持水平阅读。
+        label.setRotation(0)
+        label.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+        self._tag(label, feature)
+        label.setZValue(4)
+        self.scene.addItem(label)
+
+    def _add_point(self, feature: MapFeature, color: str, size_factor: float, z: float,
+                   diamond: bool = False, filled: bool = False) -> QGraphicsItem:
+        x, y = feature.parts[0][0]
+        radius = 2.1 * size_factor
+        brush = QBrush(QColor(color if filled else "#ffffff"))
+        if diamond:
+            path = QPainterPath()
+            path.moveTo(0, -radius)
+            path.lineTo(radius, 0)
+            path.lineTo(0, radius)
+            path.lineTo(-radius, 0)
+            path.closeSubpath()
+            item = self.scene.addPath(path, _pen(color, 1.2), brush)
+        else:
+            item = self.scene.addEllipse(-radius, -radius, radius * 2, radius * 2,
+                                         _pen(color, 1.2), brush)
+        item.setPos(x, y)
+        item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+        self._tag(item, feature)
+        item.setZValue(z)
+        return item
+
+    @staticmethod
+    def _signal_vector(feature: MapFeature) -> tuple[float, float]:
+        effective_angle = feature.angle + (180.0 if feature.code in SIGNAL_ROTATE_180_CODES else 0.0)
+        radians = math.radians(effective_angle)
+        vx, vy = math.cos(radians), math.sin(radians)
+        length = math.hypot(vx, vy) or 1.0
+        return vx / length, vy / length
+
+    @staticmethod
+    def _signal_head_offset(feature: MapFeature, radius: float = 6.0,
+                            mast_distance: float = 12.0) -> tuple[float, float]:
+        vx, vy = RouteMapPanel._signal_vector(feature)
+        # (-vy, vx) is the left-hand normal of the angle vector. posi_side=2
+        # selects the opposite hand and mirrors the lamp around the mast.
+        hand = -1.0 if feature.posi_side == 2 else 1.0
+        lateral_x, lateral_y = -vy * radius * hand, vx * radius * hand
+        return vx * mast_distance + lateral_x, vy * mast_distance + lateral_y
+
+    def _add_signal(self, feature: MapFeature) -> QGraphicsItem:
+        x, y = feature.parts[0][0]
+        vx, vy = self._signal_vector(feature)
+        mast_length = 20.0
+        path = QPainterPath()
+        path.moveTo(0, 0)
+        path.lineTo(vx * mast_length, vy * mast_length)
+        mast = self.scene.addPath(path, _pen("#e2c900", 1.6))
+        mast.setPos(x, y)
+        mast.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+        mast.setZValue(3)
+        self._tag(mast, feature)
+        anchor_radius = 2.5
+        anchor = QGraphicsEllipseItem(
+            -anchor_radius, -anchor_radius, anchor_radius * 2, anchor_radius * 2, mast
+        )
+        anchor.setPen(_pen("#ffd400", 2.0))
+        anchor.setBrush(QBrush(QColor("#111315")))
+        radius = 6.0
+        head = QGraphicsEllipseItem(-radius, -radius, radius * 2, radius * 2, mast)
+        head_x, head_y = self._signal_head_offset(feature, radius)
+        head.setPos(head_x, head_y)
+        head.setPen(_pen("#8a929c", 1.4))
+        head.setBrush(QBrush(QColor("#59616a")))
+        head.setData(0, feature.feature_type)
+        head.setData(1, feature.code)
+        head.setData(2, feature.name)
+        head.setToolTip(f"信号机  {feature.name}\n{feature.code}")
+        self.signal_heads_by_code[feature.code] = head
+        return mast
+
+    @staticmethod
+    def _signal_colors(value: int | None, function_type: int = 0) -> tuple[str, str]:
+        is_shunting = function_type == 5
+        if value == 3:
+            return ("#f7f8fa", "#d9dde2") if is_shunting else ("#20c760", "#71e39a")
+        if value == 4:
+            return ("#063cff", "#5d79ff") if is_shunting else ("#e03131", "#ff6b6b")
+        return "#59616a", "#8a929c"
+
+    def load_signal_events(self, path: str | Path) -> None:
+        events: dict[str, list[tuple[str, int, int | None]]] = {}
+        event_path = Path(path)
+        if event_path.exists():
+            with event_path.open("r", encoding="utf-8-sig", newline="") as fh:
+                for row in csv.DictReader(fh):
+                    code = str(row.get("object_code", "")).strip()
+                    try:
+                        value = int(str(row.get("new_value", "")).strip())
+                    except ValueError:
+                        continue
+                    try:
+                        old_value = int(str(row.get("old_value", "")).strip())
+                    except ValueError:
+                        old_value = None
+                    if code:
+                        events.setdefault(code, []).append((str(row.get("time", "")), value, old_value))
+        self.signal_events_by_code = {
+            code: sorted(values, key=lambda item: item[0]) for code, values in events.items()
+        }
+        self.set_signal_time(None)
+
+    def set_signal_time(self, time_text: str | None, inferred_open: set[str] | None = None,
+                        inferred_closed: set[str] | None = None,
+                        route_track_codes: set[str] | None = None,
+                        active_signal_codes: set[str] | None = None,
+                        forced_open: set[str] | None = None,
+                        forced_closed: set[str] | None = None) -> None:
+        inferred_open = inferred_open or set()
+        inferred_closed = inferred_closed or set()
+        route_track_codes = route_track_codes or set()
+        forced_open = forced_open or set()
+        forced_closed = forced_closed or set()
+        for code, head in self.signal_heads_by_code.items():
+            if active_signal_codes is not None and code not in active_signal_codes:
+                head.setBrush(QBrush(Qt.BrushStyle.NoBrush))
+                head.setPen(_pen("#59616a", 1.2))
+                feature = self.feature_by_code.get(code)
+                name = feature.name if feature else ""
+                head.setToolTip(f"信号机  {name}\n{code}\n未参与当前选中进路")
+                continue
+            state: int | None = None
+            source = "无直接状态"
+            state_time = ""
+            events = self.signal_events_by_code.get(code, [])
+            for event_time, value, _ in events:
+                if time_text and event_time > time_text:
+                    break
+                state = value
+                state_time = event_time
+                source = f"日志保持值 {event_time}"
+            if state is None and time_text:
+                # If loading starts between two updates, the next change's old_value brackets
+                # the state at the requested time and is safer than a hard-coded default.
+                for event_time, _, old_value in events:
+                    if event_time > time_text and old_value is not None:
+                        state = old_value
+                        state_time = event_time
+                        source = f"后续变化前值反推 {event_time}"
+                        break
+            if state is None and code in inferred_open:
+                state, source = 3, "由连续进路前后信号推断开放"
+            elif state is None and code in inferred_closed:
+                state, source = 4, "由连续进路终端信号推断关闭"
+            if code in forced_open:
+                state, source = 3, "当前进路始端，按开放信号显示"
+            elif code in forced_closed:
+                state, source = 4, "当前进路终端，按关闭信号显示"
+            # The first and last circuit of a route are allowed to be occupied while
+            # the protecting signal remains open.  Do not turn an observed open aspect
+            # into a synthetic closed aspect merely because an adjacent route circuit
+            # is occupied; preserve the log state and show the circuit independently.
+            feature = self.feature_by_code.get(code)
+            fill, border = self._signal_colors(state, feature.function_type if feature else 0)
+            head.setBrush(QBrush(QColor(fill)))
+            head.setPen(_pen(border, 1.4))
+            name = feature.name if feature else ""
+            is_shunting = bool(feature and feature.function_type == 5)
+            label = {
+                3: "开放（白灯）" if is_shunting else "开放（绿灯）",
+                4: "关闭（蓝灯）" if is_shunting else "关闭（红灯）",
+            }.get(state, "未知")
+            signal_kind = "调车信号" if is_shunting else "列车信号"
+            head.setToolTip(
+                f"信号机  {name}\n{code}\n类型：{signal_kind}\n状态：{label}\n依据：{source}"
+            )
+
+    def load_track_events(self, path: str | Path) -> None:
+        events: dict[str, list[tuple[str, int, int | None]]] = {}
+        event_path = Path(path)
+        if event_path.exists():
+            with event_path.open("r", encoding="utf-8-sig", newline="") as fh:
+                for row in csv.DictReader(fh):
+                    try:
+                        value = int(str(row.get("new_value", "")).strip())
+                    except ValueError:
+                        continue
+                    try:
+                        old_value = int(str(row.get("old_value", "")).strip())
+                    except ValueError:
+                        old_value = None
+                    for code in str(row.get("object_code", "")).split(","):
+                        code = code.strip()
+                        if code:
+                            events.setdefault(code, []).append((str(row.get("time", "")), value, old_value))
+        self.track_events_by_code = {
+            code: sorted(values, key=lambda item: item[0]) for code, values in events.items()
+        }
+
+    def _track_state_at(self, code: str, time_text: str) -> tuple[int | None, str]:
+        state: int | None = None
+        source = "无直接状态"
+        events = self.track_events_by_code.get(code, [])
+        for event_time, value, _ in events:
+            if event_time > time_text:
+                break
+            state, source = value, f"日志保持值 {event_time}"
+        if state is None:
+            for event_time, _, old_value in events:
+                if event_time > time_text and old_value is not None:
+                    return old_value, f"后续变化前值反推 {event_time}"
+        return state, source
+
+    def _track_was_occupied(self, code: str, start_time: str, end_time: str) -> bool:
+        return any(
+            value == 1 and start_time <= event_time <= end_time
+            for event_time, value, _ in self.track_events_by_code.get(code, [])
+        )
+
+    def _tag(self, item: QGraphicsItem, feature: MapFeature) -> None:
+        item.setData(0, feature.feature_type)
+        item.setData(1, feature.code)
+        item.setData(2, feature.name)
+        item.setToolTip(f"{feature.feature_type}  {feature.name}\n{feature.code}")
+        self.items_by_code.setdefault(feature.code, []).append(item)
+
+    def clear_route(self) -> None:
+        for item in self.route_items:
+            if item.scene() is self.scene:
+                self.scene.removeItem(item)
+        self.route_items.clear()
+        self.route_bounds = QRectF()
+        self.fit_route_button.setEnabled(False)
+
+    @staticmethod
+    def _codes(value: str) -> list[str]:
+        return [x.strip().split("=", 1)[0] for x in str(value or "").split(",") if x.strip()]
+
+    def highlight_route(self, row: dict[str, str]) -> None:
+        self.current_route_row = dict(row)
+        for button in self.phase_buttons.values():
+            button.setEnabled(True)
+        self.show_route_phase("full")
+
+    def show_route_phase(self, phase: str) -> None:
+        if not self.current_route_row:
+            return
+        row = self.current_route_row
+        phase = phase if phase in self.phase_buttons else "full"
+        self.route_phase = phase
+        for name, button in self.phase_buttons.items():
+            button.setChecked(name == phase)
+        fallback_after = max(self._codes(
+            row.get("complete_evidence_times", "") or row.get("evidence_times", "")
+        ), default="")
+        time_text = {
+            "before": row.get("route_before_time", "") or row.get("route_set_start_time", ""),
+            "full": row.get("complete_route_full_open_time", "") or row.get("route_full_open_time", "") or row.get("open_time", ""),
+            "after": row.get("route_after_time", "") or fallback_after or row.get("close_time", ""),
+        }[phase]
+        self._render_route(row, time_text, phase)
+
+    def _render_route(self, row: dict[str, str], display_time: str, phase: str) -> None:
+        station_code = row.get("station_code", "")
+        if self.map_path and station_code and station_code[:7] != self.station_code:
+            self.load_station(self.map_path, station_code)
+        complete_signal_codes = self._codes(
+            row.get("complete_signal_chain_codes", "") or row.get("signal_chain_codes", "")
+        )
+        complete_end_codes = set(self._codes(
+            row.get("complete_end_signal_codes", "") or row.get("end_signal_codes", "")
+        ))
+        route_open_codes = set(complete_signal_codes) - complete_end_codes
+        if not route_open_codes:
+            route_open_codes = set(self._codes(row.get("open_signal_code", ""))) | set(
+                self._codes(row.get("via_signal_codes", ""))
+            )
+        inferred_open = route_open_codes if phase != "before" else set()
+        inferred_closed = complete_end_codes
+        active_signal_codes = inferred_open | inferred_closed
+        if phase == "before":
+            active_signal_codes |= route_open_codes
+        path_codes = self._codes(
+            row.get("complete_track_circuit_codes", "") or row.get("track_circuit_codes", "")
+        )
+        start_signal_codes = self._codes(row.get("open_signal_code", ""))
+        approach_codes = self._codes(row.get("approach_track_circuit_codes", ""))
+        if not approach_codes and start_signal_codes:
+            approach_codes = list(
+                self.signal_adjacent_tracks.get(start_signal_codes[0], set()) - set(path_codes)
+            )
+        first_track_code = path_codes[0] if path_codes else ""
+        last_track_code = path_codes[-1] if path_codes else ""
+        self.set_signal_time(
+            display_time or None, inferred_open, inferred_closed, set(path_codes), active_signal_codes,
+            set(), set()
+        )
+        self.clear_route()
+        open_time = row.get("complete_route_full_open_time", "") or row.get("open_time", "")
+        for code in path_codes:
+            feature = self.feature_by_code.get(code)
+            if not feature:
+                continue
+            state, source = self._track_state_at(code, display_time)
+            was_occupied = self._track_was_occupied(code, open_time, display_time)
+            if state == 1:
+                boundary_text = "（首段允许占用）" if code == first_track_code else (
+                    "（末段允许占用）" if code == last_track_code else "（中间走行区段）"
+                )
+                color, width, state_name = "#e03131", 6.2, "红光带/占用" + boundary_text
+            elif state == 2:
+                color, width, state_name = "#20c760", 5.4, "白光带/锁闭且空闲（绿色显示）"
+            elif was_occupied:
+                color, width, state_name = "#85888c", 4.6, "已占用后出清"
+            elif phase == "before":
+                color, width, state_name = "#aeb5bc", 3.4, "进路完整开放前/未见锁闭值"
+                source = "完整开放前时刻；原始轨道值=" + (str(state) if state is not None else "无")
+            else:
+                color, width, state_name = "#20c760", 5.4, "进路已建立、尚未占用（白光带，绿色显示）"
+                if state != 2:
+                    source = "由连续进路锁闭关系推断；原始轨道值=" + (str(state) if state is not None else "无")
+            z = 12 if state == 1 else 11 if state == 2 else 10
+            item = self.scene.addPath(_path(feature.parts), _pen(color, width))
+            self._tag(item, feature)
+            item.setToolTip(
+                f"进路轨道电路  {feature.name}\n{feature.code}\n状态：{state_name}"
+                f"\n显示时刻：{display_time}\n依据：{source}"
+            )
+            item.setZValue(z)
+            self.route_items.append(item)
+            self.route_bounds = self.route_bounds.united(_feature_rect(feature))
+        approach_states: list[str] = []
+        for code in approach_codes:
+            if code in path_codes:
+                continue
+            feature = self.feature_by_code.get(code)
+            if not feature:
+                continue
+            state, source = self._track_state_at(code, display_time)
+            was_occupied = self._track_was_occupied(code, open_time, display_time)
+            if state == 1:
+                color, width, state_name = "#e03131", 6.2, "接近区段占用"
+            elif state == 2:
+                color, width, state_name = "#20c760", 5.4, "接近区段锁闭且空闲"
+            elif was_occupied:
+                color, width, state_name = "#85888c", 4.8, "接近区段已出清"
+            else:
+                color, width, state_name = "#c7c9cc", 4.2, "接近区段空闲"
+            item = self.scene.addPath(_path(feature.parts), _pen(color, width))
+            self._tag(item, feature)
+            item.setToolTip(
+                f"始端信号外方接近区段  {feature.name}\n{feature.code}\n状态：{state_name}"
+                f"\n显示时刻：{display_time}\n依据：{source}"
+            )
+            item.setZValue(13 if state == 1 else 9)
+            self.route_items.append(item)
+            self.route_bounds = self.route_bounds.united(_feature_rect(feature))
+            approach_states.append(f"{feature.name}={state_name.replace('接近区段', '')}")
+        for code, color, radius_factor in (
+            (row.get("open_signal_code", ""), "#1971c2", 4.0),
+            *[(x, "#15aabf", 3.5) for x in self._codes(row.get("via_signal_codes", ""))],
+            *[(x, "#7048e8", 4.0) for x in self._codes(row.get("end_signal_codes", ""))],
+        ):
+            self._highlight_point(code, color, radius_factor)
+        for code in self._codes(
+            row.get("complete_required_switch_codes", "") or row.get("required_switch_codes", "")
+        ):
+            self._highlight_point(code, "#f59f00", 4.5)
+        self.fit_route_button.setEnabled(not self.route_bounds.isNull())
+        signal_chain = row.get("complete_signal_chain", "") or row.get("signal_chain", "") or "→".join(
+            [x for x in [row.get("open_signal", ""), row.get("via_signals", "").replace(",", "→"),
+                         row.get("end_signals", "").replace(",", "→")] if x]
+        )
+        phase_name = {"before": "完整开放前", "full": "进路最全/完整开放", "after": "开放后/首次走行"}[phase]
+        segment_count = row.get("complete_route_segment_count", "")
+        group_count = row.get("complete_route_group_signal_count", "") or row.get("route_group_signal_count", "")
+        full_count = group_count if int(segment_count or 1) > 1 else row.get("route_full_open_signal_count", "")
+        count_text = f"  最全时信号 {full_count}/{group_count}" if full_count and group_count else ""
+        segment_text = f"  基本进路 {segment_count}段" if int(segment_count or 1) > 1 else ""
+        approach_text = "  始端外方 " + "、".join(approach_states) if approach_states else ""
+        self.info.setText(
+            f"进路 {row.get('route_id', '')}　信号链 {signal_chain or '未确定'}　"
+            f"{row.get('route_kind', '')} / 可信度{row.get('confidence', '')}　{phase_name}{count_text}{segment_text}　状态时刻 {display_time}"
+            f"　首段/末段允许占用{approach_text}"
+        )
+        self.fit_route()
+
+    def _highlight_point(self, code: str, color: str, factor: float) -> None:
+        feature = self.feature_by_code.get(code)
+        if not feature or not feature.parts or not feature.parts[0]:
+            return
+        x, y = feature.parts[0][0]
+        radius = 2.5 * factor
+        if feature.feature_type == "信号机":
+            parents = [item for item in self.items_by_code.get(code, []) if item.scene() is self.scene]
+            parent = parents[0] if parents else None
+            item = QGraphicsEllipseItem(-radius, -radius, radius * 2, radius * 2, parent)
+            head_x, head_y = self._signal_head_offset(feature)
+            item.setPos(head_x, head_y)
+            if parent is None:
+                item.setPos(x, y)
+                item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+                self.scene.addItem(item)
+        else:
+            item = self.scene.addEllipse(-radius, -radius, radius * 2, radius * 2)
+            item.setPos(x, y)
+            item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+        item.setPen(_pen(color, 2.8))
+        item.setBrush(QBrush(QColor(255, 255, 255, 35)))
+        self._tag(item, feature)
+        item.setZValue(15)
+        self.route_items.append(item)
+        point_rect = QRectF(x, y, 0.0000001, 0.0000001)
+        self.route_bounds = self.route_bounds.united(point_rect)
+
+    def fit_station(self) -> None:
+        rect = self.scene.sceneRect()
+        if not rect.isNull():
+            self.view.fitInView(rect, Qt.AspectRatioMode.KeepAspectRatio)
+            self._update_label_visibility()
+
+    def fit_route(self) -> None:
+        if not self.route_bounds.isNull():
+            station_span = max(self.scene.sceneRect().width(), self.scene.sceneRect().height(), 0.0001)
+            pad = max(self.route_bounds.width(), self.route_bounds.height(), station_span / 200) * 0.25
+            self.view.fitInView(self.route_bounds.adjusted(-pad, -pad, pad, pad), Qt.AspectRatioMode.KeepAspectRatio)
+            self._update_label_visibility()
+
+    def _update_label_visibility(self) -> None:
+        visible = self.view.transform().m11() >= 0.18
+        for label in self.detail_labels:
+            label.setVisible(visible)

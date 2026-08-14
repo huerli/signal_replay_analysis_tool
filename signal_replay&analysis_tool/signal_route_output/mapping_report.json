@@ -1,0 +1,44 @@
+{
+  "092348308": {
+    "station_name": "江村机务折返点",
+    "code_map_counts": {
+      "2": 40,
+      "3": 63,
+      "12": 45,
+      "13": 46
+    },
+    "map_counts": {
+      "signals": 66,
+      "switches": 42,
+      "track_circuit_edges": 97,
+      "track_circuit_names": 57
+    },
+    "missing_in_map": {
+      "signals": [],
+      "switches": [],
+      "track_circuits": [
+        "D32G"
+      ]
+    }
+  },
+  "092348310": {
+    "station_name": "江村南机务段",
+    "code_map_counts": {
+      "2": 13,
+      "3": 21,
+      "12": 15,
+      "13": 16
+    },
+    "map_counts": {
+      "signals": 21,
+      "switches": 13,
+      "track_circuit_edges": 32,
+      "track_circuit_names": 19
+    },
+    "missing_in_map": {
+      "signals": [],
+      "switches": [],
+      "track_circuits": []
+    }
+  }
+}
