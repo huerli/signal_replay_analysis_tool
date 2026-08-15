@@ -31,7 +31,7 @@ import socket
 import sqlite3
 import struct
 import sys
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -91,17 +91,26 @@ def parse_java_value_map(value: str) -> dict[str, int]:
     return result
 
 
-def normalize_tdcs_signal_value(value: int) -> int:
-    """Normalize TDCS aspects to the analyzer's open(3)/closed(4) states.
+def normalize_tdcs_signal_value(value: int, is_shunting: bool = False) -> int:
+    """Normalize a TDCS aspect to the analyzer's open(3)/closed(4) state.
 
-    TDCS uses 1 for a red aspect, 2 for a permissive green/white aspect,
-    and the shunting indications already use 3/4 for white/blue.
+    Train signals use red(1) as closed and permissive aspects(2/3) as open. Shunting
+    signals use permissive white(2/3) as open, while both red(1) and blue(4)
+    are closed. TDCS sources in use encode the white aspect with either 2 or 3.
+    Values that do not belong to the signal type become unknown(0) so they
+    can be reported as anomalous instead of being mistaken for an aspect.
     """
-    if value in (2, 3):
-        return 3
-    if value in (1, 4):
-        return 4
-    return value
+    if is_shunting:
+        if value in (2, 3):
+            return 3
+        if value in (1, 4):
+            return 4
+    else:
+        if value in (2, 3):
+            return 3
+        if value == 1:
+            return 4
+    return 0
 
 
 def write_csv(path: Path, rows: list[dict[str, Any]], fields: list[str]) -> None:
@@ -501,8 +510,9 @@ class StationTopology:
         self.signal_name_by_code: dict[str, str] = {}
         self.signal_direction_by_code: dict[str, Optional[int]] = {}
         self.signal_posi_side_by_code: dict[str, int] = {}
+        self.signal_function_type_by_name: dict[str, int] = {}
         for row in conn.execute(
-            f"SELECT code,name,direction,COALESCE(posi_side,1) FROM t_signal_comm "
+            f"SELECT code,name,direction,COALESCE(posi_side,1),COALESCE(function_type,0) FROM t_signal_comm "
             f"WHERE stcode {station_op} ? AND COALESCE(name,'')<>''",
             (station_value,),
         ):
@@ -511,6 +521,7 @@ class StationTopology:
             self.signal_name_by_code[item["code"]] = item["name"]
             self.signal_direction_by_code[item["code"]] = item["direction"]
             self.signal_posi_side_by_code[item["code"]] = int(row[3] or 1)
+            self.signal_function_type_by_name[item["name"]] = int(row[4] or 0)
         self.switch_name_by_code = {
             row[0]: row[1].strip() for row in conn.execute(
                 f"SELECT code,name FROM t_switch_comm WHERE stcode {station_op} ? AND COALESCE(name,'')<>''",
@@ -537,16 +548,17 @@ class StationTopology:
         self.edges: list[Edge] = []
         self.adj: dict[str, list[int]] = defaultdict(list)
         self.track_codes_by_name: dict[str, list[str]] = defaultdict(list)
+        physical_track_edges: dict[str, list[int]] = defaultdict(list)
         edge_where = (
             "stcode LIKE ? OR substr(from_code,1,7)=? OR substr(to_code,1,7)=?"
             if whole_station else "stcode=?"
         )
         edge_params = ((station_value, station_code[:7], station_code[:7]) if whole_station else (station_value,))
         for row in conn.execute(
-            "SELECT code,from_code,to_code,name,switches,positions FROM t_track_circuit_comm WHERE " + edge_where,
+            "SELECT code,from_code,to_code,name,switches,positions,tracks FROM t_track_circuit_comm WHERE " + edge_where,
             edge_params,
         ):
-            edge_id, a, b, name, switches, positions = row
+            edge_id, a, b, name, switches, positions, tracks = row
             switch_codes, pos = split_csv(switches), split_csv(positions)
             requirements: dict[str, int] = {}
             req_text: list[str] = []
@@ -571,9 +583,51 @@ class StationTopology:
             self.edges.append(edge)
             self.adj[edge.a].append(index)
             self.adj[edge.b].append(index)
+            for track_code in split_csv(tracks):
+                physical_track_edges[track_code].append(index)
 
-    def approach_tracks(self, signal_code: str) -> tuple[list[str], list[str]]:
+        if whole_station:
+            physical_connections = {
+                str(code): (str(from_code or ""), str(to_code or ""))
+                for code, from_code, to_code in conn.execute(
+                    "SELECT code,from_code,to_code FROM t_track_comm WHERE stcode LIKE ?",
+                    (station_value,),
+                )
+            }
+            linked_boundaries: set[tuple[str, str]] = set()
+            for track_code, edge_indexes in physical_track_edges.items():
+                if len(edge_indexes) < 2 or track_code not in physical_connections:
+                    continue
+                signal_codes = set(physical_connections[track_code]) - {""}
+                boundaries: list[tuple[str, int]] = []
+                for edge_index in edge_indexes:
+                    edge = self.edges[edge_index]
+                    signal_nodes = {
+                        node for code in signal_codes
+                        for node in self.nodes_by_signal_code.get(code, [])
+                    }
+                    if edge.a in signal_nodes and edge.b not in signal_nodes:
+                        boundaries.append((edge.b, edge_index))
+                    elif edge.b in signal_nodes and edge.a not in signal_nodes:
+                        boundaries.append((edge.a, edge_index))
+                for left_index, (left_node, left_edge_index) in enumerate(boundaries):
+                    for right_node, right_edge_index in boundaries[left_index + 1:]:
+                        if self.edges[left_edge_index].edge_id[:9] == self.edges[right_edge_index].edge_id[:9]:
+                            continue
+                        pair = tuple(sorted((left_node, right_node)))
+                        if left_node == right_node or pair in linked_boundaries:
+                            continue
+                        linked_boundaries.add(pair)
+                        connector = Edge(f"LINK:{track_code}", left_node, right_node, "")
+                        connector_index = len(self.edges)
+                        self.edges.append(connector)
+                        self.adj[left_node].append(connector_index)
+                        self.adj[right_node].append(connector_index)
+
+    def approach_tracks(self, signal_code: str,
+                        switch_states_by_code: dict[str, int] | None = None) -> tuple[list[str], list[str]]:
         """Return the tracks on the rear/approach side of a signal."""
+        switch_states_by_code = switch_states_by_code or {}
         codes: list[str] = []
         names: list[str] = []
         for node in self.nodes_by_signal_code.get(signal_code, []):
@@ -591,24 +645,74 @@ class StationTopology:
                 )
                 if is_route_forward or edge.edge_id in codes:
                     continue
+                if any(
+                    switch_states_by_code.get(code) != required_state
+                    for code, required_state in edge.requirements.items()
+                    if code in switch_states_by_code
+                ):
+                    continue
                 codes.append(edge.edge_id)
                 names.append(edge.track_name)
         return names, codes
 
     def candidates(self, signal_code: str, switch_states_by_code: dict[str, int],
                    max_depth: int, max_candidates: int,
-                   pass_signal_codes: set[str] | None = None) -> list[Candidate]:
+                   pass_signal_codes: set[str] | None = None,
+                   signal_states_by_code: dict[str, int] | None = None) -> list[Candidate]:
         if signal_code not in self.signal_name_by_code:
             return []
         signal_name = self.signal_name_by_code[signal_code]
         signal_direction = self.signal_direction_by_code.get(signal_code)
+        start_is_shunting = self.signal_function_type_by_name.get(signal_name) == 5
         starts = self.nodes_by_signal_code.get(signal_code, [])
         pass_signal_codes = pass_signal_codes or set()
+        signal_states_by_code = signal_states_by_code or {}
+        open_signal_codes = pass_signal_codes | {
+            code for code, state in signal_states_by_code.items() if state == 3
+        }
+        open_signal_codes.discard(signal_code)
+
+        def is_shunting_signal(code: str) -> bool:
+            name = self.signal_name_by_code.get(code, "")
+            return self.signal_function_type_by_name.get(name) == 5
+
+        def is_entry_signal(code: str) -> bool:
+            name = self.signal_name_by_code.get(code, "")
+            return self.signal_function_type_by_name.get(name) == 1
+
+        def is_valid_endpoint(code: str, node: str, path: list[int]) -> bool:
+            if code == signal_code or not path:
+                return False
+            incoming_edge = self.edges[path[-1]]
+            role = self.signal_role_by_node.get((code, node))
+            faces_arriving_route = (
+                (role == "up" and incoming_edge.b == node)
+                or (role == "down" and incoming_edge.a == node)
+            )
+            if not faces_arriving_route:
+                return False
+            if code in open_signal_codes:
+                return False
+            if start_is_shunting:
+                return True
+            if is_shunting_signal(code) or is_entry_signal(code):
+                return False
+            state = signal_states_by_code.get(code)
+            return state is None or state == 4
 
         def active(edge: Edge) -> bool:
             # 已知状态必须匹配；跨场但日志未提供状态时保留为低可信候选，而不是截断整条进路。
             return all(code not in switch_states_by_code or switch_states_by_code[code] == value
                        for code, value in edge.requirements.items())
+
+        def merged_requirements(edges: list[Edge]) -> tuple[dict[str, int], bool]:
+            merged: dict[str, int] = {}
+            for edge in edges:
+                for code, value in edge.requirements.items():
+                    if code in merged and merged[code] != value:
+                        return merged, True
+                    merged[code] = value
+            return merged, False
 
         result: list[Candidate] = []
         seen_signatures: set[tuple[Any, ...]] = set()
@@ -619,21 +723,29 @@ class StationTopology:
                 for edge in edges:
                     current = edge.b if edge.a == current else edge.a
                     for code in self.signal_codes_by_node.get(current, []):
-                        if code in pass_signal_codes and code not in codes:
+                        if code in open_signal_codes and code not in codes:
                             codes.append(code)
                 return [self.signal_name_by_code.get(code, code) for code in codes], codes
 
-            stack: list[tuple[str, list[int], set[str]]] = [(start, [], {start})]
-            while stack and len(result) < max_candidates:
-                node, path, visited_nodes = stack.pop()
+            queue = deque([(start, [], {start}, {})])
+            best_state_depth: dict[tuple[str, tuple[tuple[str, int], ...]], int] = {
+                (start, ()): 0
+            }
+            expansion_count = 0
+            expansion_limit = max(1000, max_candidates * 10)
+            while queue and len(result) < max_candidates and expansion_count < expansion_limit:
+                node, path, visited_nodes, path_requirements = queue.popleft()
+                expansion_count += 1
                 endpoint_codes = [
                     code for code in self.signal_codes_by_node.get(node, [])
-                    if code != signal_code and self.signal_direction_by_code.get(code) == signal_direction
-                    and code not in pass_signal_codes
+                    if is_valid_endpoint(code, node, path)
                 ]
                 endpoint_signals = [self.signal_name_by_code.get(code, code) for code in endpoint_codes]
                 if path and endpoint_codes:
                     edges = [self.edges[i] for i in path]
+                    switch_requirements, conflicting_requirements = merged_requirements(edges)
+                    if conflicting_requirements:
+                        continue
                     signature = (start, node, tuple(e.edge_id for e in edges))
                     if signature not in seen_signatures:
                         seen_signatures.add(signature)
@@ -641,10 +753,32 @@ class StationTopology:
                         result.append(Candidate(
                             start, node, endpoint_signals, endpoint_codes,
                             passed_names, passed_codes,
-                            [e.track_name for e in edges],
-                            [e.edge_id for e in edges],
+                            [e.track_name for e in edges if e.track_name],
+                            [e.edge_id for e in edges if e.track_name],
                             list(dict.fromkeys(x for e in edges for x in e.requirement_text)),
-                            {code: value for e in edges for code, value in e.requirements.items()},
+                            switch_requirements,
+                            any(e.ambiguous_requirement for e in edges)
+                            or any(code not in switch_states_by_code for e in edges for code in e.requirements),
+                        ))
+                    continue
+                if path and not start_is_shunting and any(
+                    code != signal_code and is_entry_signal(code)
+                    for code in self.signal_codes_by_node.get(node, [])
+                ):
+                    edges = [self.edges[i] for i in path]
+                    switch_requirements, conflicting_requirements = merged_requirements(edges)
+                    if conflicting_requirements:
+                        continue
+                    signature = (start, node, tuple(e.edge_id for e in edges))
+                    if signature not in seen_signatures:
+                        seen_signatures.add(signature)
+                        passed_names, passed_codes = passed_signals(edges)
+                        result.append(Candidate(
+                            start, node, [], [], passed_names, passed_codes,
+                            [e.track_name for e in edges if e.track_name],
+                            [e.edge_id for e in edges if e.track_name],
+                            list(dict.fromkeys(x for e in edges for x in e.requirement_text)),
+                            switch_requirements,
                             any(e.ambiguous_requirement for e in edges)
                             or any(code not in switch_states_by_code for e in edges for code in e.requirements),
                         ))
@@ -654,7 +788,7 @@ class StationTopology:
                 forward_signal_codes = (
                     [signal_code] if not path else [
                         code for code in self.signal_codes_by_node.get(node, [])
-                        if code in pass_signal_codes
+                        if code in open_signal_codes
                         and self.signal_direction_by_code.get(code) == signal_direction
                     ]
                 )
@@ -690,20 +824,39 @@ class StationTopology:
                     next_edges.append((edge_index, other))
                 if not next_edges and path:
                     edges = [self.edges[i] for i in path]
+                    switch_requirements, conflicting_requirements = merged_requirements(edges)
+                    if conflicting_requirements:
+                        continue
                     signature = (start, node, tuple(e.edge_id for e in edges))
                     if signature not in seen_signatures:
                         seen_signatures.add(signature)
                         passed_names, passed_codes = passed_signals(edges)
                         result.append(Candidate(
                             start, node, [], [], passed_names, passed_codes,
-                            [e.track_name for e in edges], [e.edge_id for e in edges],
+                            [e.track_name for e in edges if e.track_name],
+                            [e.edge_id for e in edges if e.track_name],
                             list(dict.fromkeys(x for e in edges for x in e.requirement_text)),
-                            {code: value for e in edges for code, value in e.requirements.items()},
+                            switch_requirements,
                             any(e.ambiguous_requirement for e in edges)
                             or any(code not in switch_states_by_code for e in edges for code in e.requirements),
                         ))
                 for edge_index, other in next_edges:
-                    stack.append((other, path + [edge_index], visited_nodes | {other}))
+                    edge = self.edges[edge_index]
+                    next_requirements = dict(path_requirements)
+                    conflict = False
+                    for code, value in edge.requirements.items():
+                        if code in next_requirements and next_requirements[code] != value:
+                            conflict = True
+                            break
+                        next_requirements[code] = value
+                    if conflict:
+                        continue
+                    next_path = path + [edge_index]
+                    state_key = (other, tuple(sorted(next_requirements.items())))
+                    if best_state_depth.get(state_key, max_depth + 1) <= len(next_path):
+                        continue
+                    best_state_depth[state_key] = len(next_path)
+                    queue.append((other, next_path, visited_nodes | {other}, next_requirements))
         return result
 
 
@@ -826,6 +979,7 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
     signal_events: list[dict[str, Any]] = []
     switch_events: list[dict[str, Any]] = []
     track_events: list[dict[str, Any]] = []
+    frame_rows: list[dict[str, Any]] = []
     open_attempts: list[dict[str, Any]] = []
     pending_signal: dict[tuple[str, str], dict[str, Any]] = {}
     pending_switch4: dict[tuple[str, str], datetime] = {}
@@ -836,6 +990,7 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
     first_time: dict[str, datetime] = {}
     last_time: dict[str, datetime] = {}
     station_signal_states: dict[str, int] = {}
+    station_signal_present_codes: set[str] = set()
     station_switch_states: dict[str, int] = {}
     seen_input_frames: set[tuple[datetime, str, str]] = set()
     duplicate_input_frames = 0
@@ -849,7 +1004,13 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                 light_map = parse_java_value_map(match.group("lights"))
                 switch_map = parse_java_value_map(match.group("switches"))
                 rail_map = parse_java_value_map(match.group("rails"))
-                aa = [normalize_tdcs_signal_value(light_map.get(name, 4)) for name in cm.get(3, [])]
+                aa = [
+                    normalize_tdcs_signal_value(
+                        light_map.get(name, 1),
+                        topo.signal_function_type_by_name.get(name) == 5,
+                    )
+                    for name in cm.get(3, [])
+                ]
                 bb = [switch_map.get(name, 2) for name in cm.get(2, [])]
                 cc = [rail_map.get(name, 0) for name in cm.get(12, [])]
                 fingerprint = hashlib.sha256(
@@ -880,6 +1041,11 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                     bad = True
             if bad:
                 continue
+            frame_rows.append({
+                "time": iso(timestamp), "station_code": station,
+                "station_name": topologies[station].station_name,
+                "source_kind": source_kind,
+            })
             frame_count[station] += 1
             source_frame_count[station][source_kind] += 1
             unique_frames[station].add((bytes(aa), bytes(bb), bytes(cc)))
@@ -889,6 +1055,7 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
             for name, value in zip(cm.get(3, []), aa):
                 signal_code = topo.signals_by_name.get(name, {}).get("code", "")
                 if signal_code:
+                    station_signal_present_codes.add(signal_code)
                     station_signal_states[signal_code] = value
             for name, value in zip(cm.get(2, []), bb):
                 switch_code = topo.switch_code_by_name.get(name, "")
@@ -909,6 +1076,7 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                         continue
                     event = {
                         "time": iso(timestamp), "station_code": station, "station_name": topo.station_name,
+                        "source_kind": source_kind,
                         "object_name": name,
                         "object_code": (
                             topo.signals_by_name.get(name, {}).get("code", "") if kind == "signal" else
@@ -925,8 +1093,10 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                         if value == 3 and prior != 3:
                             attempt = {"station": station, "name": name, "open": timestamp, "close": None,
                                        "initial": prior is None,
+                                       "source_kind": source_kind,
                                        "signal_code": topo.signals_by_name.get(name, {}).get("code", ""),
                                        "signal_states_by_code": station_signal_states.copy(),
+                                       "signal_present_codes": station_signal_present_codes.copy(),
                                        "switch_states_by_code": station_switch_states.copy()}
                             open_attempts.append(attempt)
                             pending_signal[key] = attempt
@@ -1027,6 +1197,7 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
         candidates = route_topo.candidates(
             attempt["signal_code"], attempt["switch_states_by_code"],
             args.max_route_depth, args.max_candidates, continuation_codes,
+            attempt["signal_states_by_code"],
         )
         window_end = opened + timedelta(seconds=args.route_window)
         later_occupancy = [
@@ -1039,7 +1210,9 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
             scored.append((matched, -len(candidate.track_names), candidate, relevant, direction))
         scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
         best = scored[0] if scored else None
-        approach_names, approach_codes = route_topo.approach_tracks(attempt["signal_code"])
+        approach_names, approach_codes = route_topo.approach_tracks(
+            attempt["signal_code"], attempt["switch_states_by_code"]
+        )
         if best:
             matched, _, candidate, relevant, direction = best
             relevant_set = set(relevant)
@@ -1067,11 +1240,20 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                 note_parts.append("路径包含无法解释的道岔位置约束")
             if candidate.passed_signals:
                 note_parts.append("同批开放中间信号=" + "→".join(candidate.passed_signals))
+            if not candidate.end_signal_codes:
+                note_parts.append("无终点信号，按道岔状态延伸至可达边界")
+            unknown_end_signals = [
+                name for name, code in zip(candidate.end_signals, candidate.end_signal_codes)
+                if code not in attempt.get("signal_present_codes", set())
+            ]
+            if unknown_end_signals:
+                note_parts.append("终端信号无同期状态=" + "→".join(unknown_end_signals))
             if alternative_paths:
                 note_parts.append("备选=" + " | ".join(alternative_paths))
             row = {
                 "route_id": route_id, "route_sequence": number,
                 "station_code": station, "station_name": topo.station_name,
+                "signal_source": attempt.get("source_kind", ""),
                 "open_signal": attempt["name"],
                 "open_signal_code": attempt["signal_code"],
                 "approach_track_circuits": "→".join(approach_names),
@@ -1098,6 +1280,7 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
             row = {
                 "route_id": route_id, "route_sequence": number,
                 "station_code": station, "station_name": topo.station_name,
+                "signal_source": attempt.get("source_kind", ""),
                 "open_signal": attempt["name"],
                 "open_signal_code": attempt["signal_code"],
                 "approach_track_circuits": "→".join(approach_names),
@@ -1263,10 +1446,10 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
         row["signal_chain_codes"] = ",".join(x for x in chain_codes if x)
 
     # Keep the interlocking route records separate, but also build a complete route
-    # chain for display.  Two records are linkable when the first record terminates at
-    # the second record's start signal and the entire second record is still open at
-    # the first record's fullest moment.  This recovers a complete train path without
-    # losing the original two-route boundary at the shared signal.
+    # chain for display. Two records are linkable when the first record terminates at
+    # the second record's start signal and their established intervals overlap. The
+    # first segment's occupancy evidence takes priority so an already-running later
+    # route is not attached to a new, unsupported upstream candidate.
     for row in route_rows:
         reference_time = parse_time(row.get("route_full_open_time") or row["open_time"])
         segments = [row]
@@ -1276,6 +1459,12 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
             endpoint_codes = set(split_values(current.get("end_signal_codes", ""), ","))
             if not endpoint_codes:
                 break
+            current_full = parse_time(current.get("route_full_open_time") or current["open_time"])
+            current_end_text = (
+                current.get("route_release_start_time") or current.get("route_end_time")
+                or current.get("close_time")
+            )
+            current_end = parse_time(current_end_text) if current_end_text else None
             choices: list[tuple[datetime, dict[str, Any]]] = []
             for child in route_rows:
                 if child["route_id"] in seen_route_ids:
@@ -1285,10 +1474,18 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                 if child.get("open_signal_code") not in endpoint_codes:
                     continue
                 child_full = parse_time(child.get("route_full_open_time") or child["open_time"])
-                if child_full > reference_time:
+                child_end_text = (
+                    child.get("route_release_start_time") or child.get("route_end_time")
+                    or child.get("close_time")
+                )
+                child_end = parse_time(child_end_text) if child_end_text else None
+                if current_end and child_full >= current_end:
                     continue
-                release_text = child.get("route_release_start_time") or child.get("route_end_time") or child.get("close_time")
-                if release_text and reference_time >= parse_time(release_text):
+                if child_end and current_full >= child_end:
+                    continue
+                root_has_evidence = bool(row.get("evidence_times"))
+                child_has_evidence = bool(child.get("evidence_times"))
+                if not root_has_evidence and child_has_evidence:
                     continue
                 choices.append((child_full, child))
             if not choices:
@@ -1296,6 +1493,11 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
             _, current = max(choices, key=lambda item: item[0])
             segments.append(current)
             seen_route_ids.add(current["route_id"])
+
+        reference_time = max(
+            parse_time(segment.get("route_full_open_time") or segment["open_time"])
+            for segment in segments
+        )
 
         complete_signal_names: list[str] = []
         complete_signal_codes: list[str] = []
@@ -1366,12 +1568,51 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                 + f"({len(segments)}段基本进路)"
             )
 
-    event_fields = ["time", "station_code", "station_name", "object_name", "object_code", "index",
+    # A downstream basic route that is already part of a longer complete route
+    # must not remain as a second, partial route in the main result. Reassign its
+    # searchable elements to the complete-route root before removing the duplicate.
+    complete_owner: dict[str, str] = {}
+    roots_by_id = {row["route_id"]: row for row in route_rows}
+    complete_roots = sorted(
+        route_rows,
+        key=lambda item: int(item.get("complete_route_segment_count") or 1),
+        reverse=True,
+    )
+    for root in complete_roots:
+        member_ids = split_values(root.get("complete_route_ids", ""), ",")
+        for member_id in member_ids[1:]:
+            complete_owner.setdefault(member_id, root["route_id"])
+    if complete_owner:
+        route_rows = [row for row in route_rows if row["route_id"] not in complete_owner]
+        merged_element_rows: list[dict[str, Any]] = []
+        seen_elements: set[tuple[str, str, str, str]] = set()
+        for element in route_element_rows:
+            owner_id = complete_owner.get(element["route_id"], element["route_id"])
+            owner = roots_by_id.get(owner_id)
+            if owner:
+                element["route_id"] = owner_id
+                element["open_time"] = owner.get("open_time", "")
+                element["route_kind"] = owner.get("route_kind", "")
+                element["confidence"] = owner.get("confidence", "")
+            signature = (
+                element["route_id"], element.get("element_type", ""),
+                element.get("element_code", ""), element.get("role", ""),
+            )
+            if signature not in seen_elements:
+                seen_elements.add(signature)
+                merged_element_rows.append(element)
+        route_element_rows = merged_element_rows
+        for number, row in enumerate(route_rows, 1):
+            row["route_sequence"] = number
+
+    event_fields = ["time", "station_code", "station_name", "source_kind", "object_name", "object_code", "index",
                     "old_value", "new_value", "old_state", "new_state"]
     write_csv(output_dir / "signal_events.csv", signal_events, event_fields)
     write_csv(output_dir / "switch_events.csv", switch_events, event_fields)
     write_csv(output_dir / "track_events.csv", track_events, event_fields)
-    route_fields = ["route_id", "route_sequence", "station_code", "station_name", "open_signal",
+    write_csv(output_dir / "frame_times.csv", frame_rows,
+              ["time", "station_code", "station_name", "source_kind"])
+    route_fields = ["route_id", "route_sequence", "station_code", "station_name", "signal_source", "open_signal",
                     "open_signal_code", "approach_track_circuits", "approach_track_circuit_codes",
                     "open_time", "close_time", "end_signals", "end_signal_codes",
                     "route_set_start_time", "route_before_time", "route_full_open_time", "route_after_time",
@@ -1410,13 +1651,13 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
         "definitions": {
             "signal": SIGNAL_LABEL, "switch": SWITCH_LABEL, "track": TRACK_LABEL,
             "log_compatibility": "支持 replayYDSignal 十六进制帧及 signal-forward-server TDCS update cache 完整状态快照，可混合按时间拼接",
-            "tdcs_signal_normalization": "TDCS灯态1/4按关闭处理，2/3按开放处理；道岔2/3、轨道0/1/2保持原值",
+            "tdcs_signal_normalization": "列车信号红灯1=关闭、允许灯色2/3=开放；调车信号白灯2/3=开放、红灯1或蓝灯4=关闭；道岔2/3、轨道0/1/2保持原值",
             "route_kind": "实际走行进路=候选路径获得后续轨道占用序列支持；候选进路=只有开放信号与拓扑/道岔条件支持",
             "route_grouping": "同批信号必须拓扑连续且满足终端侧先开放、始端侧先关闭；每批仅保留最外侧始端的主进路记录",
             "track_boundary_rule": "开放信号前方进路的首段和末段允许占用，不因首末段红光带否定开放信号或截断进路",
             "limitation": "日志未提供按钮命令和原始进路号；分批使用信号生命周期、拓扑及道岔状态推断，轨道占用用于走行验证；replayYDSignal帧CRC仅保留未校验，TDCS使用服务端已解析的完整状态快照。",
         },
-        "totals": {"signal_events": len(signal_events), "switch_events": len(switch_events),
+        "totals": {"frames": len(frame_rows), "signal_events": len(signal_events), "switch_events": len(switch_events),
                    "track_events": len(track_events), "routes": len(route_rows),
                    "route_elements": len(route_element_rows), "anomalies": len(anomalies),
                    "duplicate_input_frames": duplicate_input_frames},

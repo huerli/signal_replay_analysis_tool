@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import csv
+import bisect
 import math
 import sqlite3
 import struct
@@ -200,6 +201,8 @@ class RouteMapPanel(QWidget):
         self.signal_heads_by_code: dict[str, QGraphicsEllipseItem] = {}
         self.signal_events_by_code: dict[str, list[tuple[str, int, int | None]]] = {}
         self.track_events_by_code: dict[str, list[tuple[str, int, int | None]]] = {}
+        self.frame_times_by_station: dict[str, list[str]] = {}
+        self.current_frame_time = ""
         self.signal_adjacent_tracks: dict[str, set[str]] = {}
         self.current_route_row: dict[str, str] = {}
         self.route_phase = "full"
@@ -214,14 +217,15 @@ class RouteMapPanel(QWidget):
         toolbar.addWidget(self.title)
         toolbar.addStretch()
         toolbar.addWidget(self._legend("#e03131", "红光带/占用"))
-        toolbar.addWidget(self._legend("#20c760", "白光带/锁闭（绿色）"))
+        toolbar.addWidget(self._legend("#9b6bdf", "YD进路（紫色）"))
+        toolbar.addWidget(self._legend("#20c760", "其他信号源进路（绿色）"))
         toolbar.addWidget(self._legend("#62666b", "出清"))
         self.zoom_indicator = QLabel("缩放 --")
         self.zoom_indicator.setObjectName("muted")
         toolbar.addWidget(self.zoom_indicator)
-        self.before_button = QPushButton("开放前")
-        self.full_button = QPushButton("完整开放")
-        self.after_button = QPushButton("开放后/走行")
+        self.before_button = QPushButton("前一帧")
+        self.full_button = QPushButton("当前帧")
+        self.after_button = QPushButton("后一帧")
         self.phase_buttons = {
             "before": self.before_button, "full": self.full_button, "after": self.after_button,
         }
@@ -407,7 +411,14 @@ class RouteMapPanel(QWidget):
 
     @staticmethod
     def _signal_vector(feature: MapFeature) -> tuple[float, float]:
-        effective_angle = feature.angle + (180.0 if feature.code in SIGNAL_ROTATE_180_CODES else 0.0)
+        # direction=3 is used by station-boundary signals. Keep their mast
+        # perpendicular to the track; the opposite installation side reverses
+        # the complete symbol so paired entrance signals sit above/below it.
+        boundary_rotation = 180.0 if feature.direction == 3 and feature.posi_side == 2 else 0.0
+        effective_angle = (
+            feature.angle + boundary_rotation
+            + (180.0 if feature.code in SIGNAL_ROTATE_180_CODES else 0.0)
+        )
         radians = math.radians(effective_angle)
         vx, vy = math.cos(radians), math.sin(radians)
         length = math.hypot(vx, vy) or 1.0
@@ -433,7 +444,9 @@ class RouteMapPanel(QWidget):
         mast = self.scene.addPath(path, _pen("#e2c900", 1.6))
         mast.setPos(x, y)
         mast.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
-        mast.setZValue(3)
+        # Boundary-signal masts run along the track after direction correction.
+        # Keep them above route overlays so the stem is not hidden by the path.
+        mast.setZValue(16 if feature.direction == 3 else 3)
         self._tag(mast, feature)
         anchor_radius = 2.5
         anchor = QGraphicsEllipseItem(
@@ -572,6 +585,25 @@ class RouteMapPanel(QWidget):
             code: sorted(values, key=lambda item: item[0]) for code, values in events.items()
         }
 
+    def load_frame_times(self, path: str | Path) -> None:
+        frames: dict[str, set[str]] = {}
+        frame_path = Path(path)
+        if frame_path.exists():
+            with frame_path.open("r", encoding="utf-8-sig", newline="") as fh:
+                for row in csv.DictReader(fh):
+                    station_code = str(row.get("station_code", "")).strip()
+                    time_text = str(row.get("time", "")).strip()
+                    if station_code and time_text:
+                        frames.setdefault(station_code, set()).add(time_text)
+        if not frames:
+            for events_by_code in (self.signal_events_by_code, self.track_events_by_code):
+                for code, events in events_by_code.items():
+                    for time_text, _, _ in events:
+                        frames.setdefault(code[:9], set()).add(time_text)
+        self.frame_times_by_station = {
+            station: sorted(times) for station, times in frames.items()
+        }
+
     def _track_state_at(self, code: str, time_text: str) -> tuple[int | None, str]:
         state: int | None = None
         source = "无直接状态"
@@ -613,9 +645,29 @@ class RouteMapPanel(QWidget):
 
     def highlight_route(self, row: dict[str, str]) -> None:
         self.current_route_row = dict(row)
+        self.current_frame_time = self._route_reference_time(self.current_route_row)
         for button in self.phase_buttons.values():
             button.setEnabled(True)
         self.show_route_phase("full")
+
+    @staticmethod
+    def _route_reference_time(row: dict[str, str]) -> str:
+        return (
+            row.get("complete_route_full_open_time", "")
+            or row.get("route_full_open_time", "")
+            or row.get("open_time", "")
+        )
+
+    def _station_frame_times(self, station_code: str) -> list[str]:
+        exact = self.frame_times_by_station.get(station_code, [])
+        if exact:
+            return exact
+        prefix = station_code[:7]
+        return sorted({
+            time_text
+            for code, times in self.frame_times_by_station.items() if code.startswith(prefix)
+            for time_text in times
+        })
 
     def show_route_phase(self, phase: str) -> None:
         if not self.current_route_row:
@@ -623,17 +675,25 @@ class RouteMapPanel(QWidget):
         row = self.current_route_row
         phase = phase if phase in self.phase_buttons else "full"
         self.route_phase = phase
+        reference_time = self._route_reference_time(row)
+        frame_times = self._station_frame_times(row.get("station_code", ""))
+        if phase == "full" or not self.current_frame_time:
+            time_text = reference_time
+        elif phase == "before":
+            index = bisect.bisect_left(frame_times, self.current_frame_time) - 1
+            time_text = frame_times[index] if index >= 0 else self.current_frame_time
+        else:
+            index = bisect.bisect_right(frame_times, self.current_frame_time)
+            time_text = frame_times[index] if index < len(frame_times) else self.current_frame_time
+        self.current_frame_time = time_text
         for name, button in self.phase_buttons.items():
-            button.setChecked(name == phase)
-        fallback_after = max(self._codes(
-            row.get("complete_evidence_times", "") or row.get("evidence_times", "")
-        ), default="")
-        time_text = {
-            "before": row.get("route_before_time", "") or row.get("route_set_start_time", ""),
-            "full": row.get("complete_route_full_open_time", "") or row.get("route_full_open_time", "") or row.get("open_time", ""),
-            "after": row.get("route_after_time", "") or fallback_after or row.get("close_time", ""),
-        }[phase]
-        self._render_route(row, time_text, phase)
+            button.setChecked(name == "full" and time_text == reference_time)
+        render_phase = (
+            "before" if time_text < reference_time
+            else "full" if time_text == reference_time
+            else "after"
+        )
+        self._render_route(row, time_text, render_phase)
 
     def _render_route(self, row: dict[str, str], display_time: str, phase: str) -> None:
         station_code = row.get("station_code", "")
@@ -651,8 +711,10 @@ class RouteMapPanel(QWidget):
                 self._codes(row.get("via_signal_codes", ""))
             )
         inferred_open = route_open_codes if phase != "before" else set()
-        inferred_closed = complete_end_codes
-        active_signal_codes = inferred_open | inferred_closed
+        # Keep a topology-only terminal visible, but do not fabricate a closed
+        # aspect when the selected time has no signal event for it.
+        inferred_closed: set[str] = set()
+        active_signal_codes = inferred_open | complete_end_codes
         if phase == "before":
             active_signal_codes |= route_open_codes
         path_codes = self._codes(
@@ -672,26 +734,35 @@ class RouteMapPanel(QWidget):
         )
         self.clear_route()
         open_time = row.get("complete_route_full_open_time", "") or row.get("open_time", "")
+        route_color = "#9b6bdf" if row.get("signal_source", "").lower() == "yd" else "#20c760"
+        route_color_name = "紫色" if row.get("signal_source", "").lower() == "yd" else "绿色"
         for code in path_codes:
             feature = self.feature_by_code.get(code)
             if not feature:
                 continue
             state, source = self._track_state_at(code, display_time)
             was_occupied = self._track_was_occupied(code, open_time, display_time)
+            configured_tracks = self.configured_tracks_by_station.get(code[:9], set())
+            has_track_circuit = feature.name in configured_tracks
+            if not has_track_circuit and state != 1 and not was_occupied:
+                self.route_bounds = self.route_bounds.united(_feature_rect(feature))
+                continue
             if state == 1:
                 boundary_text = "（首段允许占用）" if code == first_track_code else (
                     "（末段允许占用）" if code == last_track_code else "（中间走行区段）"
                 )
                 color, width, state_name = "#e03131", 6.2, "红光带/占用" + boundary_text
             elif state == 2:
-                color, width, state_name = "#20c760", 5.4, "白光带/锁闭且空闲（绿色显示）"
+                color, width = route_color, 5.4
+                state_name = f"白光带/锁闭且空闲（{route_color_name}显示）"
+            elif phase in ("before", "after"):
+                self.route_bounds = self.route_bounds.united(_feature_rect(feature))
+                continue
             elif was_occupied:
                 color, width, state_name = "#62666b", 4.6, "已占用后出清"
-            elif phase == "before":
-                color, width, state_name = "#aeb5bc", 3.4, "进路完整开放前/未见锁闭值"
-                source = "完整开放前时刻；原始轨道值=" + (str(state) if state is not None else "无")
             else:
-                color, width, state_name = "#20c760", 5.4, "进路已建立、尚未占用（白光带，绿色显示）"
+                color, width = route_color, 5.4
+                state_name = f"进路已建立、尚未占用（{route_color_name}显示）"
                 if state != 2:
                     source = "由连续进路锁闭关系推断；原始轨道值=" + (str(state) if state is not None else "无")
             z = 12 if state == 1 else 11 if state == 2 else 10
@@ -746,7 +817,12 @@ class RouteMapPanel(QWidget):
             [x for x in [row.get("open_signal", ""), row.get("via_signals", "").replace(",", "→"),
                          row.get("end_signals", "").replace(",", "→")] if x]
         )
-        phase_name = {"before": "完整开放前", "full": "进路最全/完整开放", "after": "开放后/首次走行"}[phase]
+        reference_time = self._route_reference_time(row)
+        phase_name = (
+            "当前进路帧" if display_time == reference_time
+            else "前一帧回放" if display_time < reference_time
+            else "后一帧回放"
+        )
         segment_count = row.get("complete_route_segment_count", "")
         group_count = row.get("complete_route_group_signal_count", "") or row.get("route_group_signal_count", "")
         full_count = group_count if int(segment_count or 1) > 1 else row.get("route_full_open_signal_count", "")

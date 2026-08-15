@@ -146,7 +146,7 @@ QScrollBar::handle:vertical:hover { background: #91a6b8; }
 
 FIELD_TITLES = {
     "route_id": "进路唯一编码", "route_sequence": "序号", "station_code": "站场码",
-    "station_name": "站场", "open_signal": "始端信号", "open_signal_code": "信号编码",
+    "station_name": "站场", "signal_source": "信号源", "open_signal": "始端信号", "open_signal_code": "信号编码",
     "approach_track_circuits": "始端外方接近区段", "approach_track_circuit_codes": "接近区段编码",
     "open_time": "进路最全/开放时间", "close_time": "进路结束时间", "end_signals": "终端信号",
     "end_signal_codes": "终端编码", "via_signals": "接续信号",
@@ -250,6 +250,11 @@ class ResultTable(QWidget):
         self.count_label = QLabel("0 条")
         self.count_label.setObjectName("muted")
         toolbar.addWidget(self.count_label)
+        self.copy_button = QPushButton("复制整条记录")
+        self.copy_button.setEnabled(False)
+        self.copy_button.setVisible(name == "进路分析")
+        self.copy_button.clicked.connect(self.copy_current_row)
+        toolbar.addWidget(self.copy_button)
         layout.addLayout(toolbar)
 
         splitter = QSplitter(Qt.Orientation.Vertical)
@@ -333,6 +338,7 @@ class ResultTable(QWidget):
         self.count_label.setText(f"{len(selected):,} 条")
         self._adjust_columns()
         self.detail.clear()
+        self.copy_button.setEnabled(False)
 
     def _adjust_columns(self) -> None:
         header = self.table.horizontalHeader()
@@ -349,11 +355,14 @@ class ResultTable(QWidget):
         indexes = self.table.selectionModel().selectedRows()
         if not indexes:
             self.detail.clear()
+            self.copy_button.setEnabled(False)
             return
         row = _resolve_row(self.rows, self.model, indexes[0].row())
         if row is None:
             self.detail.clear()
+            self.copy_button.setEnabled(False)
             return
+        self.copy_button.setEnabled(True)
         self.rowSelected.emit(row)
         parts = []
         for field in self.headers:
@@ -365,6 +374,18 @@ class ResultTable(QWidget):
                     f"<td style='padding:4px 0'>{html.escape(str(value))}</td></tr>"
                 )
         self.detail.setHtml("<table cellspacing='0'>" + "".join(parts) + "</table>")
+
+    def copy_current_row(self) -> None:
+        indexes = self.table.selectionModel().selectedRows()
+        if not indexes:
+            return
+        row = _resolve_row(self.rows, self.model, indexes[0].row())
+        if row is None:
+            return
+        text = json.dumps(row, ensure_ascii=False, indent=2)
+        QApplication.clipboard().setText(text)
+        self.copy_button.setText("已复制")
+        QTimer.singleShot(1500, lambda: self.copy_button.setText("复制整条记录"))
 
     def _activate_current(self) -> None:
         indexes = self.table.selectionModel().selectedRows()
@@ -938,6 +959,7 @@ class MainWindow(QMainWindow):
                 self.route_map.load_station(map_file, station_prefix)
                 self.route_map.load_signal_events(root / "signal_events.csv")
                 self.route_map.load_track_events(root / "track_events.csv")
+                self.route_map.load_frame_times(root / "frame_times.csv")
             except Exception as exc:
                 self.log_view.append(
                     "<span style='color:#b26a00'><b>平面图载入失败：</b>" + html.escape(str(exc)) + "</span>"
@@ -967,10 +989,11 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt 命名约定
         if self.worker and self.worker.isRunning():
-            answer = QMessageBox.question(self, "任务正在运行", "分析任务尚未完成，确定要关闭窗口吗？")
-            if answer != QMessageBox.StandardButton.Yes:
-                event.ignore()
-                return
+            QMessageBox.information(
+                self, "任务正在运行", "分析线程尚未结束，请等待任务完成后再关闭窗口。"
+            )
+            event.ignore()
+            return
         self._save_settings()
         event.accept()
 
