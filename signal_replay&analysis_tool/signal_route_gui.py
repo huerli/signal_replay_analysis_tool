@@ -209,6 +209,18 @@ class MetricCard(QFrame):
         self.value_label.setText(f"{value:,}" if isinstance(value, int) else str(value))
 
 
+def _resolve_row(rows: list[dict[str, str]], model: QStandardItemModel, row_index: int) -> dict[str, str] | None:
+    if row_index < 0 or row_index >= model.rowCount():
+        return None
+    item = model.item(row_index, 0)
+    if item is None:
+        return None
+    source_index = item.data(Qt.ItemDataRole.UserRole)
+    if not isinstance(source_index, int) or not 0 <= source_index < len(rows):
+        return None
+    return rows[source_index]
+
+
 class ResultTable(QWidget):
     rowSelected = Signal(dict)
     rowActivated = Signal(dict)
@@ -289,6 +301,8 @@ class ResultTable(QWidget):
         self.proxy_rows = selected
         sorting = self.table.isSortingEnabled()
         self.table.setSortingEnabled(False)
+        selection_model = self.table.selectionModel()
+        selection_model.blockSignals(True)
         self.model.clear()
         self.model.setHorizontalHeaderLabels([FIELD_TITLES.get(x, x) for x in self.headers])
         for source_index in selected:
@@ -315,6 +329,7 @@ class ResultTable(QWidget):
                 items.append(item)
             self.model.appendRow(items)
         self.table.setSortingEnabled(sorting)
+        selection_model.blockSignals(False)
         self.count_label.setText(f"{len(selected):,} 条")
         self._adjust_columns()
         self.detail.clear()
@@ -335,9 +350,10 @@ class ResultTable(QWidget):
         if not indexes:
             self.detail.clear()
             return
-        first = self.model.item(indexes[0].row(), 0)
-        source_index = first.data(Qt.ItemDataRole.UserRole)
-        row = self.rows[source_index]
+        row = _resolve_row(self.rows, self.model, indexes[0].row())
+        if row is None:
+            self.detail.clear()
+            return
         self.rowSelected.emit(row)
         parts = []
         for field in self.headers:
@@ -354,19 +370,20 @@ class ResultTable(QWidget):
         indexes = self.table.selectionModel().selectedRows()
         if not indexes:
             return
-        source_index = self.model.item(indexes[0].row(), 0).data(Qt.ItemDataRole.UserRole)
-        self.rowActivated.emit(self.rows[source_index])
+        row = _resolve_row(self.rows, self.model, indexes[0].row())
+        if row is None:
+            return
+        self.rowActivated.emit(row)
 
     def select_route(self, route_id: str) -> bool:
         self.search.clear()
         if self.name == "进路分析":
             self.kind_filter.setCurrentIndex(0)
         for row_index in range(self.model.rowCount()):
-            first = self.model.item(row_index, 0)
-            source_index = first.data(Qt.ItemDataRole.UserRole)
-            if self.rows[source_index].get("route_id") == route_id:
-                index = self.model.index(row_index, 0)
+            row = _resolve_row(self.rows, self.model, row_index)
+            if row and row.get("route_id") == route_id:
                 self.table.selectRow(row_index)
+                index = self.model.index(row_index, 0)
                 self.table.scrollTo(index, QTableView.ScrollHint.PositionAtCenter)
                 return True
         return False
@@ -472,8 +489,8 @@ class ElementSearchPanel(QWidget):
         indexes = self.table.selectionModel().selectedRows()
         if not indexes:
             return
-        source_index = self.model.item(indexes[0].row(), 0).data(Qt.ItemDataRole.UserRole)
-        route_id = self.rows[source_index].get("route_id", "")
+        row = _resolve_row(self.rows, self.model, indexes[0].row())
+        route_id = row.get("route_id", "") if row else ""
         if route_id:
             self.routeActivated.emit(route_id)
 
@@ -661,7 +678,7 @@ class MainWindow(QMainWindow):
         self.advanced.setChecked(False)
         advanced_form = QFormLayout(self.advanced)
         self.route_window = QLineEdit("300")
-        self.route_chain_gap = QLineEdit("5")
+        self.route_chain_gap = QLineEdit("20")
         self.max_depth = QLineEdit("128")
         self.signal_timeout = QLineEdit("300")
         self.switch_timeout = QLineEdit("10")

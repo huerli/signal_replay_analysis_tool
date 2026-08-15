@@ -203,6 +203,7 @@ class RouteMapPanel(QWidget):
         self.signal_adjacent_tracks: dict[str, set[str]] = {}
         self.current_route_row: dict[str, str] = {}
         self.route_phase = "full"
+        self.station_view_scale: float | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 8, 0, 0)
@@ -214,7 +215,10 @@ class RouteMapPanel(QWidget):
         toolbar.addStretch()
         toolbar.addWidget(self._legend("#e03131", "红光带/占用"))
         toolbar.addWidget(self._legend("#20c760", "白光带/锁闭（绿色）"))
-        toolbar.addWidget(self._legend("#85888c", "出清"))
+        toolbar.addWidget(self._legend("#62666b", "出清"))
+        self.zoom_indicator = QLabel("缩放 --")
+        self.zoom_indicator.setObjectName("muted")
+        toolbar.addWidget(self.zoom_indicator)
         self.before_button = QPushButton("开放前")
         self.full_button = QPushButton("完整开放")
         self.after_button = QPushButton("开放后/走行")
@@ -291,7 +295,7 @@ class RouteMapPanel(QWidget):
             self.scene.setSceneRect(bounds.adjusted(-pad, -pad, pad, pad))
 
         for feature in self.features.get("轨道", []):
-            item = self.scene.addPath(_path(feature.parts), _pen("#85888c", 2.0))
+            item = self.scene.addPath(_path(feature.parts), _pen("#c7c9cc", 2.0))
             self._tag(item, feature)
             item.setZValue(0)
         self.configured_track_count = 0
@@ -682,7 +686,7 @@ class RouteMapPanel(QWidget):
             elif state == 2:
                 color, width, state_name = "#20c760", 5.4, "白光带/锁闭且空闲（绿色显示）"
             elif was_occupied:
-                color, width, state_name = "#85888c", 4.6, "已占用后出清"
+                color, width, state_name = "#62666b", 4.6, "已占用后出清"
             elif phase == "before":
                 color, width, state_name = "#aeb5bc", 3.4, "进路完整开放前/未见锁闭值"
                 source = "完整开放前时刻；原始轨道值=" + (str(state) if state is not None else "无")
@@ -714,7 +718,7 @@ class RouteMapPanel(QWidget):
             elif state == 2:
                 color, width, state_name = "#20c760", 5.4, "接近区段锁闭且空闲"
             elif was_occupied:
-                color, width, state_name = "#85888c", 4.8, "接近区段已出清"
+                color, width, state_name = "#62666b", 4.8, "接近区段已出清"
             else:
                 color, width, state_name = "#c7c9cc", 4.2, "接近区段空闲"
             item = self.scene.addPath(_path(feature.parts), _pen(color, width))
@@ -788,6 +792,7 @@ class RouteMapPanel(QWidget):
         rect = self.scene.sceneRect()
         if not rect.isNull():
             self.view.fitInView(rect, Qt.AspectRatioMode.KeepAspectRatio)
+            self.station_view_scale = self.view.transform().m11()
             self._update_label_visibility()
 
     def fit_route(self) -> None:
@@ -798,6 +803,10 @@ class RouteMapPanel(QWidget):
             self._update_label_visibility()
 
     def _update_label_visibility(self) -> None:
-        visible = self.view.transform().m11() >= 0.18
+        zoom_percent = 0
+        if self.station_view_scale:
+            zoom_percent = round(self.view.transform().m11() / self.station_view_scale * 100)
+            self.zoom_indicator.setText(f"缩放 {zoom_percent}%")
+        visible = zoom_percent >= 1500
         for label in self.detail_labels:
             label.setVisible(visible)

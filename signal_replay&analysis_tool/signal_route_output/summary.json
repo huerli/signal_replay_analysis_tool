@@ -1,33 +1,109 @@
 {
-  "generated_at": "2026-08-14 19:22:58.799",
-  "log": "E:\\TencentDATA\\xwechat_files\\wxid_syfdmcrg35se22_e197\\msg\\file\\2026-08\\signal-data-service (1).log",
+  "generated_at": "2026-08-15 01:59:23.493",
+  "log": "E:\\Desktop\\workspace\\his_sim_tools\\signal_replay&analysis_tool\\signal-forward-server.2026-08-14.344.log",
   "logs": [
-    "E:\\TencentDATA\\xwechat_files\\wxid_syfdmcrg35se22_e197\\msg\\file\\2026-08\\signal-data-service (1).log"
+    "E:\\Desktop\\workspace\\his_sim_tools\\signal_replay&analysis_tool\\signal-forward-server.2026-08-14.344.log"
   ],
-  "map": "E:\\Desktop\\workspace\\resource\\map\\gz\\0923483.map",
+  "map": "E:\\Desktop\\workspace\\his_sim_tools\\signal_replay&analysis_tool\\map\\0923483.map",
   "station_prefix": "0923483",
-  "code_map_source": "postgresql://postgres@10.0.1.187:5432/teee_signal_dc/public.t_signal_code_map+public.t_tdcs_signal_code_map",
+  "code_map_source": "postgresql://postgres@teeechina.xicp.net:25431/teee_signal_dc/public.t_signal_code_map+public.t_tdcs_signal_code_map",
   "stations": {
-    "092348308": {
-      "station_name": "江村机务折返点",
-      "first_time": "2026-08-10 19:08:30.843",
-      "last_time": "2026-08-10 21:57:55.732",
-      "frames": 10166,
-      "unique_snapshots": 1060,
-      "routes": 61,
-      "actual_routes": 51,
-      "candidate_routes": 10,
+    "092348301": {
+      "station_name": "江村下行到达场",
+      "first_time": "2026-08-14 19:37:40.006",
+      "last_time": "2026-08-14 19:41:00.150",
+      "frames": 106,
+      "source_frames": {
+        "tdcs": 106
+      },
+      "unique_snapshots": 27,
+      "routes": 3,
+      "actual_routes": 1,
+      "candidate_routes": 2,
       "unresolved_routes": 0
     },
-    "092348310": {
-      "station_name": "江村南机务段",
-      "first_time": "2026-08-10 19:08:31.219",
-      "last_time": "2026-08-10 21:57:55.177",
-      "frames": 10165,
-      "unique_snapshots": 98,
-      "routes": 10,
-      "actual_routes": 8,
+    "092348302": {
+      "station_name": "江村下行编组场",
+      "first_time": "2026-08-14 19:37:39.203",
+      "last_time": "2026-08-14 19:41:04.130",
+      "frames": 81,
+      "source_frames": {
+        "tdcs": 81
+      },
+      "unique_snapshots": 5,
+      "routes": 1,
+      "actual_routes": 0,
+      "candidate_routes": 1,
+      "unresolved_routes": 0
+    },
+    "092348303": {
+      "station_name": "江村下行出发场",
+      "first_time": "2026-08-14 19:37:39.173",
+      "last_time": "2026-08-14 19:41:03.062",
+      "frames": 93,
+      "source_frames": {
+        "tdcs": 93
+      },
+      "unique_snapshots": 21,
+      "routes": 1,
+      "actual_routes": 1,
+      "candidate_routes": 0,
+      "unresolved_routes": 0
+    },
+    "092348304": {
+      "station_name": "江村上行到达场",
+      "first_time": "2026-08-14 19:37:40.013",
+      "last_time": "2026-08-14 19:41:04.194",
+      "frames": 113,
+      "source_frames": {
+        "tdcs": 113
+      },
+      "unique_snapshots": 31,
+      "routes": 6,
+      "actual_routes": 0,
+      "candidate_routes": 5,
+      "unresolved_routes": 1
+    },
+    "092348305": {
+      "station_name": "江村上行编组场",
+      "first_time": "2026-08-14 19:37:39.134",
+      "last_time": "2026-08-14 19:41:02.057",
+      "frames": 81,
+      "source_frames": {
+        "tdcs": 81
+      },
+      "unique_snapshots": 7,
+      "routes": 3,
+      "actual_routes": 0,
+      "candidate_routes": 3,
+      "unresolved_routes": 0
+    },
+    "092348306": {
+      "station_name": "江村上行出发场",
+      "first_time": "2026-08-14 19:37:40.941",
+      "last_time": "2026-08-14 19:41:04.153",
+      "frames": 92,
+      "source_frames": {
+        "tdcs": 92
+      },
+      "unique_snapshots": 11,
+      "routes": 2,
+      "actual_routes": 0,
       "candidate_routes": 2,
+      "unresolved_routes": 0
+    },
+    "092348307": {
+      "station_name": "江村直通场",
+      "first_time": "2026-08-14 19:37:40.009",
+      "last_time": "2026-08-14 19:41:04.151",
+      "frames": 113,
+      "source_frames": {
+        "tdcs": 113
+      },
+      "unique_snapshots": 6,
+      "routes": 1,
+      "actual_routes": 0,
+      "candidate_routes": 1,
       "unresolved_routes": 0
     }
   },
@@ -46,18 +122,20 @@
       "1": "占用",
       "2": "锁闭且空闲"
     },
+    "log_compatibility": "支持 replayYDSignal 十六进制帧及 signal-forward-server TDCS update cache 完整状态快照，可混合按时间拼接",
+    "tdcs_signal_normalization": "TDCS灯态1/4按关闭处理，2/3按开放处理；道岔2/3、轨道0/1/2保持原值",
     "route_kind": "实际走行进路=候选路径获得后续轨道占用序列支持；候选进路=只有开放信号与拓扑/道岔条件支持",
     "route_grouping": "同批信号必须拓扑连续且满足终端侧先开放、始端侧先关闭；每批仅保留最外侧始端的主进路记录",
     "track_boundary_rule": "开放信号前方进路的首段和末段允许占用，不因首末段红光带否定开放信号或截断进路",
-    "limitation": "日志未提供按钮命令、进路号，且本样本未出现轨道值2的锁闭事件；分批使用信号生命周期+拓扑+道岔推断，轨道占用只做走行验证；帧CRC仅保留未校验。"
+    "limitation": "日志未提供按钮命令和原始进路号；分批使用信号生命周期、拓扑及道岔状态推断，轨道占用用于走行验证；replayYDSignal帧CRC仅保留未校验，TDCS使用服务端已解析的完整状态快照。"
   },
   "totals": {
-    "signal_events": 417,
-    "switch_events": 310,
-    "track_events": 735,
-    "routes": 71,
-    "route_elements": 1127,
-    "anomalies": 4,
+    "signal_events": 419,
+    "switch_events": 83,
+    "track_events": 538,
+    "routes": 17,
+    "route_elements": 146,
+    "anomalies": 60,
     "duplicate_input_frames": 0
   }
 }
