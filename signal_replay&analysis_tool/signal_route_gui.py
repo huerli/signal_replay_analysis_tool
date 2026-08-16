@@ -694,22 +694,26 @@ class MainWindow(QMainWindow):
         db_form.addRow("密码", self.pg_password)
         layout.addWidget(self.db_group)
 
-        self.advanced = QGroupBox("高级分析参数")
+        self.advanced = QGroupBox("高级参数")
         self.advanced.setCheckable(True)
         self.advanced.setChecked(False)
         advanced_form = QFormLayout(self.advanced)
         self.route_window = QLineEdit("300")
-        self.route_chain_gap = QLineEdit("20")
         self.max_depth = QLineEdit("128")
         self.signal_timeout = QLineEdit("300")
         self.switch_timeout = QLineEdit("10")
         self.track_timeout = QLineEdit("600")
+        self.map_text_size = QLineEdit("8")
+        self.map_text_visibility_zoom = QLineEdit("1500")
+        self.map_text_size.editingFinished.connect(self._apply_map_text_options)
+        self.map_text_visibility_zoom.editingFinished.connect(self._apply_map_text_options)
         advanced_form.addRow("占用匹配窗口/秒", self.route_window)
-        advanced_form.addRow("同批信号开放间隔/秒", self.route_chain_gap)
         advanced_form.addRow("拓扑最大深度", self.max_depth)
         advanced_form.addRow("信号开放超时/秒", self.signal_timeout)
         advanced_form.addRow("道岔转换超时/秒", self.switch_timeout)
         advanced_form.addRow("轨道占用超时/秒", self.track_timeout)
+        advanced_form.addRow("平面图文字基准字号/磅", self.map_text_size)
+        advanced_form.addRow("文字显隐缩放阈值/%", self.map_text_visibility_zoom)
         layout.addWidget(self.advanced)
         layout.addStretch()
         scroll.setWidget(panel)
@@ -814,6 +818,17 @@ class MainWindow(QMainWindow):
         self.cache_path.setVisible(offline)
         self.db_group.setVisible(not offline)
 
+    def _apply_map_text_options(self) -> None:
+        try:
+            text_size = self._number(self.map_text_size, "平面图文字基准字号")
+            visibility_zoom = self._number(
+                self.map_text_visibility_zoom, "文字显隐缩放阈值"
+            )
+        except ValueError:
+            return
+        if hasattr(self, "route_map"):
+            self.route_map.set_text_options(text_size, visibility_zoom)
+
     def _restore_settings(self) -> None:
         self.log_path.edit.setText(self.settings.value("log_path", ""))
         self.map_path.edit.setText(self.settings.value("map_path", ""))
@@ -823,6 +838,11 @@ class MainWindow(QMainWindow):
         self.pg_port.setText(self.settings.value("pg_port", "5432"))
         self.pg_db.setText(self.settings.value("pg_db", "teee_signal_dc"))
         self.pg_user.setText(self.settings.value("pg_user", "postgres"))
+        self.map_text_size.setText(str(self.settings.value("map_text_size", "8")))
+        self.map_text_visibility_zoom.setText(str(
+            self.settings.value("map_text_visibility_zoom", "1500")
+        ))
+        self._apply_map_text_options()
         geometry = self.settings.value("geometry")
         if geometry:
             self.restoreGeometry(geometry)
@@ -833,6 +853,8 @@ class MainWindow(QMainWindow):
             ("output_path", self.output_path.edit), ("station_code", self.station_code),
             ("pg_host", self.pg_host), ("pg_port", self.pg_port),
             ("pg_db", self.pg_db), ("pg_user", self.pg_user),
+            ("map_text_size", self.map_text_size),
+            ("map_text_visibility_zoom", self.map_text_visibility_zoom),
         ):
             self.settings.setValue(key, widget.text().strip())
         self.settings.setValue("geometry", self.saveGeometry())
@@ -873,6 +895,11 @@ class MainWindow(QMainWindow):
             raise ValueError("离线模式下请选择有效的 code_map_cache.json")
         if not offline and not self.pg_password.text() and not os.environ.get("SIGNAL_PG_PASSWORD"):
             raise ValueError("请输入数据库密码，或设置 SIGNAL_PG_PASSWORD 环境变量")
+        map_text_size = self._number(self.map_text_size, "平面图文字基准字号")
+        map_text_visibility_zoom = self._number(
+            self.map_text_visibility_zoom, "文字显隐缩放阈值"
+        )
+        self.route_map.set_text_options(map_text_size, map_text_visibility_zoom)
         return Namespace(
             log=str(log_paths[0]), logs=[str(path) for path in log_paths],
             map=str(map_file), station_code=[station], output_dir=output,
@@ -882,7 +909,6 @@ class MainWindow(QMainWindow):
             pg_schema="public", pg_table="t_signal_code_map", pg_tdcs_table="t_tdcs_signal_code_map",
             pg_timeout=10.0,
             route_window=self._number(self.route_window, "占用匹配窗口"),
-            route_chain_gap=self._number(self.route_chain_gap, "同批信号开放间隔"),
             max_route_depth=self._number(self.max_depth, "拓扑最大深度", int), max_candidates=500,
             signal_open_timeout=self._number(self.signal_timeout, "信号开放超时"),
             switch_transition_timeout=self._number(self.switch_timeout, "道岔转换超时"),
@@ -959,6 +985,7 @@ class MainWindow(QMainWindow):
                 self.route_map.load_station(map_file, station_prefix)
                 self.route_map.load_signal_events(root / "signal_events.csv")
                 self.route_map.load_track_events(root / "track_events.csv")
+                self.route_map.load_switch_events(root / "switch_events.csv")
                 self.route_map.load_frame_times(root / "frame_times.csv")
             except Exception as exc:
                 self.log_view.append(

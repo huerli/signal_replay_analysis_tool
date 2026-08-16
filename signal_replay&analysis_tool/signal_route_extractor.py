@@ -56,6 +56,11 @@ SAFE_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 SIGNAL_LABEL = {3: "开放", 4: "关闭"}
 SWITCH_LABEL = {2: "定位", 3: "反位", 4: "转换中/四开"}
 TRACK_LABEL = {0: "空闲/常态", 1: "占用", 2: "锁闭且空闲"}
+MAX_CASCADE_OPENING_GAP_SECONDS = 5.0
+
+
+def should_emit_device_state(prior: Optional[int], value: int) -> bool:
+    return prior is None or prior != value
 
 
 def iso(dt: Optional[datetime]) -> str:
@@ -658,14 +663,19 @@ class StationTopology:
     def candidates(self, signal_code: str, switch_states_by_code: dict[str, int],
                    max_depth: int, max_candidates: int,
                    pass_signal_codes: set[str] | None = None,
-                   signal_states_by_code: dict[str, int] | None = None) -> list[Candidate]:
+                   signal_states_by_code: dict[str, int] | None = None,
+                   is_shunting_route: bool | None = None) -> list[Candidate]:
         if signal_code not in self.signal_name_by_code:
             return []
         signal_name = self.signal_name_by_code[signal_code]
         signal_direction = self.signal_direction_by_code.get(signal_code)
-        start_is_shunting = self.signal_function_type_by_name.get(signal_name) == 5
+        start_is_shunting = (
+            self.signal_function_type_by_name.get(signal_name) == 5
+            if is_shunting_route is None else is_shunting_route
+        )
         starts = self.nodes_by_signal_code.get(signal_code, [])
         pass_signal_codes = pass_signal_codes or set()
+        continuation_signal_codes = set(pass_signal_codes)
         signal_states_by_code = signal_states_by_code or {}
         open_signal_codes = pass_signal_codes | {
             code for code, state in signal_states_by_code.items() if state == 3
@@ -680,8 +690,15 @@ class StationTopology:
             name = self.signal_name_by_code.get(code, "")
             return self.signal_function_type_by_name.get(name) == 1
 
-        def is_valid_endpoint(code: str, node: str, path: list[int]) -> bool:
+        def is_valid_endpoint(code: str, node: str, path: list[int], start: str) -> bool:
             if code == signal_code or not path:
+                return False
+            # For a shunting route, an entry signal marks the station boundary but
+            # is not itself a route signal.  Let the boundary branch below stop the
+            # search and emit an endpoint-free candidate so the GUI does not light it.
+            if start_is_shunting and is_entry_signal(code):
+                return False
+            if code in open_signal_codes:
                 return False
             incoming_edge = self.edges[path[-1]]
             role = self.signal_role_by_node.get((code, node))
@@ -691,10 +708,22 @@ class StationTopology:
             )
             if not faces_arriving_route:
                 return False
-            if code in open_signal_codes:
-                return False
             if start_is_shunting:
-                return True
+                # A shunting route ends only at a signal facing the movement.
+                # Opposing signals are passed from the rear and must not reverse
+                # the route or terminate it prematurely.
+                current = start
+                traversed_signal_codes: set[str] = set()
+                for edge_index in path:
+                    edge = self.edges[edge_index]
+                    current = edge.b if edge.a == current else edge.a
+                    traversed_signal_codes.update(self.signal_codes_by_node.get(current, []))
+                if not continuation_signal_codes.issubset(traversed_signal_codes):
+                    return False
+                return not any(
+                    node_code in open_signal_codes
+                    for node_code in self.signal_codes_by_node.get(node, [])
+                )
             if is_shunting_signal(code) or is_entry_signal(code):
                 return False
             state = signal_states_by_code.get(code)
@@ -738,7 +767,7 @@ class StationTopology:
                 expansion_count += 1
                 endpoint_codes = [
                     code for code in self.signal_codes_by_node.get(node, [])
-                    if is_valid_endpoint(code, node, path)
+                    if is_valid_endpoint(code, node, path, start)
                 ]
                 endpoint_signals = [self.signal_name_by_code.get(code, code) for code in endpoint_codes]
                 if path and endpoint_codes:
@@ -761,7 +790,7 @@ class StationTopology:
                             or any(code not in switch_states_by_code for e in edges for code in e.requirements),
                         ))
                     continue
-                if path and not start_is_shunting and any(
+                if path and any(
                     code != signal_code and is_entry_signal(code)
                     for code in self.signal_codes_by_node.get(node, [])
                 ):
@@ -889,17 +918,26 @@ def parse_frame(hex_text: str) -> tuple[list[int], list[int], list[int]]:
     return sections[0xAA], sections[0xBB], sections[0xCC]
 
 
-def lcs_length(left: list[str], right: list[str]) -> int:
+def lcs_match_indices(left: list[str], right: list[str]) -> list[int]:
     if not left or not right:
-        return 0
-    dp = [0] * (len(right) + 1)
-    for a in left:
-        previous = 0
+        return []
+    dp = [[0] * (len(right) + 1) for _ in range(len(left) + 1)]
+    for i, a in enumerate(left, 1):
         for j, b in enumerate(right, 1):
-            old = dp[j]
-            dp[j] = previous + 1 if a == b else max(dp[j], dp[j - 1])
-            previous = old
-    return dp[-1]
+            dp[i][j] = dp[i - 1][j - 1] + 1 if a == b else max(dp[i - 1][j], dp[i][j - 1])
+    indexes: list[int] = []
+    i, j = len(left), len(right)
+    while i and j:
+        if left[i - 1] == right[j - 1]:
+            indexes.append(j - 1)
+            i -= 1
+            j -= 1
+        elif dp[i - 1][j] >= dp[i][j - 1]:
+            i -= 1
+        else:
+            j -= 1
+    indexes.reverse()
+    return indexes
 
 
 def match_candidate(candidate: Candidate, occupied: list[tuple[str, str]]) -> tuple[int, list[tuple[str, str]], str]:
@@ -909,10 +947,112 @@ def match_candidate(candidate: Candidate, occupied: list[tuple[str, str]]) -> tu
     path_set = set(path)
     relevant = [(station, name) for station, name in occupied if f"{station}|{name}" in path_set]
     relevant_keys = [f"{station}|{name}" for station, name in relevant]
-    forward = lcs_length(path, relevant_keys)
-    reverse = lcs_length(list(reversed(path)), relevant_keys)
-    direction = "正向" if forward >= reverse else "反向"
-    return max(forward, reverse), relevant, direction
+    forward_indexes = lcs_match_indices(path, relevant_keys)
+    reverse_indexes = lcs_match_indices(list(reversed(path)), relevant_keys)
+    if len(forward_indexes) >= len(reverse_indexes):
+        direction, indexes = "正向", forward_indexes
+    else:
+        direction, indexes = "反向", reverse_indexes
+    matched_relevant = [relevant[index] for index in indexes]
+    return len(indexes), matched_relevant, direction
+
+
+def state_bound_candidate_occupancy(
+    path_keys: list[tuple[str, str]],
+    opened: datetime,
+    track_state_changes: dict[tuple[str, str], list[tuple[datetime, int]]],
+) -> tuple[bool, list[tuple[datetime, str, str]], datetime | None, datetime | None]:
+    """Return occupancy evidence from the lock cycle containing signal opening."""
+    unique_keys = list(dict.fromkeys(path_keys))
+    observed_keys = 0
+    active_keys = 0
+    cycle_starts: list[datetime] = []
+    cycle_ends: list[datetime] = []
+    occurrences: list[tuple[datetime, str, str]] = []
+
+    for key in unique_keys:
+        changes = track_state_changes.get(key, [])
+        if not changes:
+            continue
+        observed_keys += 1
+        state_index = next(
+            (index for index in range(len(changes) - 1, -1, -1) if changes[index][0] <= opened),
+            None,
+        )
+        if state_index is None or changes[state_index][1] not in (1, 2):
+            continue
+        active_keys += 1
+
+        cycle_start_index = state_index
+        while cycle_start_index > 0 and changes[cycle_start_index - 1][1] != 0:
+            cycle_start_index -= 1
+        cycle_starts.append(changes[cycle_start_index][0])
+
+        cycle_end_index = next(
+            (
+                index for index in range(state_index + 1, len(changes))
+                if changes[index][0] > opened and changes[index][1] == 0
+            ),
+            None,
+        )
+        if cycle_end_index is not None:
+            cycle_ends.append(changes[cycle_end_index][0])
+
+        if changes[state_index][1] == 1:
+            occupied_index = next(
+                (
+                    index for index in range(state_index, cycle_start_index - 1, -1)
+                    if changes[index][1] == 1
+                ),
+                state_index,
+            )
+            occurrences.append((changes[occupied_index][0], key[0], key[1]))
+        occurrence_end = cycle_end_index if cycle_end_index is not None else len(changes)
+        occurrences.extend(
+            (time, key[0], key[1])
+            for time, state in changes[state_index + 1:occurrence_end]
+            if state == 1
+        )
+
+    state_backed = observed_keys > 0 and active_keys == observed_keys
+    if not state_backed:
+        return False, [], None, None
+    state_end = max(cycle_ends) if len(cycle_ends) == active_keys else None
+    return True, sorted(set(occurrences)), min(cycle_starts), state_end
+
+
+def route_has_evidence_at_or_before(row: dict[str, Any], cutoff: datetime) -> bool:
+    return any(
+        parse_time(value) <= cutoff
+        for value in str(row.get("evidence_times", "") or "").split(",")
+        if value
+    )
+
+
+def later_route_can_take_over(row: dict[str, Any], later_start: datetime) -> bool:
+    return not route_has_evidence_at_or_before(row, later_start)
+
+
+def shunting_route_end_time(
+    terminal_evidence: tuple[datetime, str, str] | None,
+    preceding_evidence: list[tuple[datetime, str, str]],
+    track_normal_times: dict[tuple[str, str], list[datetime]],
+) -> datetime | None:
+    if terminal_evidence is None:
+        return None
+    completed_times = [terminal_evidence[0]]
+    for occupied_time, station_code, track_name in preceding_evidence:
+        normal_time = next(
+            (
+                value for value in track_normal_times.get((station_code, track_name), [])
+                if value > occupied_time
+            ),
+            None,
+        )
+        if normal_time is None:
+            return None
+        completed_times.append(normal_time)
+    return max(completed_times)
 
 
 def analyze(args: argparse.Namespace) -> dict[str, Any]:
@@ -990,6 +1130,7 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
     first_time: dict[str, datetime] = {}
     last_time: dict[str, datetime] = {}
     station_signal_states: dict[str, int] = {}
+    station_signal_raw_states: dict[str, int] = {}
     station_signal_present_codes: set[str] = set()
     station_switch_states: dict[str, int] = {}
     seen_input_frames: set[tuple[datetime, str, str]] = set()
@@ -1004,12 +1145,13 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                 light_map = parse_java_value_map(match.group("lights"))
                 switch_map = parse_java_value_map(match.group("switches"))
                 rail_map = parse_java_value_map(match.group("rails"))
+                raw_aa = [light_map.get(name, 1) for name in cm.get(3, [])]
                 aa = [
                     normalize_tdcs_signal_value(
-                        light_map.get(name, 1),
+                        raw_value,
                         topo.signal_function_type_by_name.get(name) == 5,
                     )
-                    for name in cm.get(3, [])
+                    for name, raw_value in zip(cm.get(3, []), raw_aa)
                 ]
                 bb = [switch_map.get(name, 2) for name in cm.get(2, [])]
                 cc = [rail_map.get(name, 0) for name in cm.get(12, [])]
@@ -1020,6 +1162,7 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                 fingerprint = match.group("hex").replace(" ", "").upper()
                 try:
                     aa, bb, cc = parse_frame(match.group("hex"))
+                    raw_aa = list(aa)
                 except ValueError as exc:
                     anomalies.append({"time": iso(timestamp), "station_code": station, "category": "帧格式错误",
                                       "object_name": "", "detail":
@@ -1052,11 +1195,12 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
             current = (aa, bb, cc)
             old = previous.get(station)
             topo = topologies[station]
-            for name, value in zip(cm.get(3, []), aa):
+            for name, value, raw_value in zip(cm.get(3, []), aa, raw_aa):
                 signal_code = topo.signals_by_name.get(name, {}).get("code", "")
                 if signal_code:
                     station_signal_present_codes.add(signal_code)
                     station_signal_states[signal_code] = value
+                    station_signal_raw_states[signal_code] = raw_value
             for name, value in zip(cm.get(2, []), bb):
                 switch_code = topo.switch_code_by_name.get(name, "")
                 if switch_code:
@@ -1069,10 +1213,9 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
             for kind, names, values, old_values, labels, target in groups:
                 for index, (name, value) in enumerate(zip(names, values)):
                     prior = old_values[index] if old_values is not None else None
-                    default = 4 if kind == "signal" else None
-                    # Persist every signal's first state so the GUI can color it from evidence.
-                    initial_interesting = kind in ("signal", "track") or (kind == "switch" and value == 4)
-                    if prior == value or (prior is None and not initial_interesting):
+                    # Persist every device's first state so full-station replay can
+                    # render equipment that never changes during the log window.
+                    if not should_emit_device_state(prior, value):
                         continue
                     event = {
                         "time": iso(timestamp), "station_code": station, "station_name": topo.station_name,
@@ -1095,6 +1238,9 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                                        "initial": prior is None,
                                        "source_kind": source_kind,
                                        "signal_code": topo.signals_by_name.get(name, {}).get("code", ""),
+                                       "raw_aspect": station_signal_raw_states.get(
+                                           topo.signals_by_name.get(name, {}).get("code", ""), value
+                                       ),
                                        "signal_states_by_code": station_signal_states.copy(),
                                        "signal_present_codes": station_signal_present_codes.copy(),
                                        "switch_states_by_code": station_switch_states.copy()}
@@ -1145,23 +1291,31 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                               "object_name": name, "detail": f"已持续至少 {duration:.3f} 秒"})
 
     occupied_events: list[tuple[datetime, str, str]] = []
+    track_occupied_times: dict[tuple[str, str], list[datetime]] = defaultdict(list)
+    track_normal_times: dict[tuple[str, str], list[datetime]] = defaultdict(list)
+    track_state_changes: dict[tuple[str, str], list[tuple[datetime, int]]] = defaultdict(list)
     for event in track_events:
+        event_key = (event["station_code"], event["object_name"])
+        event_time = parse_time(event["time"])
+        track_state_changes[event_key].append((event_time, int(event["new_value"])))
         if event["new_value"] == 1:
-            occupied_events.append((parse_time(event["time"]), event["station_code"], event["object_name"]))
+            occupied_time = event_time
+            occupied_events.append((occupied_time, event["station_code"], event["object_name"]))
+            track_occupied_times[event_key].append(occupied_time)
+        elif event["new_value"] == 0:
+            track_normal_times[event_key].append(event_time)
 
     route_rows: list[dict[str, Any]] = []
     route_element_rows: list[dict[str, Any]] = []
 
-    def cascading_continuation_codes(attempt: dict[str, Any], gap_seconds: float) -> set[str]:
+    def active_continuations(attempt: dict[str, Any]) -> list[dict[str, Any]]:
         """Return earlier signals belonging to the same cascading establishment.
 
         Interlocking indications normally open from the terminal side back towards
-        the outer start signal.  The configured gap therefore applies between
-        adjacent indication changes, not between every signal and the final start
-        signal.  Requiring every member to remain open at the reference instant
-        prevents a completed/released route from bridging into the new batch.
-        Topology direction and release order are checked later when routes are
-        searched and grouped.
+        the outer start signal. Requiring every member to remain open at the
+        reference instant prevents a completed/released route from bridging into
+        the new batch. A fixed internal adjacency guard prevents long-held unrelated
+        signals from joining; topology direction and release order are checked later.
         """
         station = attempt["station"]
         opened = attempt["open"]
@@ -1177,54 +1331,169 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
             key=lambda other: other["open"],
             reverse=True,
         )
-        codes: set[str] = set()
+        result: list[dict[str, Any]] = []
         frontier = opened
         for other in eligible:
-            if (frontier - other["open"]).total_seconds() > gap_seconds:
+            if (frontier - other["open"]).total_seconds() > MAX_CASCADE_OPENING_GAP_SECONDS:
                 break
-            codes.add(other["signal_code"])
+            result.append(other)
             frontier = other["open"]
-        return codes
+        return result
 
     for number, attempt in enumerate(open_attempts, 1):
         station, opened = attempt["station"], attempt["open"]
         topo = topologies[station]
         route_topo = station_topology or topo
+        start_function_type = topo.signal_function_type_by_name.get(attempt["name"])
+        open_raw_aspect = int(attempt.get("raw_aspect", 0) or 0)
+        # Type 2 is a train/shunting combination signal: TDCS aspect 2 is its
+        # train-permissive indication, while aspect 3 is the white shunting aspect.
+        is_shunting_route = start_function_type == 5 or (
+            start_function_type == 2 and open_raw_aspect == 3
+        )
+        is_entry_route = start_function_type == 1
+        is_departure_route = start_function_type == 2 and open_raw_aspect == 2
+        route_mode = (
+            "调车" if is_shunting_route else
+            "列车接车" if is_entry_route else
+            "列车发车" if is_departure_route else
+            "未确定"
+        )
         route_key = f"{station}|{attempt['name']}|{iso(opened)}"
         route_id = "RT-" + station + "-" + hashlib.sha256(route_key.encode("utf-8")).hexdigest()[:16].upper()
-        chain_gap = float(getattr(args, "route_chain_gap", 5.0))
-        continuation_codes = cascading_continuation_codes(attempt, chain_gap)
+        previous_same_attempt = max(
+            (
+                other for other in open_attempts
+                if other is not attempt
+                and other.get("station") == station
+                and other.get("signal_code") == attempt.get("signal_code")
+                and other["open"] < opened
+            ),
+            key=lambda other: other["open"],
+            default=None,
+        )
+        continuation_attempts = active_continuations(attempt)
+        continuation_codes = {item["signal_code"] for item in continuation_attempts}
+        continuation_keys = {
+            (item["signal_code"], iso(item["open"])) for item in continuation_attempts
+        }
         candidates = route_topo.candidates(
             attempt["signal_code"], attempt["switch_states_by_code"],
             args.max_route_depth, args.max_candidates, continuation_codes,
-            attempt["signal_states_by_code"],
+            attempt["signal_states_by_code"], is_shunting_route,
         )
-        window_end = opened + timedelta(seconds=args.route_window)
-        later_occupancy = [
-            (event_station, name) for time, event_station, name in occupied_events
+        # A route can be established well before the train starts moving. Keep
+        # matching until one window after the observed signal replacement so a
+        # long-held route is not left as a candidate despite later red-light-band
+        # evidence. For a signal still open at log end, retain the configured
+        # window from its establishment time.
+        window_anchor = attempt.get("close") or opened
+        window_end = max(opened, window_anchor) + timedelta(seconds=args.route_window)
+        fallback_occurrences = [
+            (time, event_station, name) for time, event_station, name in occupied_events
             if event_station.startswith(station[:7]) and opened <= time <= window_end
         ]
         scored = []
         for candidate in candidates:
-            matched, relevant, direction = match_candidate(candidate, later_occupancy)
-            scored.append((matched, -len(candidate.track_names), candidate, relevant, direction))
+            path_keys = list(dict.fromkeys(
+                (code[:9], name) for code, name in zip(candidate.track_codes, candidate.track_names)
+            ))
+            state_backed, state_occurrences, state_start, state_end = state_bound_candidate_occupancy(
+                path_keys, opened, track_state_changes
+            )
+            if (
+                state_start is not None
+                and previous_same_attempt is not None
+                and state_start <= previous_same_attempt["open"]
+            ):
+                state_start = opened
+            available_occurrences = state_occurrences if state_backed else fallback_occurrences
+            matched, relevant, direction = match_candidate(
+                candidate,
+                [(event_station, name) for _, event_station, name in available_occurrences],
+            )
+            evidence_occurrences: list[tuple[datetime, str, str]] = []
+            occurrence_index = 0
+            for evidence_key in relevant:
+                while occurrence_index < len(available_occurrences):
+                    occurrence = available_occurrences[occurrence_index]
+                    occurrence_index += 1
+                    if occurrence[1:] == evidence_key:
+                        evidence_occurrences.append(occurrence)
+                        break
+            scored.append((
+                matched, -len(candidate.track_names), candidate, relevant, direction,
+                evidence_occurrences, state_backed, state_start, state_end,
+            ))
         scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
         best = scored[0] if scored else None
         approach_names, approach_codes = route_topo.approach_tracks(
             attempt["signal_code"], attempt["switch_states_by_code"]
         )
         if best:
-            matched, _, candidate, relevant, direction = best
+            (
+                matched, _, candidate, relevant, direction, evidence_occurrences,
+                state_backed, state_start, state_end,
+            ) = best
             relevant_set = set(relevant)
             evidence_codes = [
                 code for code, name in zip(candidate.track_codes, candidate.track_names)
                 if (code[:9], name) in relevant_set
             ]
-            evidence_occurrences = [
-                (time, event_station, name) for time, event_station, name in occupied_events
-                if event_station.startswith(station[:7]) and opened <= time <= window_end
-                and (event_station, name) in relevant_set
-            ]
+            route_path_keys = list(dict.fromkeys(
+                (code[:9], name) for code, name in zip(candidate.track_codes, candidate.track_names)
+            ))
+            path_evidence_keys = list(route_path_keys)
+            if direction == "反向":
+                path_evidence_keys.reverse()
+            terminal_evidence_key = next(
+                (key for key in reversed(path_evidence_keys) if key in relevant_set),
+                None,
+            )
+            entry_release_boundary_key = (
+                route_path_keys[-2]
+                if is_entry_route and candidate.end_signal_codes and len(route_path_keys) >= 2
+                else None
+            )
+            departure_release_boundary_key = (
+                (
+                    terminal_evidence_key
+                    if candidate.end_signal_codes
+                    else route_path_keys[-1] if route_path_keys else None
+                )
+                if is_departure_route
+                else None
+            )
+            is_through_route = (
+                is_entry_route
+                and bool(candidate.passed_signal_codes)
+                and not candidate.end_signal_codes
+            )
+            through_release_boundary_key = (
+                route_path_keys[-1] if is_through_route and route_path_keys else None
+            )
+            candidate_route_mode = "列车通过" if is_through_route else route_mode
+            group_signal_attempts: set[tuple[str, str]] = set()
+            for passed_code in candidate.passed_signal_codes:
+                active_attempts = [
+                    item for item in open_attempts
+                    if item is not attempt
+                    and item.get("station") == station
+                    and item.get("signal_code") == passed_code
+                    and item["open"] <= opened
+                    and (item.get("close") is None or opened < item["close"])
+                ]
+                if active_attempts:
+                    member = max(active_attempts, key=lambda item: item["open"])
+                    group_signal_attempts.add((passed_code, iso(member["open"])))
+            terminal_evidence_occurrence = next(
+                (
+                    occurrence for occurrence in evidence_occurrences
+                    if terminal_evidence_key is not None
+                    and occurrence[1:] == terminal_evidence_key
+                ),
+                None,
+            )
             route_kind = "实际走行进路" if matched else "候选进路"
             if matched >= 2 and matched / max(1, len(set(candidate.track_names))) >= 0.5:
                 confidence = "高"
@@ -1234,6 +1503,12 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                 confidence = "低"
             alternative_paths = ["→".join(item[2].track_names) for item in scored[1:4]]
             note_parts = [f"占用匹配方向={direction}"]
+            if state_backed and state_start is not None:
+                note_parts.append(f"路径锁闭于{iso(state_start)}建立，作为进路开始")
+            elif not state_backed:
+                note_parts.append("路径锁闭状态不完整，占用匹配使用时间窗兜底")
+            if not matched and state_end is not None:
+                note_parts.append(f"路径锁闭于{iso(state_end)}全部解除，作为候选进路中止")
             if attempt["initial"]:
                 note_parts.append("日志首帧已开放，开放时刻早于或等于日志起点")
             if candidate.ambiguous:
@@ -1254,6 +1529,7 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                 "route_id": route_id, "route_sequence": number,
                 "station_code": station, "station_name": topo.station_name,
                 "signal_source": attempt.get("source_kind", ""),
+                "open_signal_aspect": open_raw_aspect, "route_mode": candidate_route_mode,
                 "open_signal": attempt["name"],
                 "open_signal_code": attempt["signal_code"],
                 "approach_track_circuits": "→".join(approach_names),
@@ -1275,12 +1551,26 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                 "matched_occupancy_count": matched, "candidate_count": len(candidates),
                 "route_kind": route_kind, "confidence": confidence, "notes": "; ".join(note_parts),
                 "_passed_signal_codes": candidate.passed_signal_codes,
+                "_evidence_occurrences": evidence_occurrences,
+                "_terminal_evidence_occurrence": terminal_evidence_occurrence,
+                "_is_shunting_route": is_shunting_route,
+                "_is_entry_route": is_entry_route,
+                "_entry_release_boundary_key": entry_release_boundary_key,
+                "_is_departure_route": is_departure_route,
+                "_departure_release_boundary_key": departure_release_boundary_key,
+                "_is_through_route": is_through_route,
+                "_through_release_boundary_key": through_release_boundary_key,
+                "_fallback_release_boundary_key": terminal_evidence_key,
+                "_group_signal_attempts": group_signal_attempts,
+                "_state_route_start_time": state_start,
+                "_state_route_end_time": state_end,
             }
         else:
             row = {
                 "route_id": route_id, "route_sequence": number,
                 "station_code": station, "station_name": topo.station_name,
                 "signal_source": attempt.get("source_kind", ""),
+                "open_signal_aspect": open_raw_aspect, "route_mode": route_mode,
                 "open_signal": attempt["name"],
                 "open_signal_code": attempt["signal_code"],
                 "approach_track_circuits": "→".join(approach_names),
@@ -1295,6 +1585,19 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                 "route_kind": "未解析", "confidence": "低",
                 "notes": "地图未找到起始信号对应的可用拓扑路径",
                 "_passed_signal_codes": [],
+                "_evidence_occurrences": [],
+                "_terminal_evidence_occurrence": None,
+                "_is_shunting_route": is_shunting_route,
+                "_is_entry_route": is_entry_route,
+                "_entry_release_boundary_key": None,
+                "_is_departure_route": is_departure_route,
+                "_departure_release_boundary_key": None,
+                "_is_through_route": False,
+                "_through_release_boundary_key": None,
+                "_fallback_release_boundary_key": None,
+                "_group_signal_attempts": continuation_keys,
+                "_state_route_start_time": None,
+                "_state_route_end_time": None,
             }
             anomalies.append({"time": iso(opened), "station_code": station, "category": "进路拓扑未解析",
                               "object_name": attempt["name"], "detail": row["notes"]})
@@ -1338,31 +1641,69 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                 result.append(item)
         return result
 
+    def trim_evidence_at(row: dict[str, Any], end_time: datetime) -> None:
+        names = split_values(row.get("occupied_sequence", ""), "→")
+        times = [
+            parse_time(value) for value in split_values(row.get("evidence_times", ""), ",")
+        ]
+        kept = [
+            (name, time) for name, time in zip(names, times) if time <= end_time
+        ]
+        kept_names = [name for name, _ in kept]
+        row["occupied_sequence"] = "→".join(kept_names)
+        row["evidence_times"] = ",".join(iso(time) for _, time in kept)
+        path_pairs = list(zip(
+            split_values(row.get("track_circuit_codes", ""), ","),
+            split_values(row.get("track_circuits", ""), "→"),
+        ))
+        row["evidence_track_codes"] = ",".join(dict.fromkeys(
+            code for name in kept_names
+            for code, path_name in path_pairs
+            if path_name == name and code[:9] == row.get("station_code")
+        ))
+        matched = len(kept)
+        row["matched_occupancy_count"] = matched
+        if matched == 0:
+            row["route_kind"] = "候选进路"
+            row["confidence"] = "中" if int(row.get("candidate_count") or 0) == 1 else "低"
+            row["notes"] = str(row.get("notes", "")) + "; 接管前无占用证据，降为候选进路"
+        else:
+            path_size = max(1, len(set(split_values(row.get("track_circuits", ""), "→"))))
+            row["route_kind"] = "实际走行进路"
+            row["confidence"] = "高" if matched >= 2 and matched / path_size >= 0.5 else "中"
+        full_time = parse_time(row.get("route_full_open_time") or row["open_time"])
+        after_time = next((time for _, time in kept if time > full_time), None)
+        if after_time is None:
+            fallback = (
+                row.get("route_release_start_time") or row.get("route_end_time")
+                or row.get("close_time") or row.get("route_full_open_time") or row["open_time"]
+            )
+            after_time = min(parse_time(fallback), end_time)
+        row["route_after_time"] = iso(after_time)
+
     # Collapse the individual signal-open attempts belonging to one cascading route
     # establishment into a single canonical record.  The upstream/start signal opens
     # last and closes first; the candidate path must also physically pass the earlier
     # signal.  This is stronger than a time-only merge and avoids joining independent
     # routes which merely happen to overlap in time.
-    chain_gap = float(getattr(args, "route_chain_gap", 5.0))
     subordinate_ids: set[str] = set()
     grouped_names: dict[str, list[str]] = defaultdict(list)
     grouped_rows: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for parent in route_rows:
         parent_time = parse_time(parent["open_time"])
         parent_close = parse_time(parent["close_time"]) if parent.get("close_time") else None
-        passed_codes = set(parent.get("_passed_signal_codes", []))
-        if not passed_codes:
+        group_signal_attempts = set(parent.get("_group_signal_attempts", []))
+        if not group_signal_attempts:
             continue
         for child in route_rows:
             if child is parent or child.get("station_code") != parent.get("station_code"):
                 continue
-            if child.get("open_signal_code") not in passed_codes:
+            child_key = (child.get("open_signal_code"), child.get("open_time"))
+            if child_key not in group_signal_attempts:
                 continue
             child_time = parse_time(child["open_time"])
-            # passed_codes has already been restricted to the topology-continuous
-            # cascading batch.  Its earliest member can be more than one configured
-            # gap away from the outer start signal even though every adjacent change
-            # is within the gap, so do not reapply an absolute parent/child cutoff.
+            # The exact signal/open-time key already restricts this child to the
+            # topology-continuous cascading batch selected for the parent.
             if child_time > parent_time:
                 continue
             child_close = parse_time(child["close_time"]) if child.get("close_time") else None
@@ -1405,7 +1746,13 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                 full_count, full_time = active_count, event_time
         close_times = sorted(closed for _, closed in member_intervals if closed is not None)
         release_time = next((closed for closed in close_times if closed >= full_time), None)
-        end_time = close_times[-1] if close_times else None
+        signal_end_time = close_times[-1] if close_times else None
+        state_end_times = [
+            member.get("_state_route_end_time") for member in member_rows
+            if member.get("_state_route_end_time") is not None
+        ]
+        state_end_time = max(state_end_times) if state_end_times else None
+        end_time = state_end_time if row.get("route_kind") != "实际走行进路" else None
         evidence_times = sorted(
             parse_time(value) for value in split_values(row.get("evidence_times", ""), ",")
             if value
@@ -1414,7 +1761,178 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
         if after_time is None:
             after_time = release_time or end_time or full_time
 
-        row["route_set_start_time"] = iso(min(opened for opened, _ in member_intervals))
+        release_boundary_observed = False
+
+        # A shunting movement is complete after the terminal section is occupied
+        # and every preceding route section has fully returned to normal. The
+        # destination section itself may remain occupied and is not awaited.
+        terminal_evidence = row.get("_terminal_evidence_occurrence")
+        if (
+            row.get("route_kind") == "实际走行进路"
+            and row.get("_is_shunting_route")
+            and terminal_evidence
+        ):
+            occupied_time, _, occupied_name = terminal_evidence
+            preceding_evidence = [
+                occurrence for occurrence in row.get("_evidence_occurrences", [])
+                if occurrence != terminal_evidence
+            ]
+            completed_time = shunting_route_end_time(
+                terminal_evidence, preceding_evidence, track_normal_times
+            )
+            if completed_time is not None:
+                end_time = completed_time
+                release_boundary_observed = True
+                row["notes"] = str(row.get("notes", "")) + (
+                    f"; 末端走行证据区段={occupied_name}于{iso(occupied_time)}占用，"
+                    f"外方进路区段于{iso(completed_time)}全部出清，作为进路结束"
+                )
+
+        # For a receiving route, the destination track may remain occupied after
+        # the train arrives.  Route release therefore follows the last throat
+        # section before that track, not the entry signal's automatic close and not
+        # the eventual clearance of the destination track itself.
+        entry_boundary = row.get("_entry_release_boundary_key")
+        if (
+            row.get("route_kind") == "实际走行进路"
+            and row.get("_is_entry_route")
+            and entry_boundary
+        ):
+            _, boundary_name = entry_boundary
+            search_end = (signal_end_time or full_time) + timedelta(seconds=args.route_window)
+            occupied_time = next(
+                (
+                    value for value in track_occupied_times.get(entry_boundary, [])
+                    if full_time <= value <= search_end
+                ),
+                None,
+            )
+            normal_time = next(
+                (
+                    value for value in track_normal_times.get(entry_boundary, [])
+                    if occupied_time is not None
+                    and occupied_time < value
+                ),
+                None,
+            )
+            release_boundary_observed = normal_time is not None
+            if normal_time is not None and (end_time is None or normal_time > end_time):
+                end_time = normal_time
+                row["notes"] = str(row.get("notes", "")) + (
+                    f"; 接车进路咽喉末段={boundary_name}于{iso(normal_time)}光带消失，作为进路结束"
+                )
+
+        # A train departure remains active after the departure signal replaces.
+        # A boundary route uses its final station section; a route ending at an
+        # explicit signal uses the furthest section actually traversed before it.
+        departure_boundary = row.get("_departure_release_boundary_key")
+        if (
+            row.get("route_kind") == "实际走行进路"
+            and row.get("_is_departure_route")
+            and departure_boundary
+        ):
+            _, boundary_name = departure_boundary
+            search_end = (signal_end_time or full_time) + timedelta(seconds=args.route_window)
+            occupied_time = next(
+                (
+                    value for value in track_occupied_times.get(departure_boundary, [])
+                    if full_time <= value <= search_end
+                ),
+                None,
+            )
+            normal_time = next(
+                (
+                    value for value in track_normal_times.get(departure_boundary, [])
+                    if occupied_time is not None
+                    and occupied_time < value
+                ),
+                None,
+            )
+            release_boundary_observed = normal_time is not None
+            if normal_time is not None and (end_time is None or normal_time > end_time):
+                end_time = normal_time
+                row["notes"] = str(row.get("notes", "")) + (
+                    f"; 发车进路站界末段={boundary_name}于{iso(normal_time)}光带消失，作为进路结束"
+                )
+
+        # A through route combines the entry signal with an already-open
+        # departure signal.  It therefore runs to the opposite station boundary
+        # and ends only when that final boundary section clears.
+        through_boundary = row.get("_through_release_boundary_key")
+        if (
+            row.get("route_kind") == "实际走行进路"
+            and row.get("_is_through_route")
+            and through_boundary
+        ):
+            _, boundary_name = through_boundary
+            search_end = (signal_end_time or full_time) + timedelta(seconds=args.route_window)
+            occupied_time = next(
+                (
+                    value for value in track_occupied_times.get(through_boundary, [])
+                    if full_time <= value <= search_end
+                ),
+                None,
+            )
+            normal_time = next(
+                (
+                    value for value in track_normal_times.get(through_boundary, [])
+                    if occupied_time is not None
+                    and occupied_time < value
+                ),
+                None,
+            )
+            release_boundary_observed = normal_time is not None
+            if normal_time is not None and (end_time is None or normal_time > end_time):
+                end_time = normal_time
+                row["notes"] = str(row.get("notes", "")) + (
+                    f"; 通过进路对侧站界末段={boundary_name}于{iso(normal_time)}光带消失，作为进路结束"
+                )
+
+        # A mapped terminal can lie beyond the portion actually traversed in this
+        # log (or a nominal throat boundary may have no state change).  In that
+        # case, use the furthest matched occupancy section as the observed route
+        # boundary instead of ending at signal replacement or waiting on an
+        # untraversed map edge.
+        fallback_boundary = row.get("_fallback_release_boundary_key")
+        if (
+            row.get("route_kind") == "实际走行进路"
+            and not release_boundary_observed
+            and fallback_boundary
+        ):
+            _, boundary_name = fallback_boundary
+            search_end = (signal_end_time or full_time) + timedelta(seconds=args.route_window)
+            occupied_time = next(
+                (
+                    value for value in track_occupied_times.get(fallback_boundary, [])
+                    if full_time <= value <= search_end
+                ),
+                None,
+            )
+            normal_time = next(
+                (
+                    value for value in track_normal_times.get(fallback_boundary, [])
+                    if occupied_time is not None
+                    and occupied_time < value
+                ),
+                None,
+            )
+            if normal_time is not None and (end_time is None or normal_time > end_time):
+                end_time = normal_time
+                row["notes"] = str(row.get("notes", "")) + (
+                    f"; 最远走行证据区段={boundary_name}于{iso(normal_time)}光带消失，作为进路结束"
+                )
+
+        if end_time is None:
+            end_time = state_end_time or signal_end_time
+
+        state_start_times = [
+            member.get("_state_route_start_time") for member in member_rows
+            if member.get("_state_route_start_time") is not None
+        ]
+        route_set_start_time = min(
+            state_start_times or [opened for opened, _ in member_intervals]
+        )
+        row["route_set_start_time"] = iso(route_set_start_time)
         row["route_before_time"] = iso(full_time - timedelta(milliseconds=1))
         row["route_full_open_time"] = iso(full_time)
         row["route_after_time"] = iso(after_time)
@@ -1423,8 +1941,8 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
         row["route_group_signal_count"] = len(member_rows)
         row["route_full_open_signal_count"] = full_count
         row["open_time"] = iso(full_time)
-        if end_time is not None:
-            row["close_time"] = iso(end_time)
+        if signal_end_time is not None:
+            row["close_time"] = iso(signal_end_time)
 
         members = [name for name in grouped_names.get(row["route_id"], []) if name]
         if members:
@@ -1444,6 +1962,76 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
         chain_codes = merge_unique(chain_codes, split_values(row.get("end_signal_codes", ""), ","))
         row["signal_chain"] = "→".join(x for x in chain_names if x)
         row["signal_chain_codes"] = ",".join(x for x in chain_codes if x)
+
+    # A later shunting route can take over a released section and end the current
+    # shunting display interval. A repeated establishment of the same train signal
+    # replaces only a preceding attempt which has not started moving. Once the
+    # earlier train has occupied its route, the same signal can be cleared behind it
+    # for a following train and must not truncate the movement already in progress.
+    for row in route_rows:
+        current_track_codes = set(split_values(row.get("track_circuit_codes", ""), ","))
+        current_track_names = set(split_values(row.get("track_circuits", ""), "→"))
+        current_start = parse_time(row.get("route_full_open_time") or row["open_time"])
+        current_end_text = row.get("route_end_time") or row.get("close_time")
+        current_end = parse_time(current_end_text) if current_end_text else None
+        if not (current_track_codes or current_track_names) or current_end is None:
+            continue
+
+        takeovers: list[tuple[datetime, dict[str, Any], list[str]]] = []
+        for later in route_rows:
+            if later is row or later.get("station_code", "")[:7] != row.get("station_code", "")[:7]:
+                continue
+            same_start_signal = (
+                later.get("open_signal_code")
+                and later.get("open_signal_code") == row.get("open_signal_code")
+            )
+            if row.get("route_mode") != "调车" and not same_start_signal:
+                continue
+            later_start = parse_time(later.get("route_full_open_time") or later["open_time"])
+            if not later_route_can_take_over(row, later_start):
+                continue
+            if not current_start < later_start < current_end:
+                continue
+            shared_names = sorted(
+                current_track_names & set(split_values(later.get("track_circuits", ""), "→"))
+            )
+            shared_codes = sorted(
+                current_track_codes & set(split_values(later.get("track_circuit_codes", ""), ","))
+            )
+            shared_elements = shared_names or shared_codes
+            if shared_elements:
+                takeovers.append((later_start, later, shared_elements))
+        if not takeovers:
+            continue
+
+        takeover_time, takeover_route, shared_elements = min(takeovers, key=lambda item: item[0])
+        row["route_end_time"] = iso(takeover_time)
+        trim_evidence_at(row, takeover_time)
+        row["notes"] = re.sub(
+            r"; (?:末端走行证据区段|接车进路咽喉末段|发车进路站界末段|通过进路对侧站界末段)=[^;]*?作为进路结束",
+            "",
+            str(row.get("notes", "")),
+        )
+        row["notes"] = str(row.get("notes", "")) + (
+            "; 后续进路=" + str(takeover_route.get("open_signal", ""))
+            + "于" + iso(takeover_time) + "开放，占用共享区段="
+            + "→".join(shared_elements) + "，作为进路结束"
+        )
+
+    route_by_id = {row["route_id"]: row for row in route_rows}
+    filtered_element_rows: list[dict[str, Any]] = []
+    for element in route_element_rows:
+        owner = route_by_id.get(element["route_id"])
+        if owner is None:
+            continue
+        evidence_time = element.get("evidence_time", "")
+        end_text = owner.get("route_end_time", "")
+        if evidence_time and end_text and parse_time(evidence_time) > parse_time(end_text):
+            continue
+        element["route_kind"] = owner.get("route_kind", "")
+        element["confidence"] = owner.get("confidence", "")
+        filtered_element_rows.append(element)
+    route_element_rows = filtered_element_rows
 
     # Keep the interlocking route records separate, but also build a complete route
     # chain for display. Two records are linkable when the first record terminates at
@@ -1563,6 +2151,11 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
             int(segment.get("route_group_signal_count") or 1) for segment in segments
         )
         if len(segments) > 1:
+            if (
+                row.get("route_mode") == "列车接车"
+                and segments[-1].get("route_mode") == "列车发车"
+            ):
+                row["route_mode"] = "列车通过"
             row["notes"] = str(row.get("notes", "")) + (
                 "; 完整进路链=" + row["complete_signal_chain"]
                 + f"({len(segments)}段基本进路)"
@@ -1612,7 +2205,8 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
     write_csv(output_dir / "track_events.csv", track_events, event_fields)
     write_csv(output_dir / "frame_times.csv", frame_rows,
               ["time", "station_code", "station_name", "source_kind"])
-    route_fields = ["route_id", "route_sequence", "station_code", "station_name", "signal_source", "open_signal",
+    route_fields = ["route_id", "route_sequence", "station_code", "station_name", "signal_source",
+                    "open_signal_aspect", "route_mode", "open_signal",
                     "open_signal_code", "approach_track_circuits", "approach_track_circuit_codes",
                     "open_time", "close_time", "end_signals", "end_signal_codes",
                     "route_set_start_time", "route_before_time", "route_full_open_time", "route_after_time",
@@ -1653,8 +2247,11 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
             "log_compatibility": "支持 replayYDSignal 十六进制帧及 signal-forward-server TDCS update cache 完整状态快照，可混合按时间拼接",
             "tdcs_signal_normalization": "列车信号红灯1=关闭、允许灯色2/3=开放；调车信号白灯2/3=开放、红灯1或蓝灯4=关闭；道岔2/3、轨道0/1/2保持原值",
             "route_kind": "实际走行进路=候选路径获得后续轨道占用序列支持；候选进路=只有开放信号与拓扑/道岔条件支持",
-            "route_grouping": "同批信号必须拓扑连续且满足终端侧先开放、始端侧先关闭；每批仅保留最外侧始端的主进路记录",
+            "route_mode": "进站信号开放判为列车接车；列调兼用信号原始灯色2判为列车发车、3判为白灯调车；接车基本进路与发车基本进路连续合并后判为列车通过",
+            "route_grouping": "同批信号必须拓扑连续、在始端开放时仍开放，并绑定具体信号开放事件；每批仅保留最外侧始端的主进路记录",
+            "route_start_rule": "优先以候选路径各轨道电路进入同一锁闭周期的最早状态变化作为进路开始；同一始端信号在锁闭未解除时重新开放，以本次重新开放作为新尝试开始；路径状态不完整时回退到信号开放时刻",
             "track_boundary_rule": "开放信号前方进路的首段和末段允许占用，不因首末段红光带否定开放信号或截断进路",
+            "route_end_rule": "优先在信号开放时所属的路径锁闭周期内匹配占用，不受候选时间窗限制；无走行证据时以路径锁闭全部解除作为中止；仅在路径状态不完整时以信号关闭及配置时间窗兜底。调车进路在末端走行证据区段占用且此前外方进路区段全部出清时结束，不等待末端目的区段自身出清；接车进路以目的股道前最后一个咽喉区段出清为结束，发车到站界时以站界末段出清为结束、到明确终点信号时以终点前最远走行区段出清为结束，通过进路以对侧站界末段出清为结束；调车进路允许由后续共享区段进路提前接管，同一列车始端在尚无占用证据时重新建立可替代前次尝试，已有走行证据后不得被后方新进路截断",
             "limitation": "日志未提供按钮命令和原始进路号；分批使用信号生命周期、拓扑及道岔状态推断，轨道占用用于走行验证；replayYDSignal帧CRC仅保留未校验，TDCS使用服务端已解析的完整状态快照。",
         },
         "totals": {"frames": len(frame_rows), "signal_events": len(signal_events), "switch_events": len(switch_events),
@@ -1698,9 +2295,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pg-table", default="t_signal_code_map")
     parser.add_argument("--pg-tdcs-table", default="t_tdcs_signal_code_map")
     parser.add_argument("--pg-timeout", type=float, default=10.0)
-    parser.add_argument("--route-window", type=float, default=300.0, help="开放后匹配轨道占用的秒数")
-    parser.add_argument("--route-chain-gap", type=float, default=5.0,
-                        help="相邻信号在该秒数内开放时视为同一次进路办理，默认 5 秒")
+    parser.add_argument("--route-window", type=float, default=300.0,
+                        help="路径锁闭状态不完整时，占用匹配时间窗的兜底秒数")
     parser.add_argument("--max-route-depth", type=int, default=128, help="拓扑搜索最大轨道电路段数")
     parser.add_argument("--max-candidates", type=int, default=500, help="每次开放最多搜索候选数")
     parser.add_argument("--signal-open-timeout", type=float, default=300.0)

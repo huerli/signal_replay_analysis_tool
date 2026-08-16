@@ -1,195 +1,38 @@
 {
-  "092348301": {
-    "station_name": "江村下行到达场",
+  "093553402": {
+    "station_name": "怀化机务段",
     "code_map_counts": {
-      "2": 79,
-      "3": 67,
-      "12": 71
+      "2": 50,
+      "3": 85,
+      "12": 57,
+      "13": 58
     },
     "map_counts": {
-      "signals": 65,
-      "switches": 79,
-      "track_circuit_edges": 141,
-      "track_circuit_names": 69
+      "signals": 92,
+      "switches": 68,
+      "track_circuit_edges": 129,
+      "track_circuit_names": 80
     },
     "missing_in_map": {
       "signals": [
-        "D203",
-        "D201"
+        "DZ",
+        "DJ3",
+        "DJ5",
+        "DJ7",
+        "D145",
+        "DJ4",
+        "DJ6",
+        "DJ8"
       ],
       "switches": [],
       "track_circuits": [
-        "XL10G",
-        "XL5G"
+        "DJ5G",
+        "DJ7G",
+        "D145G",
+        "DJ4G",
+        "DJ6G",
+        "D153G"
       ]
-    }
-  },
-  "092348302": {
-    "station_name": "江村下行编组场",
-    "code_map_counts": {
-      "2": 95,
-      "3": 80,
-      "12": 103
-    },
-    "map_counts": {
-      "signals": 124,
-      "switches": 126,
-      "track_circuit_edges": 249,
-      "track_circuit_names": 130
-    },
-    "missing_in_map": {
-      "signals": [
-        "D550",
-        "D437",
-        "D553-L列车",
-        "D286列车"
-      ],
-      "switches": [
-        "2232"
-      ],
-      "track_circuits": [
-        "SL5G",
-        "564DG",
-        "2232/4103G",
-        "XL8G",
-        "I-IIG"
-      ]
-    }
-  },
-  "092348303": {
-    "station_name": "江村下行出发场",
-    "code_map_counts": {
-      "2": 89,
-      "3": 51,
-      "12": 59
-    },
-    "map_counts": {
-      "signals": 49,
-      "switches": 89,
-      "track_circuit_edges": 133,
-      "track_circuit_names": 58
-    },
-    "missing_in_map": {
-      "signals": [
-        "XIIIZ(L)",
-        "XZ2(L)"
-      ],
-      "switches": [],
-      "track_circuits": [
-        "XIIIZG"
-      ]
-    }
-  },
-  "092348304": {
-    "station_name": "江村上行到达场",
-    "code_map_counts": {
-      "2": 104,
-      "3": 59,
-      "12": 65
-    },
-    "map_counts": {
-      "signals": 57,
-      "switches": 104,
-      "track_circuit_edges": 151,
-      "track_circuit_names": 62
-    },
-    "missing_in_map": {
-      "signals": [
-        "D502",
-        "D504"
-      ],
-      "switches": [],
-      "track_circuits": [
-        "T2FDG",
-        "T1FDG",
-        "SL11GJF"
-      ]
-    }
-  },
-  "092348305": {
-    "station_name": "江村上行编组场",
-    "code_map_counts": {
-      "2": 51,
-      "3": 65,
-      "12": 81
-    },
-    "map_counts": {
-      "signals": 109,
-      "switches": 83,
-      "track_circuit_edges": 187,
-      "track_circuit_names": 109
-    },
-    "missing_in_map": {
-      "signals": [
-        "D286-L列车",
-        "D553列车",
-        "D705-L列车",
-        "D517列车",
-        "D509列车",
-        "D606-L列车",
-        "D599列车",
-        "D602-L列车"
-      ],
-      "switches": [],
-      "track_circuits": [
-        "602-624DG",
-        "I-VG",
-        "II-VG",
-        "V-VIIG"
-      ]
-    }
-  },
-  "092348306": {
-    "station_name": "江村上行出发场",
-    "code_map_counts": {
-      "2": 57,
-      "3": 57,
-      "12": 55
-    },
-    "map_counts": {
-      "signals": 53,
-      "switches": 57,
-      "track_circuit_edges": 102,
-      "track_circuit_names": 48
-    },
-    "missing_in_map": {
-      "signals": [
-        "D509-L列车",
-        "D606列车",
-        "D599-L列车",
-        "D602列车"
-      ],
-      "switches": [],
-      "track_circuits": [
-        "599DG",
-        "V-VIG2",
-        "V-VIG3",
-        "XL1G",
-        "I-VIG2",
-        "I-VIG3",
-        "I-VIG1"
-      ]
-    }
-  },
-  "092348307": {
-    "station_name": "江村直通场",
-    "code_map_counts": {
-      "2": 25,
-      "3": 25,
-      "12": 24
-    },
-    "map_counts": {
-      "signals": 24,
-      "switches": 25,
-      "track_circuit_edges": 48,
-      "track_circuit_names": 24
-    },
-    "missing_in_map": {
-      "signals": [
-        "D705列虚拟"
-      ],
-      "switches": [],
-      "track_circuits": []
     }
   }
 }
