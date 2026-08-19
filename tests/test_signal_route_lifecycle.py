@@ -134,6 +134,19 @@ class SignalRouteLifecycleTest(unittest.TestCase):
 
         self.assertFalse(can_take_over)
 
+    def test_different_shunting_start_does_not_truncate_unstarted_candidate(self):
+        row = {
+            "route_mode": "调车",
+            "open_signal_code": "start-D49",
+            "evidence_times": "",
+        }
+
+        can_take_over = signal_route_extractor.later_route_can_take_over(
+            row, datetime(2026, 8, 18, 1, 4, 59, 648000), same_start_signal=False
+        )
+
+        self.assertFalse(can_take_over)
+
     def test_shunting_route_waits_for_preceding_tracks_to_clear(self):
         terminal_time = datetime(2026, 8, 15, 16, 22, 15, 102000)
         preceding_time = datetime(2026, 8, 15, 16, 21, 50, 858000)

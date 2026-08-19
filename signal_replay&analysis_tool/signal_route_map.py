@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import csv
 import bisect
+import json
 import math
 import sqlite3
 import struct
@@ -17,7 +18,8 @@ from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QBrush
 from PySide6.QtWidgets import (
     QFrame, QGraphicsEllipseItem, QGraphicsItem, QGraphicsPathItem,
     QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView, QHBoxLayout,
-    QLabel, QMessageBox, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+    QLabel, QMessageBox, QPushButton, QSizePolicy, QSplitter, QTextBrowser,
+    QVBoxLayout, QWidget,
 )
 
 
@@ -218,6 +220,7 @@ class RouteMapPanel(QWidget):
         self.configured_track_count = 0
         self.signal_heads_by_code: dict[str, QGraphicsEllipseItem] = {}
         self.signal_events_by_code: dict[str, list[tuple[str, int, int | None]]] = {}
+        self.frame_state_maps_by_station: dict[str, dict[str, dict[str, int]]] = {}
         self.track_events_by_code: dict[str, list[tuple[str, int, int | None]]] = {}
         self.switch_events_by_code: dict[str, list[tuple[str, int, int | None]]] = {}
         self.track_switch_requirements_by_code: dict[str, dict[str, int]] = {}
@@ -289,12 +292,41 @@ class RouteMapPanel(QWidget):
         toolbar.addWidget(self.fit_station_button)
         layout.addLayout(toolbar)
 
+        map_splitter = QSplitter(Qt.Orientation.Horizontal)
+        map_splitter.setHandleWidth(6)
+        self.map_splitter = map_splitter
         self.scene = QGraphicsScene(self)
         self.view = MapGraphicsView()
         self.view.setScene(self.scene)
         self.view.viewScaled.connect(self._update_label_visibility)
         self.view.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        layout.addWidget(self.view, 1)
+        map_splitter.addWidget(self.view)
+
+        self.signal_detail_panel = QFrame()
+        self.signal_detail_panel.setObjectName("contentCard")
+        detail_layout = QVBoxLayout(self.signal_detail_panel)
+        detail_layout.setContentsMargins(10, 10, 10, 10)
+        detail_layout.setSpacing(7)
+        detail_title = QLabel("信号详情")
+        detail_title.setObjectName("sectionTitle")
+        detail_layout.addWidget(detail_title)
+        self.signal_detail_time = QLabel("等待全站回放")
+        self.signal_detail_time.setObjectName("muted")
+        detail_layout.addWidget(self.signal_detail_time)
+        self.signal_detail_view = QTextBrowser()
+        self.signal_detail_view.setOpenLinks(False)
+        self.signal_detail_view.setStyleSheet(
+            "QTextBrowser{font-family:Consolas,'Microsoft YaHei';font-size:12px;}"
+        )
+        detail_layout.addWidget(self.signal_detail_view, 1)
+        map_splitter.addWidget(self.signal_detail_panel)
+        map_splitter.setCollapsible(0, False)
+        map_splitter.setCollapsible(1, True)
+        map_splitter.setStretchFactor(0, 1)
+        map_splitter.setStretchFactor(1, 0)
+        map_splitter.setSizes([900, 330])
+        self.signal_detail_panel.setVisible(False)
+        layout.addWidget(map_splitter, 1)
         self.info = QLabel("选择一条进路后，地图将高亮路径、占用证据、信号和道岔条件。")
         self.info.setObjectName("muted")
         layout.addWidget(self.info)
@@ -348,6 +380,9 @@ class RouteMapPanel(QWidget):
         self.graph_labels.clear()
         self.detail_labels.clear()
         self.signal_heads_by_code.clear()
+        self.signal_detail_panel.setVisible(False)
+        self.signal_detail_view.clear()
+        self.signal_detail_time.setText("等待全站回放")
         self.route_bounds = QRectF()
         self.title.setText(f"{self.station_name}  ·  {station_prefix}（整站）")
 
@@ -1135,6 +1170,9 @@ class RouteMapPanel(QWidget):
         if exit_mode:
             self.station_signal_mode = False
             self.station_signal_frame_time = ""
+            self.signal_detail_panel.setVisible(False)
+            self.signal_detail_view.clear()
+            self.signal_detail_time.setText("等待全站回放")
             self.clear_station_state()
             self._set_track_circuit_base_visible(True)
 
@@ -1158,6 +1196,7 @@ class RouteMapPanel(QWidget):
         for button in self.phase_buttons.values():
             button.setChecked(False)
         self.set_signal_time(time_text)
+        self._update_signal_details(time_text)
         self._render_station_track_states(time_text)
         self._render_station_switch_states(time_text)
         signal_changes = self._station_signal_changes_at(self.station_code, time_text)
@@ -1187,6 +1226,99 @@ class RouteMapPanel(QWidget):
             f"光带{len(track_changes)}、道岔{len(switch_changes)}；{change_text}　"
             "下一帧直接跳至下一次设备变化"
         )
+
+    def _update_signal_details(self, time_text: str) -> None:
+        """Render the raw ValueMap snapshots used by the TDCS replay."""
+        maps = self._frame_state_maps_at(self.station_code, time_text)
+        frame_times = self._station_signal_change_times(self.station_code)
+        frame_index = bisect.bisect_left(frame_times, time_text) + 1 if frame_times else 0
+        signal_times = sorted({
+            event_time
+            for code, events in self.signal_events_by_code.items()
+            if code.startswith(self.station_code[:7])
+            for event_time, _, _ in events
+            if event_time
+        })
+        signal_index = bisect.bisect_left(signal_times, time_text) + 1 if signal_times else 0
+        changed_signals = []
+        for code, _ in self._station_signal_changes_at(self.station_code, time_text):
+            feature = self.feature_by_code.get(code)
+            changed_signals.append(feature.name if feature and feature.name else code)
+        labels = (
+            ("signalValueMap", "signal_value_map"),
+            ("switchValueMap", "switch_value_map"),
+            ("railValueMap", "rail_value_map"),
+            ("switchOccupyMap", "switch_occupy_map"),
+        )
+        changed_text = "、".join(changed_signals) if changed_signals else "无信号变化"
+        lines = [
+            f"状态时刻：{time_text}",
+            f"回放帧索引：{frame_index}/{len(frame_times)}",
+            f"信号变化时间点索引：{signal_index}/{len(signal_times)}",
+            f"本帧变化信号：{changed_text}",
+            "",
+        ]
+        for label, key in labels:
+            values = maps.get(key, {})
+            entries = ", ".join(f"{name}={value}" for name, value in values.items())
+            lines.append(f"{label}: {{{entries}}}")
+            lines.append("")
+        self.signal_detail_view.setPlainText("\n".join(lines).rstrip())
+        self.signal_detail_time.setText(
+            f"{self.station_name} · 回放帧 {frame_index}/{len(frame_times)} · 原始设备状态快照"
+        )
+        self.signal_detail_panel.setVisible(True)
+
+    def load_frame_state_maps(self, path: str | Path) -> None:
+        """Load raw station ValueMap snapshots exported by the extractor."""
+        self.frame_state_maps_by_station.clear()
+        state_path = Path(path)
+        if not state_path.exists():
+            return
+        with state_path.open("r", encoding="utf-8-sig", newline="") as fh:
+            for row in csv.DictReader(fh):
+                station = str(row.get("station_code", "")).strip()
+                time_text = str(row.get("time", "")).strip()
+                if not station or not time_text:
+                    continue
+                parsed: dict[str, dict[str, int]] = {}
+                for key in ("signal_value_map", "switch_value_map", "rail_value_map", "switch_occupy_map"):
+                    try:
+                        value = json.loads(row.get(key, "{}") or "{}")
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        value = {}
+                    if not isinstance(value, dict):
+                        value = {}
+                    parsed[key] = {
+                        str(name): int(raw_value) for name, raw_value in value.items()
+                        if str(raw_value).lstrip("-").isdigit()
+                    }
+                self.frame_state_maps_by_station.setdefault(station[:7], {})[time_text] = parsed
+
+    def _frame_state_maps_at(self, station_code: str, time_text: str) -> dict[str, dict[str, int]]:
+        station_maps = self.frame_state_maps_by_station.get(station_code, {})
+        if not station_maps:
+            station_maps = {
+                time_text: {
+                    "signal_value_map": {
+                        (self.feature_by_code.get(code).name if self.feature_by_code.get(code) else code): self._event_state_at(events, time_text)[0] or 0
+                        for code, events in self.signal_events_by_code.items() if code.startswith(station_code[:7])
+                    },
+                    "switch_value_map": {
+                        (self.feature_by_code.get(code).name if self.feature_by_code.get(code) else code): self._event_state_at(events, time_text)[0] or 0
+                        for code, events in self.switch_events_by_code.items() if code.startswith(station_code[:7])
+                    },
+                    "rail_value_map": {
+                        (self.feature_by_code.get(code).name if self.feature_by_code.get(code) else code): self._event_state_at(events, time_text)[0] or 0
+                        for code, events in self.track_events_by_code.items() if code.startswith(station_code[:7])
+                    },
+                    "switch_occupy_map": {},
+                }
+            }
+        selected_time = time_text if time_text in station_maps else max(
+            (value for value in station_maps if value <= time_text), default=""
+        )
+        return station_maps.get(selected_time, next(iter(station_maps.values())))
 
     def show_route_phase(self, phase: str) -> None:
         if not self.current_route_row:

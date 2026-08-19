@@ -1,8 +1,35 @@
 {
+  "093553401": {
+    "station_name": "怀化Ⅰ场",
+    "code_map_counts": {
+      "2": 98,
+      "3": 94,
+      "12": 92
+    },
+    "map_counts": {
+      "signals": 90,
+      "switches": 100,
+      "track_circuit_edges": 183,
+      "track_circuit_names": 90
+    },
+    "missing_in_map": {
+      "signals": [
+        "FSF",
+        "FSL2",
+        "FSCF",
+        "D1F"
+      ],
+      "switches": [],
+      "track_circuits": [
+        "CL3G",
+        "CL2G"
+      ]
+    }
+  },
   "093553402": {
     "station_name": "怀化机务段",
     "code_map_counts": {
-      "2": 50,
+      "2": 48,
       "3": 85,
       "12": 57,
       "13": 58

@@ -22,7 +22,6 @@ import base64
 import csv
 import getpass
 import hashlib
-import heapq
 import hmac
 import json
 import os
@@ -31,6 +30,10 @@ import socket
 import sqlite3
 import struct
 import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -48,15 +51,19 @@ TDCS_CACHE_RE = re.compile(
     r"update cache\.\s*staCode:\s*(?P<station>\d+)\s*,\s*"
     r"lightValueMap:\s*(?P<lights>\{.*?\})\s*,\s*"
     r"switchValueMap:\s*(?P<switches>\{.*?\})\s*,\s*"
-    r"railValueMap:\s*(?P<rails>\{.*?\})(?:\s*,\s*switchOccupyMap:|\s*$)"
+    r"railValueMap:\s*(?P<rails>\{.*?\})"
+    r"(?:\s*,\s*switchOccupyMap:\s*(?P<switch_occupies>\{.*?\}))?(?:\s*,?\s*$)"
 )
 TDCS_STATION_RE = re.compile(r"update cache\.\s*staCode:\s*(\d+)")
 SAFE_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+HISTORY_SIGNAL_PATH = "/jdf/signal/getHistorySignalData"
 
 SIGNAL_LABEL = {3: "开放", 4: "关闭"}
+TDCS_SIGNAL_LABEL = {1: "关闭", 2: "开放", 3: "开放", 4: "关闭"}
 SWITCH_LABEL = {2: "定位", 3: "反位", 4: "转换中/四开"}
 TRACK_LABEL = {0: "空闲/常态", 1: "占用", 2: "锁闭且空闲"}
 MAX_CASCADE_OPENING_GAP_SECONDS = 5.0
+SIGNAL_RAPID_TOGGLE_WINDOW_SECONDS = 5.0
 
 
 def should_emit_device_state(prior: Optional[int], value: int) -> bool:
@@ -96,12 +103,213 @@ def parse_java_value_map(value: str) -> dict[str, int]:
     return result
 
 
+def _history_signal_records(payload: Any, station_code: str) -> list[dict[str, Any]]:
+    """展开历史信号接口的 data/dataList 两种响应形态。"""
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if isinstance(data, dict):
+        data = data.get("records", data.get("dataList", data.get("list", [])))
+    if not isinstance(data, list):
+        return []
+    records: list[dict[str, Any]] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        children = item.get("dataList")
+        if isinstance(children, list):
+            group_station = str(item.get("staCode") or station_code)
+            for child in children:
+                if isinstance(child, dict):
+                    record = dict(child)
+                    record.setdefault("staCode", group_station)
+                    records.append(record)
+        else:
+            record = dict(item)
+            record.setdefault("staCode", station_code)
+            records.append(record)
+    return records
+
+
+def _history_timestamp(record: dict[str, Any]) -> int | float | None:
+    for key in ("time", "timeStamp", "timestamp", "ver_no", "ts", "timeSec"):
+        value = record.get(key)
+        if value in (None, ""):
+            continue
+        try:
+            timestamp = float(value)
+        except (TypeError, ValueError):
+            continue
+        if timestamp > 10_000_000_000:
+            timestamp /= 1000.0
+        return int(timestamp) if timestamp.is_integer() else timestamp
+    return None
+
+
+def _history_map(record: dict[str, Any], *keys: str) -> dict[str, int]:
+    for key in keys:
+        value = record.get(key)
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError:
+                value = None
+        if isinstance(value, dict):
+            result: dict[str, int] = {}
+            for name, raw in value.items():
+                try:
+                    result[str(name)] = int(raw)
+                except (TypeError, ValueError):
+                    continue
+            return result
+    return {}
+
+
+def fetch_history_signal_data(
+        api_url: str, station_code: str, start_ts: int, end_ts: int,
+        timeout: float = 30.0, username: str = "", password: str = "") -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """调用信号回放接口并返回规范化记录和原始响应。"""
+    api_url = str(api_url or "").strip().rstrip("/")
+    if api_url.endswith(HISTORY_SIGNAL_PATH):
+        endpoint = api_url
+    else:
+        endpoint = api_url + HISTORY_SIGNAL_PATH
+    if not api_url:
+        raise ValueError("信号回放接口地址不能为空")
+    station_code = str(station_code).strip()
+    if len(station_code) != 7 or not station_code.isdigit():
+        raise ValueError("信号回放接口需要7位数字站码")
+    start_ts, end_ts = int(start_ts), int(end_ts)
+    if start_ts >= end_ts:
+        raise ValueError("开始时间必须早于结束时间")
+    params = {
+        "t": str(int(time.time())),
+        "staCode": station_code,
+        "startTs": str(start_ts),
+        "endTs": str(end_ts),
+    }
+    url = endpoint + "?" + urllib.parse.urlencode(params)
+    # 与 apiServerUtil.sign_get_param(..., None) 保持一致：签名只取接口路径。
+    sign_path = endpoint.split("/jdf", 1)[-1]
+    signature = hashlib.md5(sign_path.encode("utf-8")).hexdigest()
+    headers = {
+        "Content-Type": "application/json",
+        "appCode": "teee",
+        "Signature": signature,
+    }
+    if username and password:
+        normalized_password = password.strip()
+        if not re.fullmatch(r"[0-9a-fA-F]{32}", normalized_password):
+            normalized_password = hashlib.md5(normalized_password.encode("utf-8")).hexdigest()
+        login_url = api_url + "/auth/login?" + urllib.parse.urlencode({
+            "username": username,
+            "password": normalized_password,
+        })
+        login_request = urllib.request.Request(login_url, data=b"{}", headers={"Content-Type": "application/json", "appCode": "teee"}, method="POST")
+        try:
+            with urllib.request.urlopen(login_request, timeout=float(timeout)) as login_response:
+                login_payload = json.loads(login_response.read().decode("utf-8"))
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
+            raise ValueError(f"信号回放接口登录失败: {exc}") from exc
+        if not isinstance(login_payload, dict) or login_payload.get("code") != 0:
+            raise ValueError(f"信号回放接口登录失败: {login_payload}")
+        login_data = login_payload.get("data") or {}
+        token = login_payload.get("token") or login_data.get("token")
+        if not token:
+            raise ValueError("信号回放接口登录未返回 token")
+        headers["Authorization"] = "Bearer " + str(token)
+        if login_data.get("tenantId"):
+            headers["tenant_id"] = str(login_data["tenantId"])
+    request = urllib.request.Request(
+        url,
+        headers=headers,
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=float(timeout)) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")
+        raise ValueError(f"信号回放接口 HTTP {exc.code}: {detail[:500]}") from exc
+    except (urllib.error.URLError, TimeoutError) as exc:
+        raise ValueError(f"信号回放接口连接失败: {exc}") from exc
+    if (not isinstance(payload, dict)
+            or payload.get("success") is False
+            or (payload.get("success") is not True and payload.get("code") not in (None, 0, 200))):
+        raise ValueError(f"信号回放接口返回失败: {payload}")
+    records = _history_signal_records(payload, station_code)
+    normalized: list[dict[str, Any]] = []
+    for record in records:
+        timestamp = _history_timestamp(record)
+        if timestamp is None:
+            continue
+        normalized.append({
+            "time": timestamp,
+            "staCode": str(record.get("staCode") or station_code),
+            "lightValueMap": _history_map(record, "lightValueMap", "lightValMap", "signalValueMap", "signalValMap"),
+            "switchValueMap": _history_map(record, "switchValueMap", "switchValMap"),
+            "railValueMap": _history_map(record, "railValueMap", "railwayValMap", "railValMap"),
+            "switchOccupyMap": _history_map(record, "switchOccupyMap", "switchOccupyValMap"),
+        })
+    normalized.sort(key=lambda item: (float(item["time"]), str(item["staCode"])))
+    if not normalized:
+        raise ValueError("信号回放接口未返回有效状态快照")
+    return normalized, payload
+
+
+def write_history_signal_inputs(
+        records: list[dict[str, Any]], output_dir: Path,
+        station_code: str, response: dict[str, Any] | None = None) -> tuple[Path, Path]:
+    """把接口记录转换为现有 TDCS 解析器可读的临时日志和码位缓存。"""
+    api_dir = Path(output_dir) / ".signal_api"
+    api_dir.mkdir(parents=True, exist_ok=True)
+    log_path = api_dir / "history_signal.log"
+    code_map: dict[str, dict[str, list[str]]] = {station_code: {"2": [], "3": [], "12": []}}
+    lines: list[str] = []
+    for record in records:
+        station = str(record.get("staCode") or station_code)
+        timestamp = float(record["time"])
+        dt = datetime.fromtimestamp(timestamp)
+        time_text = dt.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        signal_map = record.get("lightValueMap", {})
+        switch_map = record.get("switchValueMap", {})
+        rail_map = record.get("railValueMap", {})
+        occupy_map = record.get("switchOccupyMap", {})
+        station_entry = code_map.setdefault(station[:7], {"2": [], "3": [], "12": []})
+        for name in signal_map:
+            if name not in station_entry["3"]:
+                station_entry["3"].append(name)
+        for name in switch_map:
+            if name not in station_entry["2"]:
+                station_entry["2"].append(name)
+        for name in rail_map:
+            if name not in station_entry["12"]:
+                station_entry["12"].append(name)
+
+        def java_map(values: dict[str, int]) -> str:
+            return "{" + ", ".join(f"{name}={value}" for name, value in values.items()) + "}"
+
+        lines.append(
+            f"{time_text} update cache. staCode: {station}, "
+            f"lightValueMap: {java_map(signal_map)}, "
+            f"switchValueMap: {java_map(switch_map)}, "
+            f"railValueMap: {java_map(rail_map)}, "
+            f"switchOccupyMap: {java_map(occupy_map)}"
+        )
+    log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    code_map_path = api_dir / "code_map_cache.json"
+    code_map_path.write_text(json.dumps(code_map, ensure_ascii=False, indent=2), encoding="utf-8")
+    if response is not None:
+        (api_dir / "history_signal_response.json").write_text(
+            json.dumps(response, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    return log_path, code_map_path
+
+
 def normalize_tdcs_signal_value(value: int, is_shunting: bool = False) -> int:
     """Normalize a TDCS aspect to the analyzer's open(3)/closed(4) state.
 
-    Train signals use red(1) as closed and permissive aspects(2/3) as open. Shunting
-    signals use permissive white(2/3) as open, while both red(1) and blue(4)
-    are closed. TDCS sources in use encode the white aspect with either 2 or 3.
+    Train signals use red(1) or the TDCS closed indication(4) as closed and
+    permissive aspects(2/3) as open. Shunting signals use permissive white(2/3)
+    as open, while both red(1) and blue(4) are closed. TDCS sources in use
+    encode the white aspect with either 2 or 3.
     Values that do not belong to the signal type become unknown(0) so they
     can be reported as anomalous instead of being mistaken for an aspect.
     """
@@ -113,7 +321,7 @@ def normalize_tdcs_signal_value(value: int, is_shunting: bool = False) -> int:
     else:
         if value in (2, 3):
             return 3
-        if value == 1:
+        if value in (1, 4):
             return 4
     return 0
 
@@ -284,6 +492,29 @@ def normalize_log_paths(args: argparse.Namespace) -> list[Path]:
     return paths
 
 
+def filter_log_paths_for_station(log_paths: list[Path], encoding: str, station_prefix: str,
+                                 output_dir: Path) -> tuple[list[Path], dict[str, int]]:
+    """Create compact, parseable logs containing only one 7-digit station group."""
+    filtered_dir = output_dir / ".station_filtered_logs"
+    filtered_dir.mkdir(parents=True, exist_ok=True)
+    filtered_paths: list[Path] = []
+    counts: dict[str, int] = {}
+    for source_path in log_paths:
+        suffix = hashlib.sha1(str(source_path.resolve()).encode("utf-8")).hexdigest()[:10]
+        target_path = filtered_dir / f"{source_path.stem}_{station_prefix}_{suffix}.log"
+        matched = 0
+        with source_path.open("r", encoding=encoding, errors="replace") as source, \
+                target_path.open("w", encoding=encoding, newline="") as target:
+            for line in source:
+                match = STATION_RE.search(line) or TDCS_STATION_RE.search(line)
+                if match and match.group(1).startswith(station_prefix):
+                    target.write(line)
+                    matched += 1
+        filtered_paths.append(target_path)
+        counts[str(target_path)] = matched
+    return filtered_paths, counts
+
+
 def discover_station_codes(log_paths: Iterable[Path], encoding: str,
                            station_prefix: str = "") -> list[str]:
     result: set[str] = set()
@@ -298,20 +529,33 @@ def discover_station_codes(log_paths: Iterable[Path], encoding: str,
 
 
 def iter_log_records(log_paths: list[Path], encoding: str):
-    """Merge individually chronological logs into one timestamp-ordered stream."""
-    def records(path: Path, source_index: int):
+    """Return all parseable records in timestamp order.
+
+    原始轮转文件通常按时间有序，但经 ``extract_station_signal_logs.sh`` 拼接后的
+    单一站场日志可能按文件名而非时间排列（例如凌晨片段被追加到当天末尾）。状态
+    差分必须使用真实时序，否则全站回放会把后续道岔状态当成当前状态。
+    """
+    merged_records: list[tuple[datetime, int, int, str, str, Any]] = []
+
+    def append_records(path: Path, source_index: int) -> None:
         with path.open("r", encoding=encoding, errors="replace") as fh:
             for line_number, line in enumerate(fh, 1):
                 match = LOG_RE.search(line)
                 if match:
-                    yield parse_time(match.group("time")), source_index, line_number, line, "yd", match
+                    merged_records.append(
+                        (parse_time(match.group("time")), source_index, line_number, line, "yd", match)
+                    )
                     continue
                 match = TDCS_CACHE_RE.search(line)
                 if match:
-                    yield parse_time(match.group("time")), source_index, line_number, line, "tdcs", match
+                    merged_records.append(
+                        (parse_time(match.group("time")), source_index, line_number, line, "tdcs", match)
+                    )
 
-    streams = [records(path, index) for index, path in enumerate(log_paths)]
-    yield from heapq.merge(*streams, key=lambda item: (item[0], item[1], item[2]))
+    for index, path in enumerate(log_paths):
+        append_records(path, index)
+    merged_records.sort(key=lambda item: (item[0], item[1], item[2]))
+    yield from merged_records
 
 
 def resolve_map_path(map_dir: Path | str, station_code: str) -> Path:
@@ -682,6 +926,20 @@ class StationTopology:
         }
         open_signal_codes.discard(signal_code)
 
+        def edge_station_code(edge: Edge) -> str:
+            """Return the 9-digit yard code carried by a real track edge."""
+            return edge.edge_id[:9] if edge.edge_id[:9].isdigit() else ""
+
+        def last_path_station(path: list[int]) -> str:
+            for edge_index in reversed(path):
+                station = edge_station_code(self.edges[edge_index])
+                if station:
+                    return station
+            return signal_code[:9]
+
+        def station_has_open_signal(station: str) -> bool:
+            return any(code.startswith(station) for code in open_signal_codes)
+
         def is_shunting_signal(code: str) -> bool:
             name = self.signal_name_by_code.get(code, "")
             return self.signal_function_type_by_name.get(name) == 5
@@ -730,7 +988,7 @@ class StationTopology:
             return state is None or state == 4
 
         def active(edge: Edge) -> bool:
-            # 已知状态必须匹配；跨场但日志未提供状态时保留为低可信候选，而不是截断整条进路。
+            # 已知状态必须匹配。
             return all(code not in switch_states_by_code or switch_states_by_code[code] == value
                        for code, value in edge.requirements.items())
 
@@ -849,6 +1107,20 @@ class StationTopology:
                     edge = self.edges[edge_index]
                     other = edge.b if edge.a == node else edge.a
                     if other in visited_nodes or not active(edge) or not faces_forward(edge):
+                        continue
+                    next_station = edge_station_code(edge)
+                    current_station = last_path_station(path)
+                    # A route may leave its origin yard, but it must not traverse a
+                    # signal-less intermediate yard into yet another yard.  Without
+                    # an open signal in that intermediate yard, topology alone is
+                    # not sufficient evidence for a cross-yard continuation.
+                    if (
+                        path
+                        and current_station != signal_code[:9]
+                        and next_station
+                        and next_station != current_station
+                        and not station_has_open_signal(current_station)
+                    ):
                         continue
                     next_edges.append((edge_index, other))
                 if not next_edges and path:
@@ -1029,8 +1301,20 @@ def route_has_evidence_at_or_before(row: dict[str, Any], cutoff: datetime) -> bo
     )
 
 
-def later_route_can_take_over(row: dict[str, Any], later_start: datetime) -> bool:
-    return not route_has_evidence_at_or_before(row, later_start)
+def later_route_can_take_over(
+    row: dict[str, Any], later_start: datetime, same_start_signal: bool = True
+) -> bool:
+    """Decide whether a later route may replace the current route display interval.
+
+    A repeated attempt from the same start signal may replace an attempt which has
+    not started moving. A different shunting start signal must not truncate a
+    candidate that has no occupancy evidence: topology overlap alone does not show
+    that the earlier route was physically established and subsequently released.
+    """
+    has_evidence = route_has_evidence_at_or_before(row, later_start)
+    if not has_evidence and not same_start_signal:
+        return False
+    return not has_evidence
 
 
 def shunting_route_end_time(
@@ -1057,17 +1341,42 @@ def shunting_route_end_time(
 
 def analyze(args: argparse.Namespace) -> dict[str, Any]:
     log_paths = normalize_log_paths(args)
+    input_log_paths = list(log_paths)
     map_path, output_dir = Path(args.map), Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     requested_codes = args.station_code or []
+    if getattr(args, "signal_api_url", ""):
+        if len(requested_codes) != 1:
+            raise ValueError("信号回放接口模式必须提供一个7位站码")
+        records, response = fetch_history_signal_data(
+            args.signal_api_url, requested_codes[0], args.signal_api_start_ts,
+            args.signal_api_end_ts, getattr(args, "signal_api_timeout", 30.0),
+            getattr(args, "signal_api_user", ""), getattr(args, "signal_api_password", ""),
+        )
+        generated_log, generated_cache = write_history_signal_inputs(
+            records, output_dir, requested_codes[0], response,
+        )
+        log_paths = [generated_log]
+        input_log_paths = list(log_paths)
+        args.logs = [str(generated_log)]
+        args.log = str(generated_log)
+        args.code_map_json = str(generated_cache)
+        args.filter_station_logs = False
     station_prefixes = [x for x in requested_codes if len(x) == 7 and x.isdigit()]
     if station_prefixes:
         if len(requested_codes) != 1:
             raise ValueError("站级分析一次只允许输入一个7位站码")
         station_prefix = station_prefixes[0]
+        if getattr(args, "filter_station_logs", False):
+            log_paths, filtered_log_counts = filter_log_paths_for_station(
+                log_paths, args.encoding, station_prefix, output_dir
+            )
+        else:
+            filtered_log_counts = {}
         station_codes = discover_station_codes(log_paths, args.encoding, station_prefix)
     else:
         station_prefix = ""
+        filtered_log_counts = {}
         station_codes = requested_codes or discover_station_codes(log_paths, args.encoding)
     if not station_codes:
         detail = f"（7位站码 {station_prefix}）" if station_prefix else ""
@@ -1120,8 +1429,12 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
     switch_events: list[dict[str, Any]] = []
     track_events: list[dict[str, Any]] = []
     frame_rows: list[dict[str, Any]] = []
+    frame_state_rows: list[dict[str, Any]] = []
     open_attempts: list[dict[str, Any]] = []
     pending_signal: dict[tuple[str, str], dict[str, Any]] = {}
+    signal_toggle_history: dict[tuple[str, str], deque[tuple[datetime, int]]] = defaultdict(
+        lambda: deque(maxlen=3)
+    )
     pending_switch4: dict[tuple[str, str], datetime] = {}
     pending_occupied: dict[tuple[str, str], datetime] = {}
     frame_count: dict[str, int] = defaultdict(int)
@@ -1145,6 +1458,7 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                 light_map = parse_java_value_map(match.group("lights"))
                 switch_map = parse_java_value_map(match.group("switches"))
                 rail_map = parse_java_value_map(match.group("rails"))
+                switch_occupy_map = parse_java_value_map(match.group("switch_occupies") or "{}")
                 raw_aa = [light_map.get(name, 1) for name in cm.get(3, [])]
                 aa = [
                     normalize_tdcs_signal_value(
@@ -1155,6 +1469,12 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                 ]
                 bb = [switch_map.get(name, 2) for name in cm.get(2, [])]
                 cc = [rail_map.get(name, 0) for name in cm.get(12, [])]
+                raw_signal_map = {name: light_map.get(name, 1) for name in cm.get(3, [])}
+                raw_switch_map = {name: switch_map.get(name, 2) for name in cm.get(2, [])}
+                raw_rail_map = {name: rail_map.get(name, 0) for name in cm.get(12, [])}
+                raw_switch_occupy_map = {
+                    name: switch_occupy_map.get(name, 0) for name in cm.get(2, [])
+                }
                 fingerprint = hashlib.sha256(
                     (match.group("lights") + match.group("switches") + match.group("rails")).encode("utf-8")
                 ).hexdigest()
@@ -1168,6 +1488,10 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                                       "object_name": "", "detail":
                                       f"{log_paths[source_index].name} 第{line_number}行: {exc}"})
                     continue
+                raw_signal_map = dict(zip(cm.get(3, []), raw_aa))
+                raw_switch_map = dict(zip(cm.get(2, []), bb))
+                raw_rail_map = dict(zip(cm.get(12, []), cc))
+                raw_switch_occupy_map = {}
             input_key = (timestamp, station, fingerprint)
             if input_key in seen_input_frames:
                 duplicate_input_frames += 1
@@ -1188,6 +1512,14 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                 "time": iso(timestamp), "station_code": station,
                 "station_name": topologies[station].station_name,
                 "source_kind": source_kind,
+            })
+            frame_state_rows.append({
+                "time": iso(timestamp), "station_code": station, "station_name": topologies[station].station_name,
+                "source_kind": source_kind,
+                "signal_value_map": json.dumps(raw_signal_map, ensure_ascii=False),
+                "switch_value_map": json.dumps(raw_switch_map, ensure_ascii=False),
+                "rail_value_map": json.dumps(raw_rail_map, ensure_ascii=False),
+                "switch_occupy_map": json.dumps(raw_switch_occupy_map, ensure_ascii=False),
             })
             frame_count[station] += 1
             source_frame_count[station][source_kind] += 1
@@ -1233,6 +1565,30 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                     target.append(event)
                     key = (station, name)
                     if kind == "signal":
+                        if prior in SIGNAL_LABEL and value in SIGNAL_LABEL:
+                            history = signal_toggle_history[key]
+                            history.append((timestamp, value))
+                            while history and (
+                                timestamp - history[0][0]
+                            ).total_seconds() > SIGNAL_RAPID_TOGGLE_WINDOW_SECONDS:
+                                history.popleft()
+                            if len(history) == 3:
+                                first, middle, last = history
+                                if first[1] == last[1] and first[1] != middle[1]:
+                                    pattern = "关开关" if first[1] == 4 else "开关开"
+                                    interval = (last[0] - first[0]).total_seconds()
+                                    anomalies.append({
+                                        "time": iso(last[0]),
+                                        "station_code": station,
+                                        "category": f"信号5秒内连续开关（{pattern}）",
+                                        "object_name": name,
+                                        "detail": (
+                                            f"{SIGNAL_LABEL[first[1]]}={iso(first[0])}；"
+                                            f"{SIGNAL_LABEL[middle[1]]}={iso(middle[0])}；"
+                                            f"{SIGNAL_LABEL[last[1]]}={iso(last[0])}；"
+                                            f"首末间隔={interval:.3f}秒"
+                                        ),
+                                    })
                         if value == 3 and prior != 3:
                             attempt = {"station": station, "name": name, "open": timestamp, "close": None,
                                        "initial": prior is None,
@@ -1250,7 +1606,9 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                             attempt = pending_signal.pop(key, None)
                             if attempt:
                                 attempt["close"] = timestamp
-                        if value not in SIGNAL_LABEL:
+                        # TDCS 的 0 表示未报码/未知初始状态；没有对应地图信号编码的
+                        # 码位也只在映射报告中提示，二者均不反复制造运行告警。
+                        if value not in SIGNAL_LABEL and value != 0 and event["object_code"]:
                             anomalies.append({"time": iso(timestamp), "station_code": station, "category": "未知信号值",
                                               "object_name": name, "detail": str(value)})
                     elif kind == "switch":
@@ -1988,7 +2346,7 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
             if row.get("route_mode") != "调车" and not same_start_signal:
                 continue
             later_start = parse_time(later.get("route_full_open_time") or later["open_time"])
-            if not later_route_can_take_over(row, later_start):
+            if not later_route_can_take_over(row, later_start, same_start_signal):
                 continue
             if not current_start < later_start < current_end:
                 continue
@@ -2205,6 +2563,9 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
     write_csv(output_dir / "track_events.csv", track_events, event_fields)
     write_csv(output_dir / "frame_times.csv", frame_rows,
               ["time", "station_code", "station_name", "source_kind"])
+    write_csv(output_dir / "frame_state_maps.csv", frame_state_rows,
+              ["time", "station_code", "station_name", "source_kind", "signal_value_map",
+               "switch_value_map", "rail_value_map", "switch_occupy_map"])
     route_fields = ["route_id", "route_sequence", "station_code", "station_name", "signal_source",
                     "open_signal_aspect", "route_mode", "open_signal",
                     "open_signal_code", "approach_track_circuits", "approach_track_circuit_codes",
@@ -2241,9 +2602,12 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
         "generated_at": iso(datetime.now()),
         "log": str(log_paths[0].resolve()) if len(log_paths) == 1 else " | ".join(str(x.resolve()) for x in log_paths),
         "logs": [str(path.resolve()) for path in log_paths], "map": str(map_path.resolve()),
+        "input_logs": [str(path.resolve()) for path in input_log_paths],
+        "filtered_logs": filtered_log_counts,
         "station_prefix": station_prefix, "code_map_source": code_map_source, "stations": {},
         "definitions": {
-            "signal": SIGNAL_LABEL, "switch": SWITCH_LABEL, "track": TRACK_LABEL,
+            "signal": TDCS_SIGNAL_LABEL,
+            "signal_normalized": SIGNAL_LABEL,
             "log_compatibility": "支持 replayYDSignal 十六进制帧及 signal-forward-server TDCS update cache 完整状态快照，可混合按时间拼接",
             "tdcs_signal_normalization": "列车信号红灯1=关闭、允许灯色2/3=开放；调车信号白灯2/3=开放、红灯1或蓝灯4=关闭；道岔2/3、轨道0/1/2保持原值",
             "route_kind": "实际走行进路=候选路径获得后续轨道占用序列支持；候选进路=只有开放信号与拓扑/道岔条件支持",
@@ -2252,6 +2616,8 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
             "route_start_rule": "优先以候选路径各轨道电路进入同一锁闭周期的最早状态变化作为进路开始；同一始端信号在锁闭未解除时重新开放，以本次重新开放作为新尝试开始；路径状态不完整时回退到信号开放时刻",
             "track_boundary_rule": "开放信号前方进路的首段和末段允许占用，不因首末段红光带否定开放信号或截断进路",
             "route_end_rule": "优先在信号开放时所属的路径锁闭周期内匹配占用，不受候选时间窗限制；无走行证据时以路径锁闭全部解除作为中止；仅在路径状态不完整时以信号关闭及配置时间窗兜底。调车进路在末端走行证据区段占用且此前外方进路区段全部出清时结束，不等待末端目的区段自身出清；接车进路以目的股道前最后一个咽喉区段出清为结束，发车到站界时以站界末段出清为结束、到明确终点信号时以终点前最远走行区段出清为结束，通过进路以对侧站界末段出清为结束；调车进路允许由后续共享区段进路提前接管，同一列车始端在尚无占用证据时重新建立可替代前次尝试，已有走行证据后不得被后方新进路截断",
+            "cross_yard_topology_rule": "跨越起始场后的中间场继续进入另一场时，中间场必须存在日志记录的开放信号；无开放信号时停止拓扑扩展，不以轨道和道岔条件单独跨场推断。",
+            "anomaly_rules": "信号在5秒内完成关闭→开放→关闭或开放→关闭→开放三次有效状态变化时，分别记录为‘信号5秒内连续开关（关开关）’和‘信号5秒内连续开关（开关开）’，详情列出三次时刻；初始值0及无法映射至地图信号编码的码位不产生未知信号值告警。",
             "limitation": "日志未提供按钮命令和原始进路号；分批使用信号生命周期、拓扑及道岔状态推断，轨道占用用于走行验证；replayYDSignal帧CRC仅保留未校验，TDCS使用服务端已解析的完整状态快照。",
         },
         "totals": {"frames": len(frame_rows), "signal_events": len(signal_events), "switch_events": len(switch_events),
@@ -2276,7 +2642,7 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="从信号日志、码位表和 .map 拓扑提取进路及设备状态事件")
-    parser.add_argument("--log", action="append", required=True,
+    parser.add_argument("--log", action="append",
                         help="signal-data-service/TDCS signal-forward-server 日志；可重复提供并按时间拼接")
     map_group = parser.add_mutually_exclusive_group(required=True)
     map_group.add_argument("--map", help="SQLite 格式的 .map 数据平面图路径（兼容旧用法）")
@@ -2285,6 +2651,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="推荐输入一个7位站码并分析整站；仍兼容重复输入9位场码")
     parser.add_argument("--output-dir", default="signal_route_output", help="输出目录")
     parser.add_argument("--encoding", default="utf-8", help="日志编码，默认 utf-8")
+    parser.add_argument("--filter-station-logs", action="store_true",
+                        help="按7位站码预筛选日志后再分析，筛选文件写入输出目录")
     parser.add_argument("--code-map-json", help="离线码位 JSON；提供后不连接 PostgreSQL")
     parser.add_argument("--pg-host", default="10.0.1.187")
     parser.add_argument("--pg-port", type=int, default=5432)
@@ -2302,12 +2670,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--signal-open-timeout", type=float, default=300.0)
     parser.add_argument("--switch-transition-timeout", type=float, default=10.0)
     parser.add_argument("--track-occupied-timeout", type=float, default=600.0)
+    parser.add_argument("--signal-api-url", help="信号回放接口基地址，例如 http://10.0.1.138:9002")
+    parser.add_argument("--signal-api-start-ts", type=int, help="信号回放开始 Unix 秒")
+    parser.add_argument("--signal-api-end-ts", type=int, help="信号回放结束 Unix 秒")
+    parser.add_argument("--signal-api-timeout", type=float, default=30.0)
     return parser
 
 
 def main() -> int:
     args = build_parser().parse_args()
     try:
+        if not args.signal_api_url and not args.log:
+            raise ValueError("请提供 --log，或使用 --signal-api-url 接口模式")
+        if bool(args.signal_api_url) != bool(args.signal_api_start_ts and args.signal_api_end_ts):
+            raise ValueError("信号回放接口模式必须同时提供接口地址、开始和结束时间")
         if args.map_dir:
             if not args.station_code or len(args.station_code) != 1:
                 raise ValueError("使用 --map-dir 时必须提供一个7位 --station-code")

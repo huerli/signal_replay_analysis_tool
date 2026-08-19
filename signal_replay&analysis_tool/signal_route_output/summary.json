@@ -1,40 +1,58 @@
 {
-  "generated_at": "2026-08-16 14:42:09.867",
-  "log": "E:\\Desktop\\workspace\\his_sim_tools\\signal_replay&analysis_tool\\log\\signal-data-service.2026-08-07.6.log",
+  "generated_at": "2026-08-19 17:07:03.576",
+  "log": "D:\\df_ana_tool\\signal_replay&analysis_tool\\signal_route_output\\.station_filtered_logs\\signal_0935534_0935534_c8ab9aa11e.log",
   "logs": [
-    "E:\\Desktop\\workspace\\his_sim_tools\\signal_replay&analysis_tool\\log\\signal-data-service.2026-08-07.6.log"
+    "D:\\df_ana_tool\\signal_replay&analysis_tool\\signal_route_output\\.station_filtered_logs\\signal_0935534_0935534_c8ab9aa11e.log"
   ],
-  "map": "E:\\Desktop\\workspace\\his_sim_tools\\signal_replay&analysis_tool\\map\\0935534.map",
+  "map": "E:\\Desktop\\workspace\\resource\\map\\gz\\0935534.map",
+  "input_logs": [
+    "D:\\df_ana_tool\\signal_replay&analysis_tool\\log\\signal_0935534.log"
+  ],
+  "filtered_logs": {
+    "D:\\df_ana_tool\\signal_replay&analysis_tool\\signal_route_output\\.station_filtered_logs\\signal_0935534_0935534_c8ab9aa11e.log": 77973
+  },
   "station_prefix": "0935534",
-  "code_map_source": "postgresql://postgres@teeechina.xicp.net:25431/teee_signal_dc/public.t_signal_code_map+public.t_tdcs_signal_code_map",
+  "code_map_source": "postgresql://postgres@10.0.1.187:5432/teee_signal_dc/public.t_signal_code_map+public.t_tdcs_signal_code_map",
   "stations": {
+    "093553401": {
+      "station_name": "怀化Ⅰ场",
+      "first_time": "2026-08-18 06:10:23.957",
+      "last_time": "2026-08-18 17:35:45.287",
+      "frames": 20644,
+      "source_frames": {
+        "tdcs": 20644
+      },
+      "unique_snapshots": 8583,
+      "routes": 400,
+      "actual_routes": 347,
+      "candidate_routes": 5,
+      "unresolved_routes": 48
+    },
     "093553402": {
       "station_name": "怀化机务段",
-      "first_time": "2026-08-07 19:05:22.839",
-      "last_time": "2026-08-07 22:14:46.786",
-      "frames": 0,
-      "source_frames": {},
-      "unique_snapshots": 0,
-      "routes": 0,
-      "actual_routes": 0,
-      "candidate_routes": 0,
+      "first_time": "2026-08-18 00:00:00.650",
+      "last_time": "2026-08-18 15:54:43.160",
+      "frames": 57329,
+      "source_frames": {
+        "yd": 57329
+      },
+      "unique_snapshots": 1875,
+      "routes": 82,
+      "actual_routes": 81,
+      "candidate_routes": 1,
       "unresolved_routes": 0
     }
   },
   "definitions": {
     "signal": {
+      "1": "关闭",
+      "2": "开放",
       "3": "开放",
       "4": "关闭"
     },
-    "switch": {
-      "2": "定位",
-      "3": "反位",
-      "4": "转换中/四开"
-    },
-    "track": {
-      "0": "空闲/常态",
-      "1": "占用",
-      "2": "锁闭且空闲"
+    "signal_normalized": {
+      "3": "开放",
+      "4": "关闭"
     },
     "log_compatibility": "支持 replayYDSignal 十六进制帧及 signal-forward-server TDCS update cache 完整状态快照，可混合按时间拼接",
     "tdcs_signal_normalization": "列车信号红灯1=关闭、允许灯色2/3=开放；调车信号白灯2/3=开放、红灯1或蓝灯4=关闭；道岔2/3、轨道0/1/2保持原值",
@@ -44,16 +62,18 @@
     "route_start_rule": "优先以候选路径各轨道电路进入同一锁闭周期的最早状态变化作为进路开始；同一始端信号在锁闭未解除时重新开放，以本次重新开放作为新尝试开始；路径状态不完整时回退到信号开放时刻",
     "track_boundary_rule": "开放信号前方进路的首段和末段允许占用，不因首末段红光带否定开放信号或截断进路",
     "route_end_rule": "优先在信号开放时所属的路径锁闭周期内匹配占用，不受候选时间窗限制；无走行证据时以路径锁闭全部解除作为中止；仅在路径状态不完整时以信号关闭及配置时间窗兜底。调车进路在末端走行证据区段占用且此前外方进路区段全部出清时结束，不等待末端目的区段自身出清；接车进路以目的股道前最后一个咽喉区段出清为结束，发车到站界时以站界末段出清为结束、到明确终点信号时以终点前最远走行区段出清为结束，通过进路以对侧站界末段出清为结束；调车进路允许由后续共享区段进路提前接管，同一列车始端在尚无占用证据时重新建立可替代前次尝试，已有走行证据后不得被后方新进路截断",
+    "cross_yard_topology_rule": "跨越起始场后的中间场继续进入另一场时，中间场必须存在日志记录的开放信号；无开放信号时停止拓扑扩展，不以轨道和道岔条件单独跨场推断。",
+    "anomaly_rules": "信号在5秒内完成关闭→开放→关闭或开放→关闭→开放三次有效状态变化时，分别记录为‘信号5秒内连续开关（关开关）’和‘信号5秒内连续开关（开关开）’，详情列出三次时刻；初始值0及无法映射至地图信号编码的码位不产生未知信号值告警。",
     "limitation": "日志未提供按钮命令和原始进路号；分批使用信号生命周期、拓扑及道岔状态推断，轨道占用用于走行验证；replayYDSignal帧CRC仅保留未校验，TDCS使用服务端已解析的完整状态快照。"
   },
   "totals": {
-    "frames": 0,
-    "signal_events": 0,
-    "switch_events": 0,
-    "track_events": 0,
-    "routes": 0,
-    "route_elements": 0,
-    "anomalies": 11379,
+    "frames": 77973,
+    "signal_events": 2065,
+    "switch_events": 3736,
+    "track_events": 9735,
+    "routes": 482,
+    "route_elements": 10173,
+    "anomalies": 144,
     "duplicate_input_frames": 0
   }
 }
