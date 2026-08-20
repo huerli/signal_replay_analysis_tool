@@ -11,19 +11,20 @@ import sys
 import traceback
 import time
 from argparse import Namespace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
 try:
-    from PySide6.QtCore import QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal
+    from PySide6.QtCore import QDateTime, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal
     from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontDatabase, QIcon, QStandardItem, QStandardItemModel
     from PySide6.QtWidgets import (
-        QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame,
+        QApplication, QCheckBox, QComboBox, QDateTimeEdit, QFileDialog, QFormLayout, QFrame,
         QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
         QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea,
-        QSizePolicy, QSplitter, QStackedWidget, QStyle, QTableView, QTabWidget,
+        QSizePolicy, QSpinBox, QSplitter, QStackedWidget, QStyle, QTableView, QTabWidget,
         QTextBrowser, QToolButton, QVBoxLayout, QWidget,
     )
 except ImportError as exc:  # pragma: no cover - 为未安装 Qt 的机器提供明确提示
@@ -32,7 +33,10 @@ except ImportError as exc:  # pragma: no cover - 为未安装 Qt 的机器提供
     ) from exc
 
 try:
-    from signal_route_extractor import analyze, resolve_map_path
+    from signal_route_extractor import (
+        analyze, history_signal_time_chunks, history_signal_time_window,
+        load_history_signal_endpoints, resolve_map_path,
+    )
     from signal_route_map import RouteMapPanel
 except ImportError as exc:
     raise SystemExit("找不到分析或地图模块，请将 signal_route_*.py 放在同一目录。") from exc
@@ -87,12 +91,14 @@ QLabel#sectionTitle { color: #0f2744; font-size: 15px; font-weight: 700; }
 QLabel#sectionHint, QLabel#muted { color: #718096; font-size: 11px; }
 QLabel#metricValue { color: #0f2744; font-size: 26px; font-weight: 700; }
 QLabel#metricTitle { color: #64748b; font-size: 12px; }
-QLineEdit, QComboBox {
+QLineEdit, QComboBox, QDateTimeEdit, QSpinBox {
     min-height: 34px; padding: 0 10px;
     background: #fbfdff; border: 1px solid #ccd8e4; border-radius: 6px;
     selection-background-color: #13a6a6;
 }
-QLineEdit:focus, QComboBox:focus { border: 1px solid #159b9b; background: #ffffff; }
+QLineEdit:focus, QComboBox:focus, QDateTimeEdit:focus, QSpinBox:focus {
+    border: 1px solid #159b9b; background: #ffffff;
+}
 QLineEdit:disabled { background: #eef2f6; color: #94a3b8; }
 QPushButton {
     min-height: 34px; padding: 0 14px; border-radius: 6px;
@@ -595,7 +601,12 @@ class AnalysisWorker(QThread):
 
     def run(self) -> None:
         try:
-            self.stage.emit("正在读取码位表并建立站场拓扑…")
+            stage_text = (
+                "正在根据历史信号键值建立站场拓扑…"
+                if getattr(self.args, "signal_api_url", "")
+                else "正在读取码位表并建立站场拓扑…"
+            )
+            self.stage.emit(stage_text)
             summary = analyze(self.args)
             self.stage.emit("正在载入分析结果…")
             self.succeeded.emit(summary, self.output_dir)
@@ -858,26 +869,35 @@ class MainWindow(QMainWindow):
         self.signal_api_group = QGroupBox("信号回放接口")
         api_form = QFormLayout(self.signal_api_group)
         api_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
-        self.signal_api_url = QLineEdit("http://10.0.1.138:9002")
-        self.signal_api_start_ts = QLineEdit()
-        self.signal_api_start_ts.setPlaceholderText("Unix秒，例如 1787074933")
-        self.signal_api_end_ts = QLineEdit()
-        self.signal_api_end_ts.setPlaceholderText("Unix秒，例如 1787078533")
+        self.signal_api_endpoint = QComboBox()
+        self.signal_api_endpoints = load_history_signal_endpoints()
+        for option in self.signal_api_endpoints:
+            self.signal_api_endpoint.addItem(option["name"], option)
+        self.signal_api_endpoint.currentIndexChanged.connect(self._apply_signal_endpoint)
+        self.signal_api_time = QDateTimeEdit(QDateTime.currentDateTime())
+        self.signal_api_time.setDisplayFormat("yyyy-MM-dd HH:mm:ss")
+        self.signal_api_time.setCalendarPopup(True)
+        self.signal_api_range_minutes = QSpinBox()
+        self.signal_api_range_minutes.setRange(1, 7 * 24 * 60)
+        self.signal_api_range_minutes.setValue(30)
+        self.signal_api_range_minutes.setSuffix(" 分钟")
         self.signal_api_user = QLineEdit()
         self.signal_api_user.setPlaceholderText("接口需要登录时填写")
         self.signal_api_password = QLineEdit()
         self.signal_api_password.setEchoMode(QLineEdit.EchoMode.Password)
         self.signal_api_password.setPlaceholderText("接口需要登录时填写")
-        for field in (self.signal_api_url, self.signal_api_start_ts, self.signal_api_end_ts,
-                      self.signal_api_user, self.signal_api_password):
+        for field in (self.signal_api_endpoint, self.signal_api_time,
+                      self.signal_api_range_minutes, self.signal_api_user,
+                      self.signal_api_password):
             field.setMinimumWidth(140)
             field.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        api_form.addRow("接口地址", self.signal_api_url)
-        api_form.addRow("开始时间", self.signal_api_start_ts)
-        api_form.addRow("结束时间", self.signal_api_end_ts)
+        api_form.addRow("局点", self.signal_api_endpoint)
+        api_form.addRow("开始时间", self.signal_api_time)
+        api_form.addRow("时间范围", self.signal_api_range_minutes)
         api_form.addRow("接口用户", self.signal_api_user)
         api_form.addRow("接口密码", self.signal_api_password)
         layout.addWidget(self.signal_api_group)
+        self._apply_signal_endpoint(0)
 
         self.db_group = QGroupBox("数据库连接")
         db_form = QFormLayout(self.db_group)
@@ -1052,6 +1072,14 @@ class MainWindow(QMainWindow):
         else:
             self._toggle_source(self.offline_check.isChecked())
 
+    def _apply_signal_endpoint(self, index: int) -> None:
+        option = self.signal_api_endpoint.itemData(index)
+        if not isinstance(option, dict):
+            return
+        self.signal_api_endpoint.setToolTip(option.get("url", ""))
+        self.signal_api_user.setText(option.get("username", ""))
+        self.signal_api_password.setText(option.get("password", ""))
+
     def _toggle_side_panel(self) -> None:
         """Collapse the configuration pane while keeping a one-click restore."""
         if not hasattr(self, "main_splitter"):
@@ -1160,10 +1188,48 @@ class MainWindow(QMainWindow):
         self.map_text_visibility_zoom.setText(str(
             self.settings.value("map_text_visibility_zoom", "1500")
         ))
-        self.signal_api_url.setText(self.settings.value("signal_api_url", "http://10.0.1.138:9002"))
-        self.signal_api_start_ts.setText(self.settings.value("signal_api_start_ts", ""))
-        self.signal_api_end_ts.setText(self.settings.value("signal_api_end_ts", ""))
-        self.signal_api_user.setText(self.settings.value("signal_api_user", ""))
+        saved_endpoint_key = str(self.settings.value("signal_api_endpoint_key", ""))
+        legacy_url = str(self.settings.value("signal_api_url", ""))
+        selected_index = -1
+        for index, option in enumerate(self.signal_api_endpoints):
+            if option["key"] == saved_endpoint_key or (
+                    not saved_endpoint_key and option["url"] == legacy_url.rstrip("/")):
+                selected_index = index
+                break
+        if selected_index < 0:
+            selected_index = next(
+                (index for index, option in enumerate(self.signal_api_endpoints)
+                 if option["key"] == "gt_gw"),
+                0,
+            )
+        self.signal_api_endpoint.setCurrentIndex(selected_index)
+        self._apply_signal_endpoint(selected_index)
+
+        saved_time = str(self.settings.value("signal_api_time", ""))
+        parsed_time = QDateTime.fromString(saved_time, "yyyy-MM-dd HH:mm:ss")
+        if parsed_time.isValid():
+            self.signal_api_time.setDateTime(parsed_time)
+        else:
+            try:
+                legacy_start = int(self.settings.value("signal_api_start_ts", ""))
+                legacy_end = int(self.settings.value("signal_api_end_ts", ""))
+            except (TypeError, ValueError):
+                legacy_start = legacy_end = 0
+            if legacy_start < legacy_end:
+                self.signal_api_time.setDateTime(
+                    QDateTime.fromSecsSinceEpoch((legacy_start + legacy_end) // 2)
+                )
+                self.signal_api_range_minutes.setValue(
+                    max(1, (legacy_end - legacy_start + 119) // 120)
+                )
+        self.signal_api_range_minutes.setValue(int(
+            self.settings.value(
+                "signal_api_range_minutes", self.signal_api_range_minutes.value()
+            )
+        ))
+        saved_api_user = str(self.settings.value("signal_api_user", ""))
+        if saved_api_user:
+            self.signal_api_user.setText(saved_api_user)
         self._apply_map_text_options()
         geometry = self.settings.value("geometry")
         if geometry:
@@ -1178,12 +1244,17 @@ class MainWindow(QMainWindow):
             ("pg_db", self.pg_db), ("pg_user", self.pg_user),
             ("map_text_size", self.map_text_size),
             ("map_text_visibility_zoom", self.map_text_visibility_zoom),
-            ("signal_api_url", self.signal_api_url),
-            ("signal_api_start_ts", self.signal_api_start_ts),
-            ("signal_api_end_ts", self.signal_api_end_ts),
             ("signal_api_user", self.signal_api_user),
         ):
             self.settings.setValue(key, widget.text().strip())
+        endpoint = self.signal_api_endpoint.currentData() or {}
+        self.settings.setValue("signal_api_endpoint_key", endpoint.get("key", ""))
+        self.settings.setValue(
+            "signal_api_time", self.signal_api_time.dateTime().toString("yyyy-MM-dd HH:mm:ss")
+        )
+        self.settings.setValue(
+            "signal_api_range_minutes", self.signal_api_range_minutes.value()
+        )
         self.settings.setValue("filter_station_logs", self.station_filter_check.isChecked())
         self.settings.setValue("geometry", self.saveGeometry())
 
@@ -1219,18 +1290,18 @@ class MainWindow(QMainWindow):
             raise ValueError("请输入7位数字站码，例如 0923483")
         map_file = resolve_map_path(map_dir, station)
         offline = self.offline_check.isChecked()
-        signal_api_url = self.signal_api_url.text().strip() if api_mode else ""
+        signal_api_option = self.signal_api_endpoint.currentData() if api_mode else {}
+        signal_api_url = signal_api_option.get("url", "") if signal_api_option else ""
         signal_api_start_ts = signal_api_end_ts = None
         if api_mode:
             if not signal_api_url:
-                raise ValueError("请输入信号回放接口地址")
-            try:
-                signal_api_start_ts = int(self.signal_api_start_ts.text().strip())
-                signal_api_end_ts = int(self.signal_api_end_ts.text().strip())
-            except ValueError as exc:
-                raise ValueError("接口开始/结束时间必须是 Unix 秒整数") from exc
-            if signal_api_start_ts >= signal_api_end_ts:
-                raise ValueError("接口开始时间必须早于结束时间")
+                raise ValueError("请选择信号回放局点")
+            center = datetime.fromtimestamp(
+                self.signal_api_time.dateTime().toSecsSinceEpoch()
+            )
+            signal_api_start_ts, signal_api_end_ts = history_signal_time_window(
+                center, self.signal_api_range_minutes.value()
+            )
         cache = self.cache_path.edit.text().strip() if offline else None
         if not api_mode and offline and not Path(cache or "").is_file():
             raise ValueError("离线模式下请选择有效的 code_map_cache.json")
@@ -1257,6 +1328,7 @@ class MainWindow(QMainWindow):
             switch_transition_timeout=self._number(self.switch_timeout, "道岔转换超时"),
             track_occupied_timeout=self._number(self.track_timeout, "轨道占用超时"),
             signal_api_url=signal_api_url,
+            signal_api_name=(signal_api_option or {}).get("name", ""),
             signal_api_start_ts=signal_api_start_ts,
             signal_api_end_ts=signal_api_end_ts,
             signal_api_user=self.signal_api_user.text().strip() if api_mode else "",
@@ -1283,8 +1355,18 @@ class MainWindow(QMainWindow):
         self.log_view.clear()
         self.log_view.append("<b>任务已启动</b>")
         if args.signal_api_url:
+            start_text = datetime.fromtimestamp(args.signal_api_start_ts).strftime(
+                "%Y-%m-%d %H:%M:%S"
+            )
+            end_text = datetime.fromtimestamp(args.signal_api_end_ts).strftime(
+                "%Y-%m-%d %H:%M:%S"
+            )
+            chunk_count = len(history_signal_time_chunks(
+                args.signal_api_start_ts, args.signal_api_end_ts
+            ))
             self.log_view.append(
-                f"信号回放接口：{args.signal_api_url}，时间 {args.signal_api_start_ts} - {args.signal_api_end_ts}"
+                f"信号回放接口：{html.escape(args.signal_api_name)}（{html.escape(args.signal_api_url)}），"
+                f"时间 {start_text} - {end_text}，共 {chunk_count} 个请求"
             )
         else:
             self.log_view.append(f"日志：共 {len(args.logs)} 份，按时间自动拼接")

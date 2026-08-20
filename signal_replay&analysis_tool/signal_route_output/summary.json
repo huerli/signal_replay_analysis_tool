@@ -1,45 +1,43 @@
 {
-  "generated_at": "2026-08-19 17:07:03.576",
-  "log": "D:\\df_ana_tool\\signal_replay&analysis_tool\\signal_route_output\\.station_filtered_logs\\signal_0935534_0935534_c8ab9aa11e.log",
+  "generated_at": "2026-08-19 23:22:44.274",
+  "log": "E:\\Desktop\\workspace\\his_sim_tools\\signal_replay&analysis_tool\\signal_route_output\\.signal_api\\history_signal.log",
   "logs": [
-    "D:\\df_ana_tool\\signal_replay&analysis_tool\\signal_route_output\\.station_filtered_logs\\signal_0935534_0935534_c8ab9aa11e.log"
+    "E:\\Desktop\\workspace\\his_sim_tools\\signal_replay&analysis_tool\\signal_route_output\\.signal_api\\history_signal.log"
   ],
-  "map": "E:\\Desktop\\workspace\\resource\\map\\gz\\0935534.map",
+  "map": "E:\\Desktop\\workspace\\his_sim_tools\\signal_replay&analysis_tool\\map\\0935534.map",
   "input_logs": [
-    "D:\\df_ana_tool\\signal_replay&analysis_tool\\log\\signal_0935534.log"
+    "E:\\Desktop\\workspace\\his_sim_tools\\signal_replay&analysis_tool\\signal_route_output\\.signal_api\\history_signal.log"
   ],
-  "filtered_logs": {
-    "D:\\df_ana_tool\\signal_replay&analysis_tool\\signal_route_output\\.station_filtered_logs\\signal_0935534_0935534_c8ab9aa11e.log": 77973
-  },
+  "filtered_logs": {},
   "station_prefix": "0935534",
-  "code_map_source": "postgresql://postgres@10.0.1.187:5432/teee_signal_dc/public.t_signal_code_map+public.t_tdcs_signal_code_map",
+  "code_map_source": "信号回放接口快照键值（未加载码位表）",
   "stations": {
     "093553401": {
       "station_name": "怀化Ⅰ场",
-      "first_time": "2026-08-18 06:10:23.957",
-      "last_time": "2026-08-18 17:35:45.287",
-      "frames": 20644,
+      "first_time": "2026-08-18 00:00:08.000",
+      "last_time": "2026-08-19 23:21:12.000",
+      "frames": 30495,
       "source_frames": {
-        "tdcs": 20644
+        "tdcs": 30495
       },
-      "unique_snapshots": 8583,
-      "routes": 400,
-      "actual_routes": 347,
-      "candidate_routes": 5,
-      "unresolved_routes": 48
+      "unique_snapshots": 29573,
+      "routes": 1365,
+      "actual_routes": 1177,
+      "candidate_routes": 29,
+      "unresolved_routes": 159
     },
     "093553402": {
       "station_name": "怀化机务段",
-      "first_time": "2026-08-18 00:00:00.650",
-      "last_time": "2026-08-18 15:54:43.160",
-      "frames": 57329,
+      "first_time": "2026-08-18 00:01:46.000",
+      "last_time": "2026-08-19 22:00:47.000",
+      "frames": 5155,
       "source_frames": {
-        "yd": 57329
+        "tdcs": 5155
       },
-      "unique_snapshots": 1875,
-      "routes": 82,
-      "actual_routes": 81,
-      "candidate_routes": 1,
+      "unique_snapshots": 4944,
+      "routes": 220,
+      "actual_routes": 218,
+      "candidate_routes": 2,
       "unresolved_routes": 0
     }
   },
@@ -67,13 +65,13 @@
     "limitation": "日志未提供按钮命令和原始进路号；分批使用信号生命周期、拓扑及道岔状态推断，轨道占用用于走行验证；replayYDSignal帧CRC仅保留未校验，TDCS使用服务端已解析的完整状态快照。"
   },
   "totals": {
-    "frames": 77973,
-    "signal_events": 2065,
-    "switch_events": 3736,
-    "track_events": 9735,
-    "routes": 482,
-    "route_elements": 10173,
-    "anomalies": 144,
+    "frames": 35650,
+    "signal_events": 6182,
+    "switch_events": 12539,
+    "track_events": 32133,
+    "routes": 1585,
+    "route_elements": 32962,
+    "anomalies": 3874,
     "duplicate_input_frames": 0
   }
 }

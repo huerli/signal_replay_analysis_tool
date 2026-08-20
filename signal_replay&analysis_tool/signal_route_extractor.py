@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import configparser
 import csv
 import getpass
 import hashlib
@@ -57,6 +58,8 @@ TDCS_CACHE_RE = re.compile(
 TDCS_STATION_RE = re.compile(r"update cache\.\s*staCode:\s*(\d+)")
 SAFE_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 HISTORY_SIGNAL_PATH = "/jdf/signal/getHistorySignalData"
+HISTORY_SIGNAL_MAX_SPAN_SECONDS = 2 * 60 * 60
+DEFAULT_HISTORY_SIGNAL_URL = "http://lsp.teeechina.com:19113"
 
 SIGNAL_LABEL = {3: "开放", 4: "关闭"}
 TDCS_SIGNAL_LABEL = {1: "关闭", 2: "开放", 3: "开放", 4: "关闭"}
@@ -163,78 +166,235 @@ def _history_map(record: dict[str, Any], *keys: str) -> dict[str, int]:
     return {}
 
 
+def _history_response_succeeded(payload: Any) -> bool:
+    """Handle deployments where ``code=200`` is paired with ``success=false``."""
+    if not isinstance(payload, dict):
+        return False
+    code = payload.get("code")
+    if code in (0, "0", 200, "200"):
+        return True
+    if code not in (None, ""):
+        return False
+    return payload.get("success") is not False
+
+
+def load_history_signal_endpoints(config_path: Path | None = None) -> list[dict[str, str]]:
+    """Load configured bureau endpoints for the history-signal selector."""
+    if config_path is not None:
+        candidates = [Path(config_path)]
+    else:
+        candidates = [
+            Path.cwd() / "config.ini",
+            Path(__file__).resolve().parent.parent / "config.ini",
+            Path(sys.executable).resolve().parent / "config.ini",
+        ]
+    config_file = next((path for path in candidates if path.is_file()), None)
+    if config_file is None:
+        return [{
+            "key": "gt_gw",
+            "name": "广铁机务",
+            "url": DEFAULT_HISTORY_SIGNAL_URL,
+            "username": "",
+            "password": "",
+        }]
+
+    config = configparser.ConfigParser(interpolation=None)
+    config.read(str(config_file), encoding="utf-8")
+    keys = []
+    if config.has_section("Endpoints"):
+        keys = [
+            value.strip()
+            for value in config.get("Endpoints", "list", fallback="").split(",")
+            if value.strip()
+        ]
+    if not keys:
+        keys = [
+            section.split(":", 1)[1]
+            for section in config.sections()
+            if section.startswith("Endpoint:")
+        ]
+
+    endpoints: list[dict[str, str]] = []
+    for key in keys:
+        section = "Endpoint:" + key
+        if not config.has_section(section):
+            continue
+        url = config.get(section, "api_url", fallback="").strip().rstrip("/")
+        if not url:
+            continue
+        endpoints.append({
+            "key": key,
+            "name": config.get(section, "box_name", fallback=key).strip() or key,
+            "url": url,
+            "username": config.get(section, "api_user", fallback="").strip(),
+            "password": config.get(section, "api_password", fallback=""),
+        })
+    return endpoints or [{
+        "key": "gt_gw",
+        "name": "广铁机务",
+        "url": DEFAULT_HISTORY_SIGNAL_URL,
+        "username": "",
+        "password": "",
+    }]
+
+
+def history_signal_time_chunks(
+        start_ts: int, end_ts: int,
+        max_span_seconds: int = HISTORY_SIGNAL_MAX_SPAN_SECONDS) -> list[tuple[int, int]]:
+    """Split a history interval into contiguous requests of at most two hours."""
+    start_ts, end_ts = int(start_ts), int(end_ts)
+    max_span_seconds = int(max_span_seconds)
+    if start_ts >= end_ts:
+        raise ValueError("开始时间必须早于结束时间")
+    if max_span_seconds <= 0:
+        raise ValueError("分片时长必须大于 0")
+    chunks: list[tuple[int, int]] = []
+    chunk_start = start_ts
+    while chunk_start < end_ts:
+        chunk_end = min(chunk_start + max_span_seconds, end_ts)
+        chunks.append((chunk_start, chunk_end))
+        chunk_start = chunk_end
+    return chunks
+
+
+def history_signal_time_window(center: datetime, range_minutes: int) -> tuple[int, int]:
+    """Convert a local center time and symmetric range into Unix seconds."""
+    range_minutes = int(range_minutes)
+    if range_minutes <= 0:
+        raise ValueError("时间范围必须大于 0 分钟")
+    delta = timedelta(minutes=range_minutes)
+    return int((center - delta).timestamp()), int((center + delta).timestamp())
+
+
+def history_signal_get_signature(url: str) -> str:
+    """Match ``apiServerUtil.sign_get_param(url, None)`` for signed GETs."""
+    value = str(url or "")
+    content_path = value
+    for marker in ("/jdf", "/common", "/auth"):
+        position = value.find(marker)
+        if position >= 0:
+            content_path = value[position:]
+            break
+    content_path = (
+        content_path.replace("/jdf", "")
+        .replace("/common", "")
+        .replace("/auth", "")
+    )
+    return hashlib.md5(content_path.encode("utf-8")).hexdigest()
+
+
 def fetch_history_signal_data(
         api_url: str, station_code: str, start_ts: int, end_ts: int,
         timeout: float = 30.0, username: str = "", password: str = "") -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """调用信号回放接口并返回规范化记录和原始响应。"""
+    """调用信号回放接口；超过两小时的区间自动分片并合并。"""
     api_url = str(api_url or "").strip().rstrip("/")
+    if not api_url:
+        raise ValueError("信号回放接口地址不能为空")
     if api_url.endswith(HISTORY_SIGNAL_PATH):
         endpoint = api_url
     else:
         endpoint = api_url + HISTORY_SIGNAL_PATH
-    if not api_url:
-        raise ValueError("信号回放接口地址不能为空")
     station_code = str(station_code).strip()
     if len(station_code) != 7 or not station_code.isdigit():
         raise ValueError("信号回放接口需要7位数字站码")
     start_ts, end_ts = int(start_ts), int(end_ts)
-    if start_ts >= end_ts:
-        raise ValueError("开始时间必须早于结束时间")
-    params = {
-        "t": str(int(time.time())),
-        "staCode": station_code,
-        "startTs": str(start_ts),
-        "endTs": str(end_ts),
-    }
-    url = endpoint + "?" + urllib.parse.urlencode(params)
-    # 与 apiServerUtil.sign_get_param(..., None) 保持一致：签名只取接口路径。
-    sign_path = endpoint.split("/jdf", 1)[-1]
-    signature = hashlib.md5(sign_path.encode("utf-8")).hexdigest()
+    chunks = history_signal_time_chunks(start_ts, end_ts)
     headers = {
         "Content-Type": "application/json",
         "appCode": "teee",
-        "Signature": signature,
     }
     if username and password:
         normalized_password = password.strip()
         if not re.fullmatch(r"[0-9a-fA-F]{32}", normalized_password):
             normalized_password = hashlib.md5(normalized_password.encode("utf-8")).hexdigest()
-        login_url = api_url + "/auth/login?" + urllib.parse.urlencode({
+        parsed_endpoint = urllib.parse.urlsplit(endpoint)
+        api_root = urllib.parse.urlunsplit((
+            parsed_endpoint.scheme, parsed_endpoint.netloc, "", "", ""
+        ))
+        login_url = api_root + "/auth/login?" + urllib.parse.urlencode({
             "username": username,
             "password": normalized_password,
         })
-        login_request = urllib.request.Request(login_url, data=b"{}", headers={"Content-Type": "application/json", "appCode": "teee"}, method="POST")
+        login_payload = {"t": int(time.time())}
+        # auth/login 使用 POST 签名；与项目其它接口保持相同的
+        # sorted-key + urlencode 规则，而不是只发送空 JSON。
+        login_signature_source = urllib.parse.urlencode(
+            {"sign": str(login_payload["t"])}
+        ).replace("sign=", "", 1)
+        login_headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "appCode": "teee",
+            "Signature": hashlib.md5(
+                login_signature_source.encode("utf-8")
+            ).hexdigest(),
+        }
+        login_request = urllib.request.Request(
+            login_url,
+            data=json.dumps(login_payload, ensure_ascii=False).encode("utf-8"),
+            headers=login_headers,
+            method="POST",
+        )
         try:
             with urllib.request.urlopen(login_request, timeout=float(timeout)) as login_response:
-                login_payload = json.loads(login_response.read().decode("utf-8"))
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
+                login_result = json.loads(login_response.read().decode("utf-8-sig"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")[:500]
+            suffix = f": {detail}" if detail else ""
+            raise ValueError(
+                f"信号回放接口登录失败 HTTP {exc.code}{suffix}"
+            ) from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
             raise ValueError(f"信号回放接口登录失败: {exc}") from exc
-        if not isinstance(login_payload, dict) or login_payload.get("code") != 0:
-            raise ValueError(f"信号回放接口登录失败: {login_payload}")
-        login_data = login_payload.get("data") or {}
-        token = login_payload.get("token") or login_data.get("token")
+        if not _history_response_succeeded(login_result):
+            raise ValueError(f"信号回放接口登录失败: {login_result}")
+        login_data = login_result.get("data") or {}
+        token = (
+            login_result.get("token")
+            or login_result.get("authorization")
+            or login_data.get("token")
+            or login_data.get("authorization")
+            or login_data.get("accessToken")
+        )
         if not token:
             raise ValueError("信号回放接口登录未返回 token")
         headers["Authorization"] = "Bearer " + str(token)
         if login_data.get("tenantId"):
             headers["tenant_id"] = str(login_data["tenantId"])
-    request = urllib.request.Request(
-        url,
-        headers=headers,
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=float(timeout)) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")
-        raise ValueError(f"信号回放接口 HTTP {exc.code}: {detail[:500]}") from exc
-    except (urllib.error.URLError, TimeoutError) as exc:
-        raise ValueError(f"信号回放接口连接失败: {exc}") from exc
-    if (not isinstance(payload, dict)
-            or payload.get("success") is False
-            or (payload.get("success") is not True and payload.get("code") not in (None, 0, 200))):
-        raise ValueError(f"信号回放接口返回失败: {payload}")
-    records = _history_signal_records(payload, station_code)
+
+    payloads: list[dict[str, Any]] = []
+    records: list[dict[str, Any]] = []
+    for chunk_start, chunk_end in chunks:
+        params = {
+            "t": str(int(time.time())),
+            "staCode": station_code,
+            "startTs": str(chunk_start),
+            "endTs": str(chunk_end),
+        }
+        url = endpoint + "?" + urllib.parse.urlencode(params)
+        # 签名必须覆盖完整 query；每个分片的 t/startTs/endTs 都不同。
+        request_headers = dict(headers)
+        request_headers["Signature"] = history_signal_get_signature(url)
+        request = urllib.request.Request(url, headers=request_headers)
+        try:
+            with urllib.request.urlopen(request, timeout=float(timeout)) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")
+            raise ValueError(
+                f"信号回放接口分片 {chunk_start}-{chunk_end} HTTP {exc.code}: {detail[:500]}"
+            ) from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            raise ValueError(
+                f"信号回放接口分片 {chunk_start}-{chunk_end} 连接失败: {exc}"
+            ) from exc
+        if not _history_response_succeeded(payload):
+            raise ValueError(
+                f"信号回放接口分片 {chunk_start}-{chunk_end} 返回失败: {payload}"
+            )
+        payloads.append(payload)
+        records.extend(_history_signal_records(payload, station_code))
+
     normalized: list[dict[str, Any]] = []
     for record in records:
         timestamp = _history_timestamp(record)
@@ -248,10 +408,28 @@ def fetch_history_signal_data(
             "railValueMap": _history_map(record, "railValueMap", "railwayValMap", "railValMap"),
             "switchOccupyMap": _history_map(record, "switchOccupyMap", "switchOccupyValMap"),
         })
-    normalized.sort(key=lambda item: (float(item["time"]), str(item["staCode"])))
+    unique_records: dict[str, dict[str, Any]] = {}
+    for record in normalized:
+        identity = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        unique_records.setdefault(identity, record)
+    normalized = sorted(
+        unique_records.values(),
+        key=lambda item: (float(item["time"]), str(item["staCode"])),
+    )
     if not normalized:
         raise ValueError("信号回放接口未返回有效状态快照")
-    return normalized, payload
+    if len(payloads) == 1:
+        response_payload = payloads[0]
+    else:
+        response_payload = {
+            "success": True,
+            "batched": True,
+            "startTs": start_ts,
+            "endTs": end_ts,
+            "chunkCount": len(payloads),
+            "responses": payloads,
+        }
+    return normalized, response_payload
 
 
 def write_history_signal_inputs(
@@ -261,7 +439,7 @@ def write_history_signal_inputs(
     api_dir = Path(output_dir) / ".signal_api"
     api_dir.mkdir(parents=True, exist_ok=True)
     log_path = api_dir / "history_signal.log"
-    code_map: dict[str, dict[str, list[str]]] = {station_code: {"2": [], "3": [], "12": []}}
+    code_map: dict[str, dict[str, list[str]]] = {}
     lines: list[str] = []
     for record in records:
         station = str(record.get("staCode") or station_code)
@@ -272,7 +450,7 @@ def write_history_signal_inputs(
         switch_map = record.get("switchValueMap", {})
         rail_map = record.get("railValueMap", {})
         occupy_map = record.get("switchOccupyMap", {})
-        station_entry = code_map.setdefault(station[:7], {"2": [], "3": [], "12": []})
+        station_entry = code_map.setdefault(station, {"2": [], "3": [], "12": []})
         for name in signal_map:
             if name not in station_entry["3"]:
                 station_entry["3"].append(name)
@@ -301,6 +479,31 @@ def write_history_signal_inputs(
             json.dumps(response, ensure_ascii=False, indent=2), encoding="utf-8"
         )
     return log_path, code_map_path
+
+
+def code_maps_from_history_records(
+        records: Iterable[dict[str, Any]], fallback_station: str = "") -> dict[str, dict[int, list[str]]]:
+    """Build analyzer code maps directly from history snapshot map keys.
+
+    History responses already carry the device names, so API mode must not
+    depend on the PostgreSQL code-map tables or on a generated cache file.
+    """
+    result: dict[str, dict[int, list[str]]] = {}
+    for record in records:
+        station = str(record.get("staCode") or fallback_station).strip()
+        if not station:
+            continue
+        entry = result.setdefault(station, {2: [], 3: [], 12: []})
+        for type_id, field in (
+                (3, "lightValueMap"), (2, "switchValueMap"), (12, "railValueMap")):
+            values = record.get(field) or {}
+            if not isinstance(values, dict):
+                continue
+            for name in values:
+                name = str(name).strip()
+                if name and name not in entry[type_id]:
+                    entry[type_id].append(name)
+    return result
 
 
 def normalize_tdcs_signal_value(value: int, is_shunting: bool = False) -> int:
@@ -1345,6 +1548,7 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
     map_path, output_dir = Path(args.map), Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     requested_codes = args.station_code or []
+    direct_history_code_maps: dict[str, dict[int, list[str]]] | None = None
     if getattr(args, "signal_api_url", ""):
         if len(requested_codes) != 1:
             raise ValueError("信号回放接口模式必须提供一个7位站码")
@@ -1352,6 +1556,9 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
             args.signal_api_url, requested_codes[0], args.signal_api_start_ts,
             args.signal_api_end_ts, getattr(args, "signal_api_timeout", 30.0),
             getattr(args, "signal_api_user", ""), getattr(args, "signal_api_password", ""),
+        )
+        direct_history_code_maps = code_maps_from_history_records(
+            records, requested_codes[0]
         )
         generated_log, generated_cache = write_history_signal_inputs(
             records, output_dir, requested_codes[0], response,
@@ -1381,7 +1588,10 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
     if not station_codes:
         detail = f"（7位站码 {station_prefix}）" if station_prefix else ""
         raise ValueError("日志中未发现匹配的 replayYDSignal 或 TDCS 状态快照" + detail)
-    if args.code_map_json:
+    if direct_history_code_maps is not None:
+        code_maps = direct_history_code_maps
+        code_map_source = "信号回放接口快照键值（未加载码位表）"
+    elif args.code_map_json:
         code_maps = load_code_maps_from_json(Path(args.code_map_json), station_codes)
         code_map_source = str(Path(args.code_map_json).resolve())
     else:

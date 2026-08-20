@@ -15,8 +15,8 @@
     "missing_in_map": {
       "signals": [
         "FSF",
-        "FSL2",
         "FSCF",
+        "FSL2",
         "D1F"
       ],
       "switches": [],
@@ -29,10 +29,9 @@
   "093553402": {
     "station_name": "怀化机务段",
     "code_map_counts": {
-      "2": 48,
+      "2": 50,
       "3": 85,
-      "12": 57,
-      "13": 58
+      "12": 57
     },
     "map_counts": {
       "signals": 92,
@@ -43,22 +42,22 @@
     "missing_in_map": {
       "signals": [
         "DZ",
+        "D145",
         "DJ3",
         "DJ5",
-        "DJ7",
-        "D145",
         "DJ4",
+        "DJ7",
         "DJ6",
         "DJ8"
       ],
       "switches": [],
       "track_circuits": [
-        "DJ5G",
-        "DJ7G",
+        "D153G",
         "D145G",
+        "DJ5G",
         "DJ4G",
-        "DJ6G",
-        "D153G"
+        "DJ7G",
+        "DJ6G"
       ]
     }
   }

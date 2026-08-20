@@ -103,6 +103,10 @@ setup(
                     str(BASE_DIR / "requirements_signal_gui.txt"),
                     "requirements_signal_gui.txt",
                 ),
+                (
+                    str(BASE_DIR.parent / "config.ini"),
+                    "config.ini",
+                ),
             ],
         }
     },
