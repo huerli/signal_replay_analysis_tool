@@ -48,7 +48,7 @@ setup(
     description="铁路信号进路分析器",
     options={
         "build_exe": {
-            "build_exe": str(BASE_DIR / "signal_route_gui_build"),
+            "build_exe": str(BASE_DIR / "signal_route_gui_build_v0.1"),
             "include_msvcr": True,
             "includes": [
                 "PySide6.QtWidgets",
