@@ -27,6 +27,14 @@ class SignalRouteLifecycleTest(unittest.TestCase):
         self.assertTrue(signal_route_extractor.should_emit_device_state(None, 3))
         self.assertFalse(signal_route_extractor.should_emit_device_state(2, 2))
 
+    def test_initial_track_occupancy_is_not_a_movement_transition(self):
+        self.assertFalse(signal_route_extractor.is_track_occupancy_transition({
+            "old_value": "", "new_value": 1,
+        }))
+        self.assertTrue(signal_route_extractor.is_track_occupancy_transition({
+            "old_value": 0, "new_value": 1,
+        }))
+
     def test_shunting_route_skips_opposing_signal_and_uses_facing_endpoint(self):
         topology = signal_route_extractor.StationTopology.__new__(
             signal_route_extractor.StationTopology
@@ -147,6 +155,49 @@ class SignalRouteLifecycleTest(unittest.TestCase):
 
         self.assertFalse(can_take_over)
 
+    def test_complete_route_rejects_non_overlapping_signal_lifecycles(self):
+        upstream = {
+            "open_time": "2026-08-21 22:34:03.000",
+            "close_time": "2026-08-21 22:38:09.000",
+        }
+        stale_downstream = {
+            "open_time": "2026-08-21 22:32:34.000",
+            # The grouped route stays alive through D11, but its own S5D start
+            # signal had already closed before the upstream route opened.
+            "close_time": "2026-08-21 22:34:24.000",
+            "_open_signal_close_time": "2026-08-21 22:33:05.000",
+        }
+
+        self.assertFalse(signal_route_extractor.route_signal_intervals_overlap(
+            upstream, stale_downstream
+        ))
+
+    def test_complete_route_accepts_overlapping_signal_lifecycles(self):
+        upstream = {
+            "open_time": "2026-08-21 22:34:03.000",
+            "close_time": "2026-08-21 22:38:09.000",
+        }
+        downstream = {
+            "open_time": "2026-08-21 22:34:00.000",
+            "close_time": "2026-08-21 22:35:00.000",
+        }
+
+        self.assertTrue(signal_route_extractor.route_signal_intervals_overlap(
+            upstream, downstream
+        ))
+
+    def test_complete_route_rejects_downstream_evidence_from_earlier_train(self):
+        upstream = {"evidence_times": "2026-08-21 22:35:21.000"}
+        stale_downstream = {
+            "evidence_times": (
+                "2026-08-21 22:33:04.000,2026-08-21 22:34:56.000"
+            )
+        }
+
+        self.assertFalse(signal_route_extractor.route_evidence_order_is_causal(
+            upstream, stale_downstream
+        ))
+
     def test_shunting_route_waits_for_preceding_tracks_to_clear(self):
         terminal_time = datetime(2026, 8, 15, 16, 22, 15, 102000)
         preceding_time = datetime(2026, 8, 15, 16, 21, 50, 858000)
@@ -180,6 +231,23 @@ class SignalRouteLifecycleTest(unittest.TestCase):
         self.assertEqual([item[2] for item in occurrences], ["A", "B"])
         self.assertEqual(start, moment(2))
         self.assertEqual(end, moment(55))
+
+    def test_initial_occupied_snapshot_is_not_lock_cycle_evidence(self):
+        path = [("station", "13-14DG")]
+        changes = {
+            path[0]: [(moment(1), 1), (moment(20), 0)],
+        }
+
+        backed, occurrences, start, end = (
+            signal_route_extractor.state_bound_candidate_occupancy(
+                path, moment(5), changes
+            )
+        )
+
+        self.assertTrue(backed)
+        self.assertEqual(occurrences, [])
+        self.assertIsNone(start)
+        self.assertEqual(end, moment(20))
 
     def test_normal_path_at_open_requires_fallback(self):
         path = [("station", "A"), ("station", "B")]

@@ -969,6 +969,62 @@ class RouteMapPanel(QWidget):
         self.play_button.setEnabled(len(self._route_change_times(self.current_route_row)) > 1)
         self.show_route_phase("full")
 
+    def highlight_feature(self, code: str = "", name: str = "",
+                          feature_type: str = "") -> bool:
+        """按地图编码或设备名称定位、缩放并高亮单个要素。"""
+        self.stop_playback()
+        self.stop_station_signal_playback(exit_mode=True)
+        self.clear_route()
+
+        feature = None
+        for candidate_code in self._codes(code):
+            candidate = self.feature_by_code.get(candidate_code)
+            if candidate and (not feature_type or candidate.feature_type == feature_type):
+                feature = candidate
+                break
+
+        requested_name = str(name or "").strip()
+        if feature is None and requested_name:
+            name_candidates = [requested_name]
+            for suffix in ("-L列车", "L列车", "-列车", "列车", "(L)", "（L）"):
+                if requested_name.endswith(suffix):
+                    simplified = requested_name[:-len(suffix)].rstrip("- ")
+                    if simplified:
+                        name_candidates.append(simplified)
+            normalized_names = {value.casefold() for value in name_candidates}
+            feature = next(
+                (
+                    item
+                    for group_name, group in self.features.items()
+                    if group_name != "标签"
+                    for item in group
+                    if (not feature_type or item.feature_type == feature_type)
+                    and item.name.strip().casefold() in normalized_names
+                ),
+                None,
+            )
+
+        if feature is None or not feature.parts or not feature.parts[0]:
+            label = requested_name or str(code or "").strip() or "未命名设备"
+            self.info.setText(f"平面图中未找到要素：{label}")
+            return False
+
+        if feature.feature_type in {"轨道", "轨道电路"}:
+            item = self.scene.addPath(_path(feature.parts), _pen("#ff922b", 7.0))
+            self._tag(item, feature)
+            item.setZValue(15)
+            self.route_items.append(item)
+            self.route_bounds = _feature_rect(feature)
+        else:
+            self._highlight_point(feature.code, "#ff922b", 5.0)
+
+        self.fit_route_button.setEnabled(True)
+        self.info.setText(
+            f"已定位：{feature.feature_type} {feature.name or '未命名'}　{feature.code}"
+        )
+        self.fit_route()
+        return True
+
     @staticmethod
     def _route_reference_time(row: dict[str, str]) -> str:
         return (
@@ -1080,6 +1136,34 @@ class RouteMapPanel(QWidget):
         if route_end_time:
             times = {time_text for time_text in times if time_text <= route_end_time}
             times.add(route_end_time)
+        # 候选进路往往只有一个可用的回放时点(开放时刻)。此时构造一段推断轴:
+        # 起点 = 开放时刻(或进路开始办理时刻),止点 = 该站日志记录的最后时刻,
+        # 使这类进路也能自动回放/阶段导航。
+        if len(times) < 2:
+            anchor = max(
+                filter(bool, (
+                    row.get("complete_route_full_open_time", ""),
+                    row.get("route_full_open_time", ""),
+                    row.get("route_set_start_time", ""),
+                    row.get("complete_route_set_start_time", ""),
+                    row.get("open_time", ""),
+                )),
+                default="",
+            )
+            prefix = str(row.get("station_code", ""))[:7]
+            station_end = ""
+            for code, frame_times in self.frame_times_by_station.items():
+                if not code.startswith(prefix):
+                    continue
+                if frame_times:
+                    candidate_end = frame_times[-1]
+                    if not station_end or candidate_end > station_end:
+                        station_end = candidate_end
+            if anchor and (not station_end or station_end < anchor):
+                station_end = anchor
+            if anchor and station_end:
+                times.add(anchor)
+                times.add(station_end)
         return sorted(times)
 
     def navigate_route_phase(self, phase: str) -> None:
