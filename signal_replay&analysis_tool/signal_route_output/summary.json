@@ -1,141 +1,57 @@
 {
-  "generated_at": "2026-08-22 12:11:21.475",
+  "generated_at": "2026-09-04 22:18:51.664",
   "log": "E:\\Desktop\\workspace\\his_sim_tools\\signal_replay&analysis_tool\\signal_route_output\\.signal_api\\history_signal.log",
   "logs": [
     "E:\\Desktop\\workspace\\his_sim_tools\\signal_replay&analysis_tool\\signal_route_output\\.signal_api\\history_signal.log"
   ],
-  "map": "E:\\Desktop\\workspace\\his_sim_tools\\signal_replay&analysis_tool\\map\\0923483.map",
+  "map": "E:\\Desktop\\workspace\\his_sim_tools\\signal_replay&analysis_tool\\map\\1147744.map",
   "input_logs": [
     "E:\\Desktop\\workspace\\his_sim_tools\\signal_replay&analysis_tool\\signal_route_output\\.signal_api\\history_signal.log"
   ],
   "filtered_logs": {},
-  "station_prefix": "0923483",
+  "station_prefix": "1147744",
   "code_map_source": "信号回放接口快照键值（未加载码位表）",
   "stations": {
-    "092348301": {
-      "station_name": "江村下行到达场",
-      "first_time": "2026-08-21 22:32:09.000",
-      "last_time": "2026-08-21 22:51:52.000",
-      "frames": 162,
+    "114774401": {
+      "station_name": "燕岗Ⅰ场",
+      "first_time": "2026-09-04 22:03:16.000",
+      "last_time": "2026-09-04 22:18:34.000",
+      "frames": 60,
       "source_frames": {
-        "tdcs": 162
+        "tdcs": 60
       },
-      "unique_snapshots": 162,
-      "routes": 13,
-      "actual_routes": 7,
-      "candidate_routes": 3,
-      "unresolved_routes": 3
-    },
-    "092348302": {
-      "station_name": "江村下行编组场",
-      "first_time": "2026-08-21 22:32:06.000",
-      "last_time": "2026-08-21 22:51:04.000",
-      "frames": 61,
-      "source_frames": {
-        "tdcs": 61
-      },
-      "unique_snapshots": 61,
+      "unique_snapshots": 60,
       "routes": 4,
-      "actual_routes": 0,
-      "candidate_routes": 3,
-      "unresolved_routes": 1
-    },
-    "092348303": {
-      "station_name": "江村下行出发场",
-      "first_time": "2026-08-21 22:32:30.000",
-      "last_time": "2026-08-21 22:51:53.000",
-      "frames": 136,
-      "source_frames": {
-        "tdcs": 136
-      },
-      "unique_snapshots": 130,
-      "routes": 6,
-      "actual_routes": 5,
-      "candidate_routes": 1,
-      "unresolved_routes": 0
-    },
-    "092348304": {
-      "station_name": "江村上行到达场",
-      "first_time": "2026-08-21 22:32:01.000",
-      "last_time": "2026-08-21 22:51:39.000",
-      "frames": 189,
-      "source_frames": {
-        "tdcs": 189
-      },
-      "unique_snapshots": 187,
-      "routes": 14,
-      "actual_routes": 11,
-      "candidate_routes": 1,
-      "unresolved_routes": 2
-    },
-    "092348305": {
-      "station_name": "江村上行编组场",
-      "first_time": "2026-08-21 22:35:13.000",
-      "last_time": "2026-08-21 22:51:59.000",
-      "frames": 77,
-      "source_frames": {
-        "tdcs": 77
-      },
-      "unique_snapshots": 77,
-      "routes": 7,
-      "actual_routes": 3,
-      "candidate_routes": 2,
-      "unresolved_routes": 2
-    },
-    "092348306": {
-      "station_name": "江村上行出发场",
-      "first_time": "2026-08-21 22:32:15.000",
-      "last_time": "2026-08-21 22:52:00.000",
-      "frames": 156,
-      "source_frames": {
-        "tdcs": 156
-      },
-      "unique_snapshots": 156,
-      "routes": 7,
-      "actual_routes": 6,
-      "candidate_routes": 0,
-      "unresolved_routes": 1
-    },
-    "092348307": {
-      "station_name": "江村直通场",
-      "first_time": "2026-08-21 22:32:22.000",
-      "last_time": "2026-08-21 22:47:51.000",
-      "frames": 61,
-      "source_frames": {
-        "tdcs": 61
-      },
-      "unique_snapshots": 61,
-      "routes": 1,
-      "actual_routes": 1,
+      "actual_routes": 4,
       "candidate_routes": 0,
       "unresolved_routes": 0
     },
-    "092348308": {
-      "station_name": "江村机务折返点",
-      "first_time": "2026-08-21 22:32:34.000",
-      "last_time": "2026-08-21 22:51:55.000",
-      "frames": 107,
+    "114774402": {
+      "station_name": "燕岗Ⅱ场",
+      "first_time": "2026-09-04 22:03:16.000",
+      "last_time": "2026-09-04 22:18:46.000",
+      "frames": 139,
       "source_frames": {
-        "tdcs": 107
+        "tdcs": 139
       },
-      "unique_snapshots": 107,
-      "routes": 10,
-      "actual_routes": 9,
+      "unique_snapshots": 136,
+      "routes": 5,
+      "actual_routes": 4,
       "candidate_routes": 1,
       "unresolved_routes": 0
     },
-    "092348310": {
-      "station_name": "江村南机务段",
-      "first_time": "2026-08-21 22:33:44.000",
-      "last_time": "2026-08-21 22:48:41.000",
-      "frames": 32,
+    "114774403": {
+      "station_name": "峨眉机务折返段",
+      "first_time": "2026-09-04 22:04:21.000",
+      "last_time": "2026-09-04 22:15:40.000",
+      "frames": 6,
       "source_frames": {
-        "tdcs": 32
+        "tdcs": 6
       },
-      "unique_snapshots": 32,
+      "unique_snapshots": 6,
       "routes": 2,
-      "actual_routes": 2,
-      "candidate_routes": 0,
+      "actual_routes": 1,
+      "candidate_routes": 1,
       "unresolved_routes": 0
     }
   },
@@ -163,13 +79,13 @@
     "limitation": "日志未提供按钮命令和原始进路号；分批使用信号生命周期、拓扑及道岔状态推断，轨道占用用于走行验证；replayYDSignal帧CRC仅保留未校验，TDCS使用服务端已解析的完整状态快照。"
   },
   "totals": {
-    "frames": 981,
-    "signal_events": 675,
-    "switch_events": 1002,
-    "track_events": 1317,
-    "routes": 64,
-    "route_elements": 1105,
-    "anomalies": 264,
+    "frames": 205,
+    "signal_events": 220,
+    "switch_events": 170,
+    "track_events": 404,
+    "routes": 11,
+    "route_elements": 224,
+    "anomalies": 20,
     "duplicate_input_frames": 0
   }
 }

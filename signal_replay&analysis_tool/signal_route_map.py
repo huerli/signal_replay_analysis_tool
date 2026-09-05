@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
     QFrame, QGraphicsEllipseItem, QGraphicsItem, QGraphicsPathItem,
     QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView, QHBoxLayout,
     QLabel, QMessageBox, QPushButton, QSizePolicy, QSplitter, QTextBrowser,
-    QVBoxLayout, QWidget,
+    QSlider, QVBoxLayout, QWidget,
 )
 
 
@@ -292,6 +292,28 @@ class RouteMapPanel(QWidget):
         toolbar.addWidget(self.fit_station_button)
         layout.addLayout(toolbar)
 
+        timeline = QHBoxLayout()
+        timeline.setSpacing(8)
+        timeline_label = QLabel("变化时间点")
+        timeline_label.setObjectName("muted")
+        timeline.addWidget(timeline_label)
+        self.station_signal_slider = QSlider(Qt.Orientation.Horizontal)
+        self.station_signal_slider.setRange(0, 0)
+        self.station_signal_slider.setEnabled(False)
+        self.station_signal_slider.setTracking(True)
+        self.station_signal_slider.setToolTip("拖动或使用方向键选择一个设备变化时间点")
+        self.station_signal_slider.valueChanged.connect(self._seek_station_signal_frame)
+        timeline.addWidget(self.station_signal_slider, 1)
+        self.station_signal_slider_index = QLabel("0/0")
+        self.station_signal_slider_index.setObjectName("muted")
+        self.station_signal_slider_index.setMinimumWidth(58)
+        self.station_signal_slider_index.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        timeline.addWidget(self.station_signal_slider_index)
+        self.station_signal_slider_time = QLabel("尚无变化时间点")
+        self.station_signal_slider_time.setObjectName("muted")
+        self.station_signal_slider_time.setMinimumWidth(185)
+        timeline.addWidget(self.station_signal_slider_time)
+
         map_splitter = QSplitter(Qt.Orientation.Horizontal)
         map_splitter.setHandleWidth(6)
         self.map_splitter = map_splitter
@@ -327,6 +349,7 @@ class RouteMapPanel(QWidget):
         map_splitter.setSizes([900, 330])
         self.signal_detail_panel.setVisible(False)
         layout.addWidget(map_splitter, 1)
+        layout.addLayout(timeline)
         self.info = QLabel("选择一条进路后，地图将高亮路径、占用证据、信号和道岔条件。")
         self.info.setObjectName("muted")
         layout.addWidget(self.info)
@@ -609,7 +632,15 @@ class RouteMapPanel(QWidget):
 
     @staticmethod
     def _signal_colors(value: int | None, function_type: int = 0,
-                       shunting_override: bool = False) -> tuple[str, str]:
+                       shunting_override: bool = False,
+                       raw_aspect: bool = False) -> tuple[str, str]:
+        if raw_aspect:
+            return {
+                1: ("#e03131", "#ff6b6b"),
+                2: ("#20c760", "#71e39a"),
+                3: ("#f7f8fa", "#d9dde2"),
+                4: ("#063cff", "#5d79ff"),
+            }.get(value, ("#59616a", "#8a929c"))
         is_shunting = shunting_override or function_type == 5
         if value == 3:
             return ("#f7f8fa", "#d9dde2") if is_shunting else ("#20c760", "#71e39a")
@@ -646,12 +677,17 @@ class RouteMapPanel(QWidget):
                         route_track_codes: set[str] | None = None,
                         active_signal_codes: set[str] | None = None,
                         forced_open: set[str] | None = None,
-                        forced_closed: set[str] | None = None) -> None:
+                        forced_closed: set[str] | None = None,
+                        raw_signal_values: bool = False) -> None:
         inferred_open = inferred_open or set()
         inferred_closed = inferred_closed or set()
         route_track_codes = route_track_codes or set()
         forced_open = forced_open or set()
         forced_closed = forced_closed or set()
+        raw_states = (
+            self._station_raw_signal_states_at(self.station_code, time_text or "")
+            if raw_signal_values and time_text else {}
+        )
         for code, head in self.signal_heads_by_code.items():
             if active_signal_codes is not None and code not in active_signal_codes:
                 head.setBrush(QBrush(Qt.BrushStyle.NoBrush))
@@ -664,13 +700,18 @@ class RouteMapPanel(QWidget):
             source = "无直接状态"
             state_time = ""
             events = self.signal_events_by_code.get(code, [])
-            for event_time, value, _ in events:
-                if time_text and event_time > time_text:
-                    break
-                state = value
-                state_time = event_time
-                source = f"日志保持值 {event_time}"
-            if state is None and time_text:
+            uses_raw_aspect = code in raw_states
+            if uses_raw_aspect:
+                state = raw_states[code]
+                source = f"原始信号快照 {time_text}"
+            else:
+                for event_time, value, _ in events:
+                    if time_text and event_time > time_text:
+                        break
+                    state = value
+                    state_time = event_time
+                    source = f"日志保持值 {event_time}"
+            if state is None and time_text and not uses_raw_aspect:
                 # If loading starts between two updates, the next change's old_value brackets
                 # the state at the requested time and is safer than a hard-coded default.
                 for event_time, _, old_value in events:
@@ -694,16 +735,23 @@ class RouteMapPanel(QWidget):
             feature = self.feature_by_code.get(code)
             shunting_override = code in self.route_shunting_signal_codes
             fill, border = self._signal_colors(
-                state, feature.function_type if feature else 0, shunting_override
+                state, feature.function_type if feature else 0, shunting_override,
+                raw_aspect=uses_raw_aspect,
             )
             head.setBrush(QBrush(QColor(fill)))
             head.setPen(_pen(border, 1.4))
             name = feature.name if feature else ""
             is_shunting = bool(feature and feature.function_type == 5) or shunting_override
-            label = {
-                3: "开放（白灯）" if is_shunting else "开放（绿灯）",
-                4: "关闭（蓝灯）" if is_shunting else "关闭（红灯）",
-            }.get(state, "未知")
+            if uses_raw_aspect:
+                label = {
+                    1: "红灯 关闭", 2: "绿灯 开放",
+                    3: "白灯 开放", 4: "蓝灯 关闭",
+                }.get(state, "未知")
+            else:
+                label = {
+                    3: "开放（白灯）" if is_shunting else "开放（绿灯）",
+                    4: "关闭（蓝灯）" if is_shunting else "关闭（红灯）",
+                }.get(state, "未知")
             if shunting_override and feature and feature.function_type == 2:
                 signal_kind = "列调兼用信号（调车进路）"
             else:
@@ -1046,7 +1094,7 @@ class RouteMapPanel(QWidget):
 
     def _station_signal_change_times(self, station_code: str) -> list[str]:
         prefix = str(station_code)[:7]
-        return sorted({
+        event_times = {
             time_text
             for events_by_code in (
                 getattr(self, "signal_events_by_code", {}),
@@ -1056,7 +1104,72 @@ class RouteMapPanel(QWidget):
             for code, events in events_by_code.items() if code.startswith(prefix)
             for time_text, _, _ in events
             if time_text
-        })
+        }
+        event_times.update(self._station_raw_signal_change_times(prefix))
+        return sorted(event_times)
+
+    def _station_raw_signal_change_times(self, station_code: str) -> list[str]:
+        station_maps = getattr(self, "frame_state_maps_by_station", {}).get(
+            str(station_code)[:7], {}
+        )
+        previous: dict[str, int] | None = None
+        change_times: list[str] = []
+        for time_text in sorted(station_maps):
+            current = station_maps[time_text].get("signal_value_map", {})
+            if previous is None or current != previous:
+                change_times.append(time_text)
+            previous = current
+        return change_times
+
+    def _station_raw_signal_states_at(
+        self, station_code: str, time_text: str
+    ) -> dict[str, int]:
+        station_maps = getattr(self, "frame_state_maps_by_station", {}).get(
+            str(station_code)[:7], {}
+        )
+        selected_time = max((value for value in station_maps if value <= time_text), default="")
+        if not selected_time:
+            return {}
+        values = station_maps[selected_time].get("signal_value_map", {})
+        codes_by_name = {
+            feature.name: code
+            for code, feature in getattr(self, "feature_by_code", {}).items()
+            if feature.feature_type == "信号机" and code.startswith(str(station_code)[:7])
+        }
+        return {
+            codes_by_name.get(name, name): value
+            for name, value in values.items()
+        }
+
+    def _station_raw_signal_changes_at(
+        self, station_code: str, time_text: str
+    ) -> list[tuple[str, int]]:
+        station_maps = getattr(self, "frame_state_maps_by_station", {}).get(
+            str(station_code)[:7], {}
+        )
+        if time_text not in station_maps:
+            return []
+        times = sorted(station_maps)
+        index = bisect.bisect_left(times, time_text)
+        current = station_maps[time_text].get("signal_value_map", {})
+        previous = (
+            station_maps[times[index - 1]].get("signal_value_map", {})
+            if index > 0 else {}
+        )
+        states = self._station_raw_signal_states_at(station_code, time_text)
+        codes_by_name = {
+            feature.name: code
+            for code, feature in getattr(self, "feature_by_code", {}).items()
+            if feature.feature_type == "信号机" and code.startswith(str(station_code)[:7])
+        }
+        return sorted(
+            (
+                (codes_by_name.get(name, name), states.get(codes_by_name.get(name, name), value))
+                for name, value in current.items()
+                if previous.get(name) != value
+            ),
+            key=lambda item: item[0],
+        )
 
     @staticmethod
     def _station_changes_at(
@@ -1075,13 +1188,66 @@ class RouteMapPanel(QWidget):
         )
 
     def _station_signal_changes_at(self, station_code: str, time_text: str) -> list[tuple[str, int]]:
+        if getattr(self, "frame_state_maps_by_station", {}).get(str(station_code)[:7]):
+            return self._station_raw_signal_changes_at(station_code, time_text)
         return self._station_changes_at(self.signal_events_by_code, station_code, time_text)
 
     def _update_station_signal_play_button(self) -> None:
-        enabled = bool(self.features) and bool(
-            self._station_signal_change_times(self.station_code)
-        )
+        frame_times = self._station_signal_change_times(self.station_code)
+        enabled = bool(self.features) and bool(frame_times)
         self.station_signal_play_button.setEnabled(enabled)
+        self.station_signal_slider.setEnabled(enabled)
+        self.station_signal_slider.blockSignals(True)
+        self.station_signal_slider.setRange(0, max(0, len(frame_times) - 1))
+        if frame_times:
+            index = (
+                bisect.bisect_left(frame_times, self.station_signal_frame_time)
+                if self.station_signal_frame_time in frame_times else 0
+            )
+            self.station_signal_slider.setValue(index)
+        else:
+            index = 0
+            self.station_signal_slider.setValue(0)
+        self.station_signal_slider.blockSignals(False)
+        self._update_station_signal_slider_labels(frame_times, index)
+
+    def _update_station_signal_slider_labels(
+        self, frame_times: list[str], index: int
+    ) -> None:
+        if not frame_times:
+            self.station_signal_slider_index.setText("0/0")
+            self.station_signal_slider_time.setText("尚无变化时间点")
+            return
+        index = max(0, min(index, len(frame_times) - 1))
+        self.station_signal_slider_index.setText(f"{index + 1}/{len(frame_times)}")
+        self.station_signal_slider_time.setText(frame_times[index])
+
+    def _set_station_signal_slider_time(self, time_text: str) -> None:
+        frame_times = self._station_signal_change_times(self.station_code)
+        if not frame_times:
+            self._update_station_signal_slider_labels([], 0)
+            return
+        index = bisect.bisect_left(frame_times, time_text)
+        index = max(0, min(index, len(frame_times) - 1))
+        self.station_signal_slider.blockSignals(True)
+        self.station_signal_slider.setValue(index)
+        self.station_signal_slider.blockSignals(False)
+        self._update_station_signal_slider_labels(frame_times, index)
+
+    def _seek_station_signal_frame(self, index: int) -> None:
+        frame_times = self._station_signal_change_times(self.station_code)
+        if not frame_times:
+            return
+        index = max(0, min(index, len(frame_times) - 1))
+        self.stop_playback()
+        self.stop_station_signal_playback()
+        entering_mode = not self.station_signal_mode
+        self.station_signal_mode = True
+        self.station_signal_frame_time = frame_times[index]
+        self._update_station_signal_slider_labels(frame_times, index)
+        self._show_station_signal_frame(self.station_signal_frame_time)
+        if entering_mode:
+            self.fit_station()
 
     def _route_change_times(self, row: dict[str, str]) -> list[str]:
         signal_codes = set(self._codes(
@@ -1273,13 +1439,14 @@ class RouteMapPanel(QWidget):
             self.info.setText(self.info.text() + "　全站设备回放已结束")
 
     def _show_station_signal_frame(self, time_text: str) -> None:
+        self._set_station_signal_slider_time(time_text)
         self.route_shunting_signal_codes.clear()
         self.clear_route()
         self.clear_station_state()
         self._set_track_circuit_base_visible(False)
         for button in self.phase_buttons.values():
             button.setChecked(False)
-        self.set_signal_time(time_text)
+        self.set_signal_time(time_text, raw_signal_values=True)
         self._update_signal_details(time_text)
         self._render_station_track_states(time_text)
         self._render_station_switch_states(time_text)
@@ -1291,8 +1458,15 @@ class RouteMapPanel(QWidget):
             self.switch_events_by_code, self.station_code, time_text
         )
         change_labels: list[str] = []
+        raw_signal_replay = bool(
+            self.frame_state_maps_by_station.get(self.station_code[:7])
+        )
+        signal_state_names = (
+            {1: "红灯 关闭", 2: "绿灯 开放", 3: "白灯 开放", 4: "蓝灯 关闭"}
+            if raw_signal_replay else {3: "开放", 4: "关闭"}
+        )
         typed_changes = (
-            [("信号", code, value, {3: "开放", 4: "关闭"}) for code, value in signal_changes]
+            [("信号", code, value, signal_state_names) for code, value in signal_changes]
             + [("光带", code, value, {0: "空闲", 1: "占用", 2: "锁闭"}) for code, value in track_changes]
             + [("道岔", code, value, {2: "定位", 3: "反位", 4: "转换中"}) for code, value in switch_changes]
         )
@@ -1316,13 +1490,15 @@ class RouteMapPanel(QWidget):
         maps = self._frame_state_maps_at(self.station_code, time_text)
         frame_times = self._station_signal_change_times(self.station_code)
         frame_index = bisect.bisect_left(frame_times, time_text) + 1 if frame_times else 0
-        signal_times = sorted({
-            event_time
-            for code, events in self.signal_events_by_code.items()
-            if code.startswith(self.station_code[:7])
-            for event_time, _, _ in events
-            if event_time
-        })
+        signal_times = self._station_raw_signal_change_times(self.station_code)
+        if not signal_times:
+            signal_times = sorted({
+                event_time
+                for code, events in self.signal_events_by_code.items()
+                if code.startswith(self.station_code[:7])
+                for event_time, _, _ in events
+                if event_time
+            })
         signal_index = bisect.bisect_left(signal_times, time_text) + 1 if signal_times else 0
         changed_signals = []
         for code, _ in self._station_signal_changes_at(self.station_code, time_text):
@@ -1378,6 +1554,7 @@ class RouteMapPanel(QWidget):
                         if str(raw_value).lstrip("-").isdigit()
                     }
                 self.frame_state_maps_by_station.setdefault(station[:7], {})[time_text] = parsed
+        self._update_station_signal_play_button()
 
     def _frame_state_maps_at(self, station_code: str, time_text: str) -> dict[str, dict[str, int]]:
         station_maps = self.frame_state_maps_by_station.get(station_code, {})

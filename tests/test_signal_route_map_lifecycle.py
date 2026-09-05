@@ -148,6 +148,41 @@ class SignalRouteMapLifecycleTest(unittest.TestCase):
             ("0923021010300002", 4),
         ])
 
+    def test_full_station_replay_uses_raw_signal_aspect_colors(self):
+        colors = {
+            value: signal_route_map.RouteMapPanel._signal_colors(value, raw_aspect=True)[0]
+            for value in (1, 2, 3, 4)
+        }
+
+        self.assertEqual(colors, {
+            1: "#e03131",
+            2: "#20c760",
+            3: "#f7f8fa",
+            4: "#063cff",
+        })
+
+    def test_raw_signal_aspect_changes_are_kept_as_replay_nodes(self):
+        panel = signal_route_map.RouteMapPanel.__new__(signal_route_map.RouteMapPanel)
+        panel.signal_events_by_code = {}
+        panel.track_events_by_code = {}
+        panel.switch_events_by_code = {}
+        panel.frame_state_maps_by_station = {
+            "0923021": {
+                "2026-08-15 13:00:01.000": {"signal_value_map": {"D1": 1}},
+                "2026-08-15 13:00:05.000": {"signal_value_map": {"D1": 4}},
+                "2026-08-15 13:00:09.000": {"signal_value_map": {"D1": 4}},
+                "2026-08-15 13:00:12.000": {"signal_value_map": {"D1": 2}},
+            }
+        }
+
+        times = panel._station_signal_change_times("0923021")
+
+        self.assertEqual(times, [
+            "2026-08-15 13:00:01.000",
+            "2026-08-15 13:00:05.000",
+            "2026-08-15 13:00:12.000",
+        ])
+
     def test_station_change_times_include_tracks_and_switches(self):
         panel = signal_route_map.RouteMapPanel.__new__(signal_route_map.RouteMapPanel)
         panel.signal_events_by_code = {
