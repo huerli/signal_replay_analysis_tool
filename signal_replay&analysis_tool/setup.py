@@ -18,6 +18,10 @@ except ImportError as exc:  # pragma: no cover - 仅在构建机上执行
 
 
 BASE_DIR = Path(__file__).resolve().parent
+APP_ICON = BASE_DIR / "assets" / {
+    "win32": "signal_analyzer_icon.ico",
+    "darwin": "signal_analyzer_icon.icns",
+}.get(sys.platform, "signal_analyzer_icon.png")
 
 
 def _patch_pyside6_hook_for_cxfreeze_81() -> None:
@@ -100,6 +104,10 @@ setup(
             ],
             "include_files": [
                 (
+                    str(BASE_DIR / "assets"),
+                    "assets",
+                ),
+                (
                     str(BASE_DIR / "requirements_signal_gui.txt"),
                     "requirements_signal_gui.txt",
                 ),
@@ -115,6 +123,7 @@ setup(
             str(BASE_DIR / "signal_route_gui.py"),
             target_name="signal_route_analyzer.exe",
             base="gui" if sys.platform == "win32" else None,
+            icon=str(APP_ICON),
         )
     ],
 )

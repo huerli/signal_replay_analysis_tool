@@ -24,13 +24,34 @@ from PySide6.QtWidgets import (
 
 
 SIGNAL_ROTATE_180_CODES = {
-    "0923483080300001",  # D24
-    "0923483080300002",  # D26
+    "0923483080300001",  # D24，地图数据的已知方向修正
+    "0923483080300002",  # D26，地图数据的已知方向修正
 }
 DEFAULT_MAP_TEXT_SIZE = 8.0
 DEFAULT_DETAIL_LABEL_ZOOM_THRESHOLD = 1500.0
 ROUTE_PLAYBACK_INTERVAL_MS = 800
 STATION_SIGNAL_PLAYBACK_INTERVAL_MS = 800
+MOUSE_WHEEL_ZOOM_STEP = 1.18
+MAX_TRACKPAD_DELTA_PER_EVENT = 60.0
+SIGNAL_DETAIL_PANEL_WIDTH = 330
+SWITCH_INDICATOR_LENGTH = 7.0
+SWITCH_INDICATOR_WIDTH = 2.8
+SWITCH_INDICATOR_MIN_SCALE = 0.3
+SWITCH_INDICATOR_FULL_SIZE_ZOOM = 1200.0
+
+
+def wheel_zoom_factor(pixel_delta_y: int, angle_delta_y: int) -> float | None:
+    """将触控板像素滚动或鼠标滚轮刻度转换为连续缩放倍率。"""
+    if pixel_delta_y:
+        delta = max(
+            -MAX_TRACKPAD_DELTA_PER_EVENT,
+            min(MAX_TRACKPAD_DELTA_PER_EVENT, float(pixel_delta_y)),
+        )
+        return MOUSE_WHEEL_ZOOM_STEP ** (delta / 120.0)
+    if angle_delta_y:
+        steps = max(-3.0, min(3.0, float(angle_delta_y) / 120.0))
+        return MOUSE_WHEEL_ZOOM_STEP ** steps
+    return None
 
 
 def graph_label_point_size(base_size: float, category: int) -> float:
@@ -43,6 +64,15 @@ def graph_label_point_size(base_size: float, category: int) -> float:
 
 def detail_labels_visible(zoom_percent: float, threshold_percent: float) -> bool:
     return zoom_percent >= threshold_percent
+
+
+def switch_indicator_scale(zoom_percent: float) -> float:
+    if zoom_percent <= 0:
+        return 1.0
+    return max(
+        SWITCH_INDICATOR_MIN_SCALE,
+        min(1.0, zoom_percent / SWITCH_INDICATOR_FULL_SIZE_ZOOM),
+    )
 
 
 @dataclass
@@ -175,6 +205,23 @@ def _feature_rect(feature: MapFeature) -> QRectF:
     return QRectF(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
 
 
+def feature_focus_rect(
+    scene_rect: QRectF, feature_rect: QRectF, anchor: QPointF, viewport_aspect: float
+) -> QRectF:
+    """为单个异常要素保留足够的周边站场上下文。"""
+    scene_width = max(scene_rect.width(), 0.0001)
+    scene_height = max(scene_rect.height(), 0.0001)
+    width = max(feature_rect.width() * 1.8, scene_width * 0.08)
+    height = max(feature_rect.height() * 1.8, scene_height * 0.12)
+    aspect = max(float(viewport_aspect), 0.1)
+    if width / height < aspect:
+        width = height * aspect
+    else:
+        height = width / aspect
+    center = feature_rect.center() if not feature_rect.isNull() else anchor
+    return QRectF(center.x() - width / 2, center.y() - height / 2, width, height)
+
+
 def _pen(color: str, width: float, style: Qt.PenStyle = Qt.PenStyle.SolidLine) -> QPen:
     pen = QPen(QColor(color), width, style, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
     pen.setCosmetic(True)
@@ -195,12 +242,33 @@ class MapGraphicsView(QGraphicsView):
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.BoundingRectViewportUpdate)
 
+    def _scale_around_viewport_point(self, viewport_point: QPointF, factor: float) -> None:
+        """Scale while keeping the scene coordinate beneath the pointer stationary."""
+        point = viewport_point.toPoint()
+        scene_point_before = self.mapToScene(point)
+        previous_anchor = self.transformationAnchor()
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.NoAnchor)
+        self.scale(factor, factor)
+        scene_point_after = self.mapToScene(point)
+        correction = scene_point_after - scene_point_before
+        self.translate(correction.x(), correction.y())
+        self.setTransformationAnchor(previous_anchor)
+
     def wheelEvent(self, event) -> None:  # noqa: N802
-        factor = 1.18 if event.angleDelta().y() > 0 else 1 / 1.18
+        factor = wheel_zoom_factor(
+            event.pixelDelta().y(),
+            event.angleDelta().y(),
+        )
+        if factor is None:
+            event.ignore()
+            return
         current = self.transform().m11()
-        if (factor > 1 and current < 500000) or (factor < 1 and current > 0.01):
-            self.scale(factor, factor)
+        target = max(0.01, min(500000.0, current * factor))
+        if not math.isclose(target, current):
+            bounded_factor = target / current
+            self._scale_around_viewport_point(event.position(), bounded_factor)
             self.viewScaled.emit()
+        event.accept()
 
 class RouteMapPanel(QWidget):
     def __init__(self, parent: QWidget | None = None):
@@ -219,13 +287,18 @@ class RouteMapPanel(QWidget):
         self.configured_tracks_by_station: dict[str, set[str]] = {}
         self.configured_track_count = 0
         self.signal_heads_by_code: dict[str, QGraphicsEllipseItem] = {}
+        self.signal_mast_vectors_by_code: dict[str, tuple[float, float]] = {}
+        self.switch_leg_vectors_by_code: dict[str, list[tuple[float, float]]] = {}
         self.signal_events_by_code: dict[str, list[tuple[str, int, int | None]]] = {}
         self.frame_state_maps_by_station: dict[str, dict[str, dict[str, int]]] = {}
+        self.no_white_band_station_codes: set[str] = set()
         self.track_events_by_code: dict[str, list[tuple[str, int, int | None]]] = {}
         self.switch_events_by_code: dict[str, list[tuple[str, int, int | None]]] = {}
         self.track_switch_requirements_by_code: dict[str, dict[str, int]] = {}
         self.station_state_items: list[QGraphicsItem] = []
         self.frame_times_by_station: dict[str, list[str]] = {}
+        self.station_change_times_cache: dict[str, list[str]] = {}
+        self.station_raw_signal_times_cache: dict[str, list[str]] = {}
         self.current_frame_time = ""
         self.signal_adjacent_tracks: dict[str, set[str]] = {}
         self.current_route_row: dict[str, str] = {}
@@ -292,6 +365,11 @@ class RouteMapPanel(QWidget):
         toolbar.addWidget(self.fit_station_button)
         layout.addLayout(toolbar)
 
+        self.location_notice = QLabel()
+        self.location_notice.setWordWrap(True)
+        self.location_notice.setVisible(False)
+        layout.addWidget(self.location_notice)
+
         timeline = QHBoxLayout()
         timeline.setSpacing(8)
         timeline_label = QLabel("变化时间点")
@@ -326,6 +404,7 @@ class RouteMapPanel(QWidget):
 
         self.signal_detail_panel = QFrame()
         self.signal_detail_panel.setObjectName("contentCard")
+        self.signal_detail_panel.setFixedWidth(SIGNAL_DETAIL_PANEL_WIDTH)
         detail_layout = QVBoxLayout(self.signal_detail_panel)
         detail_layout.setContentsMargins(10, 10, 10, 10)
         detail_layout.setSpacing(7)
@@ -343,7 +422,7 @@ class RouteMapPanel(QWidget):
         detail_layout.addWidget(self.signal_detail_view, 1)
         map_splitter.addWidget(self.signal_detail_panel)
         map_splitter.setCollapsible(0, False)
-        map_splitter.setCollapsible(1, True)
+        map_splitter.setCollapsible(1, False)
         map_splitter.setStretchFactor(0, 1)
         map_splitter.setStretchFactor(1, 0)
         map_splitter.setSizes([900, 330])
@@ -387,6 +466,7 @@ class RouteMapPanel(QWidget):
         self.stop_station_signal_playback(exit_mode=True)
         station_prefix = str(station_code)[:7]
         self.map_path, self.station_code = map_path, station_prefix
+        self._invalidate_station_time_caches()
         self.station_name, self.features = load_station_features(map_path, station_prefix)
         self.signal_adjacent_tracks = self._load_signal_adjacency(map_path, station_prefix)
         self.track_switch_requirements_by_code = self._load_track_switch_requirements(
@@ -403,6 +483,12 @@ class RouteMapPanel(QWidget):
         self.graph_labels.clear()
         self.detail_labels.clear()
         self.signal_heads_by_code.clear()
+        self.signal_mast_vectors_by_code = self._signal_group_mast_vectors(
+            self.features.get("信号机", [])
+        )
+        self.switch_leg_vectors_by_code = self._switch_leg_vectors(
+            self.features.get("道岔", []), self.features.get("轨道", [])
+        )
         self.signal_detail_panel.setVisible(False)
         self.signal_detail_view.clear()
         self.signal_detail_time.setText("等待全站回放")
@@ -433,8 +519,7 @@ class RouteMapPanel(QWidget):
             self.configured_track_count += 1
         for feature in self.features.get("绝缘节", []):
             self._add_point(feature, "#d7b500", 0.8, 1, filled=True)
-        for feature in self.features.get("道岔", []):
-            self._add_point(feature, "#21a33a", 1.4, 2, diamond=True, filled=True)
+        # 道岔状态在回放时沿实际开通股道绘制，不再叠加固定菱形点。
         for feature in self.features.get("信号机", []):
             self._add_signal(feature)
         for feature in self.features.get("标签", []):
@@ -573,14 +658,141 @@ class RouteMapPanel(QWidget):
         return item
 
     @staticmethod
+    def _switch_leg_vectors(
+        switches: list[MapFeature], tracks: list[MapFeature]
+    ) -> dict[str, list[tuple[float, float]]]:
+        """Collect unit vectors of track legs connected to every switch point."""
+        endpoints: dict[tuple[float, float], list[tuple[float, float]]] = {}
+        for track in tracks:
+            for part in track.parts:
+                if len(part) < 2:
+                    continue
+                endpoint_pairs = ((part[0], part[1]), (part[-1], part[-2]))
+                for endpoint, neighbor in endpoint_pairs:
+                    dx, dy = neighbor[0] - endpoint[0], neighbor[1] - endpoint[1]
+                    length = math.hypot(dx, dy)
+                    if length <= 1e-9:
+                        continue
+                    endpoints.setdefault(
+                        (round(endpoint[0], 2), round(endpoint[1], 2)), []
+                    ).append((dx / length, dy / length))
+
+        result: dict[str, list[tuple[float, float]]] = {}
+        for feature in switches:
+            if not feature.parts or not feature.parts[0]:
+                continue
+            x, y = feature.parts[0][0]
+            vectors: list[tuple[float, float]] = []
+            for vx, vy in endpoints.get((round(x, 2), round(y, 2)), []):
+                if any(vx * old_x + vy * old_y > 0.999 for old_x, old_y in vectors):
+                    continue
+                vectors.append((vx, vy))
+            result[feature.code] = vectors
+        return result
+
+    @staticmethod
+    def _switch_state_points(
+        vectors: list[tuple[float, float]], state: int,
+        length: float = SWITCH_INDICATOR_LENGTH,
+    ) -> list[tuple[float, float]]:
+        """Return common-switch-selected points for normal/reverse indication."""
+        if not vectors:
+            return [(-length, 0.0), (0.0, 0.0), (length, 0.0)]
+        if len(vectors) == 1:
+            vx, vy = vectors[0]
+            return [(0.0, 0.0), (vx * length, vy * length)]
+        if len(vectors) == 2:
+            return [
+                (vectors[0][0] * length, vectors[0][1] * length),
+                (0.0, 0.0),
+                (vectors[1][0] * length, vectors[1][1] * length),
+            ]
+
+        # The most opposite pair is the straight route.  Of that pair, the leg
+        # opposite the diverging branch is the common leg of the turnout.
+        straight_i, straight_j = min(
+            ((i, j) for i in range(len(vectors)) for j in range(i + 1, len(vectors))),
+            key=lambda pair: (
+                vectors[pair[0]][0] * vectors[pair[1]][0]
+                + vectors[pair[0]][1] * vectors[pair[1]][1]
+            ),
+        )
+        straight = (vectors[straight_i], vectors[straight_j])
+        branch_candidates = [
+            vector for index, vector in enumerate(vectors)
+            if index not in (straight_i, straight_j)
+        ]
+        branch = max(
+            branch_candidates,
+            key=lambda vector: min(
+                abs(vector[0] * leg[0] + vector[1] * leg[1]) for leg in straight
+            ),
+        )
+        common = min(
+            straight, key=lambda leg: leg[0] * branch[0] + leg[1] * branch[1]
+        )
+        normal = straight[1] if common == straight[0] else straight[0]
+        selected = normal if state == 2 else branch
+        return [
+            (common[0] * length, common[1] * length),
+            (0.0, 0.0),
+            (selected[0] * length, selected[1] * length),
+        ]
+
+    def _add_switch_position(
+        self, feature: MapFeature, state: int, source: str
+    ) -> QGraphicsPathItem:
+        color, state_name = {
+            2: ("#20c760", "定位"),
+            3: ("#ffd43b", "反位"),
+            4: ("#e03131", "转换中/四开"),
+        }[state]
+        points = self._switch_state_points(
+            self.switch_leg_vectors_by_code.get(feature.code, []), state
+        )
+        path = QPainterPath()
+        path.moveTo(*points[0])
+        for point in points[1:]:
+            path.lineTo(*point)
+        item = self.scene.addPath(path, _pen(color, SWITCH_INDICATOR_WIDTH))
+        x, y = feature.parts[0][0]
+        item.setPos(x, y)
+        item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+        item.setData(0, feature.feature_type)
+        item.setData(1, feature.code)
+        item.setData(2, feature.name)
+        item.setToolTip(
+            f"道岔  {feature.name}\n{feature.code}\n状态：{state_name}"
+            f"\n显示时刻：{self.station_signal_frame_time or self.current_frame_time}\n依据：{source}"
+        )
+        item.setZValue(14)
+        self._apply_switch_indicator_scale(item)
+        return item
+
+    def _current_zoom_percent(self) -> float:
+        if not self.station_view_scale:
+            return SWITCH_INDICATOR_FULL_SIZE_ZOOM
+        return self.view.transform().m11() / self.station_view_scale * 100.0
+
+    def _apply_switch_indicator_scale(self, item: QGraphicsItem) -> None:
+        scale = switch_indicator_scale(self._current_zoom_percent())
+        item.setScale(scale)
+        if isinstance(item, QGraphicsPathItem):
+            pen = item.pen()
+            pen.setWidthF(max(0.9, SWITCH_INDICATOR_WIDTH * scale))
+            item.setPen(pen)
+
+    def _update_switch_indicator_scales(self) -> None:
+        for item in (*self.station_state_items, *self.route_items):
+            if item.scene() is self.scene and item.data(0) == "道岔":
+                self._apply_switch_indicator_scale(item)
+
+    @staticmethod
     def _signal_vector(feature: MapFeature) -> tuple[float, float]:
-        # direction=3 is used by station-boundary signals. Keep their mast
-        # perpendicular to the track; the opposite installation side reverses
-        # the complete symbol so paired entrance signals sit above/below it.
-        boundary_rotation = 180.0 if feature.direction == 3 and feature.posi_side == 2 else 0.0
-        effective_angle = (
-            feature.angle + boundary_rotation
-            + (180.0 if feature.code in SIGNAL_ROTATE_180_CODES else 0.0)
+        # t_signal_graph.angle 已包含信号机的最终朝向；direction 负责业务方向，
+        # posi_side 负责灯头安装侧，二者都不应再次旋转图元。
+        effective_angle = feature.angle + (
+            180.0 if feature.code in SIGNAL_ROTATE_180_CODES else 0.0
         )
         radians = math.radians(effective_angle)
         vx, vy = math.cos(radians), math.sin(radians)
@@ -588,18 +800,57 @@ class RouteMapPanel(QWidget):
         return vx / length, vy / length
 
     @staticmethod
+    def _signal_group_mast_vectors(
+        features: list[MapFeature],
+    ) -> dict[str, tuple[float, float]]:
+        """仅为同坐标的相向信号选择同一根立柱方向。"""
+        groups: dict[tuple[float, float], list[MapFeature]] = {}
+        for feature in features:
+            if not feature.parts or not feature.parts[0]:
+                continue
+            x, y = feature.parts[0][0]
+            groups.setdefault((round(x, 6), round(y, 6)), []).append(feature)
+        result: dict[str, tuple[float, float]] = {}
+        for group in groups.values():
+            if len(group) < 2:
+                continue
+            primary = next(
+                (feature for feature in group if feature.posi_side == 1),
+                group[0],
+            )
+            vector = RouteMapPanel._signal_vector(primary)
+            for feature in group:
+                result[feature.code] = vector
+        return result
+
+    @staticmethod
     def _signal_head_offset(feature: MapFeature, radius: float = 6.0,
-                            mast_distance: float = 12.0) -> tuple[float, float]:
-        vx, vy = RouteMapPanel._signal_vector(feature)
-        # (-vy, vx) is the left-hand normal of the angle vector. posi_side=2
-        # selects the opposite hand and mirrors the lamp around the mast.
-        hand = -1.0 if feature.posi_side == 2 else 1.0
-        lateral_x, lateral_y = -vy * radius * hand, vx * radius * hand
+                            mast_distance: float = 12.0,
+                            mast_vector: tuple[float, float] | None = None) -> tuple[float, float]:
+        if mast_vector is None:
+            # 单架信号的 posi_side 是相对于自身 angle 的安装侧。右侧咽喉的
+            # angle=-90 信号因此会把灯头画在立柱右边，而非固定在屏幕左边。
+            vx, vy = RouteMapPanel._signal_vector(feature)
+            hand = -1.0 if feature.posi_side == 2 else 1.0
+            lateral_x, lateral_y = -vy * radius * hand, vx * radius * hand
+            return vx * mast_distance + lateral_x, vy * mast_distance + lateral_y
+
+        vx, vy = mast_vector
+        # 共杆信号共享同一根立柱，需要把轨道切向量规范到屏幕的右/下方向，
+        # 避免相向信号因各自 angle 相反而把两个灯头画到同一侧。
+        tx, ty = -vy, vx
+        if tx < -1e-9 or (abs(tx) <= 1e-9 and ty < 0):
+            tx, ty = -tx, -ty
+        side = -1.0 if feature.posi_side == 1 else 1.0
+        lateral_x, lateral_y = tx * radius * side, ty * radius * side
         return vx * mast_distance + lateral_x, vy * mast_distance + lateral_y
 
     def _add_signal(self, feature: MapFeature) -> QGraphicsItem:
+        # 信号机的坐标、朝向和灯位安装侧始终来自地图属性；状态值只在
+        # set_signal_time() 中更新灯头颜色，不参与图元几何计算。
         x, y = feature.parts[0][0]
-        vx, vy = self._signal_vector(feature)
+        shared_mast_vector = self.signal_mast_vectors_by_code.get(feature.code)
+        vx, vy = shared_mast_vector or self._signal_vector(feature)
         mast_length = 20.0
         path = QPainterPath()
         path.moveTo(0, 0)
@@ -619,7 +870,9 @@ class RouteMapPanel(QWidget):
         anchor.setBrush(QBrush(QColor("#111315")))
         radius = 6.0
         head = QGraphicsEllipseItem(-radius, -radius, radius * 2, radius * 2, mast)
-        head_x, head_y = self._signal_head_offset(feature, radius)
+        head_x, head_y = self._signal_head_offset(
+            feature, radius, mast_vector=shared_mast_vector
+        )
         head.setPos(head_x, head_y)
         head.setPen(_pen("#8a929c", 1.4))
         head.setBrush(QBrush(QColor("#59616a")))
@@ -631,9 +884,7 @@ class RouteMapPanel(QWidget):
         return mast
 
     @staticmethod
-    def _signal_colors(value: int | None, function_type: int = 0,
-                       shunting_override: bool = False,
-                       raw_aspect: bool = False) -> tuple[str, str]:
+    def _signal_colors(value: int | None, raw_aspect: bool = False) -> tuple[str, str]:
         if raw_aspect:
             return {
                 1: ("#e03131", "#ff6b6b"),
@@ -641,11 +892,8 @@ class RouteMapPanel(QWidget):
                 3: ("#f7f8fa", "#d9dde2"),
                 4: ("#063cff", "#5d79ff"),
             }.get(value, ("#59616a", "#8a929c"))
-        is_shunting = shunting_override or function_type == 5
-        if value == 3:
-            return ("#f7f8fa", "#d9dde2") if is_shunting else ("#20c760", "#71e39a")
-        if value == 4:
-            return ("#063cff", "#5d79ff") if is_shunting else ("#e03131", "#ff6b6b")
+        # 归一化值只表示开闭，无法区分原始值2/3或1/4对应的灯色；
+        # 缺少原始快照时保持灰色，不再按列车/调车类型猜测颜色。
         return "#59616a", "#8a929c"
 
     def load_signal_events(self, path: str | Path) -> None:
@@ -669,6 +917,7 @@ class RouteMapPanel(QWidget):
         self.signal_events_by_code = {
             code: sorted(values, key=lambda item: item[0]) for code, values in events.items()
         }
+        self._invalidate_station_time_caches()
         self.set_signal_time(None)
         self._update_station_signal_play_button()
 
@@ -724,9 +973,9 @@ class RouteMapPanel(QWidget):
                 state, source = 3, "由连续进路前后信号推断开放"
             elif state is None and code in inferred_closed:
                 state, source = 4, "由连续进路终端信号推断关闭"
-            if code in forced_open:
+            if not uses_raw_aspect and code in forced_open:
                 state, source = 3, "当前进路始端，按开放信号显示"
-            elif code in forced_closed:
+            elif not uses_raw_aspect and code in forced_closed:
                 state, source = 4, "当前进路终端，按关闭信号显示"
             # The first and last circuit of a route are allowed to be occupied while
             # the protecting signal remains open.  Do not turn an observed open aspect
@@ -734,10 +983,7 @@ class RouteMapPanel(QWidget):
             # is occupied; preserve the log state and show the circuit independently.
             feature = self.feature_by_code.get(code)
             shunting_override = code in self.route_shunting_signal_codes
-            fill, border = self._signal_colors(
-                state, feature.function_type if feature else 0, shunting_override,
-                raw_aspect=uses_raw_aspect,
-            )
+            fill, border = self._signal_colors(state, raw_aspect=uses_raw_aspect)
             head.setBrush(QBrush(QColor(fill)))
             head.setPen(_pen(border, 1.4))
             name = feature.name if feature else ""
@@ -749,8 +995,8 @@ class RouteMapPanel(QWidget):
                 }.get(state, "未知")
             else:
                 label = {
-                    3: "开放（白灯）" if is_shunting else "开放（绿灯）",
-                    4: "关闭（蓝灯）" if is_shunting else "关闭（红灯）",
+                    3: "开放（缺少原始灯色）",
+                    4: "关闭（缺少原始灯色）",
                 }.get(state, "未知")
             if shunting_override and feature and feature.function_type == 2:
                 signal_kind = "列调兼用信号（调车进路）"
@@ -782,6 +1028,7 @@ class RouteMapPanel(QWidget):
         self.track_events_by_code = {
             code: sorted(values, key=lambda item: item[0]) for code, values in events.items()
         }
+        self._invalidate_station_time_caches()
         self._update_station_signal_play_button()
 
     def load_switch_events(self, path: str | Path) -> None:
@@ -805,6 +1052,7 @@ class RouteMapPanel(QWidget):
         self.switch_events_by_code = {
             code: sorted(values, key=lambda item: item[0]) for code, values in events.items()
         }
+        self._invalidate_station_time_caches()
         self._update_station_signal_play_button()
 
     def load_frame_times(self, path: str | Path) -> None:
@@ -903,6 +1151,7 @@ class RouteMapPanel(QWidget):
         self.route_items.clear()
         self.route_bounds = QRectF()
         self.fit_route_button.setEnabled(False)
+        self.location_notice.setVisible(False)
 
     def clear_station_state(self) -> None:
         for item in self.station_state_items:
@@ -914,27 +1163,67 @@ class RouteMapPanel(QWidget):
         for item in self.track_circuit_base_items:
             item.setVisible(visible)
 
-    def _track_branch_is_active(self, code: str, time_text: str) -> bool:
+    def _track_branch_is_active(
+        self,
+        code: str,
+        time_text: str,
+        switch_states: dict[str, int] | None = None,
+    ) -> bool:
         for switch_code, required_state in self.track_switch_requirements_by_code.get(code, {}).items():
-            state, _ = self._switch_state_at(switch_code, time_text)
+            if switch_states is not None and switch_code in switch_states:
+                state = switch_states[switch_code]
+            else:
+                state, _ = self._switch_state_at(switch_code, time_text)
             if state is not None and state != required_state:
                 return False
         return True
+
+    def _displayed_track_state(self, code: str, raw_state: int | None) -> int | None:
+        if (
+            raw_state == 2
+            and code[:9] in getattr(self, "no_white_band_station_codes", set())
+        ):
+            return 0
+        return raw_state
 
     def _render_station_track_states(self, time_text: str) -> None:
         track_styles = {
             1: ("#e03131", 6.2, "占用（红光带）"),
             2: ("#f5f7fa", 5.4, "锁闭且空闲（白光带）"),
         }
-        for code in self.track_events_by_code:
+        has_raw_snapshot = bool(
+            self.frame_state_maps_by_station.get(self.station_code[:7])
+        )
+        if has_raw_snapshot:
+            maps = self._frame_state_maps_at(self.station_code, time_text)
+            track_states = self._snapshot_states_by_code(
+                self.station_code, maps.get("rail_value_map", {}), "轨道电路"
+            )
+            switch_states = self._snapshot_states_by_code(
+                self.station_code, maps.get("switch_value_map", {}), "道岔"
+            )
+        else:
+            track_states = {
+                code: self._track_state_at(code, time_text)[0]
+                for code in self.track_events_by_code
+                if code.startswith(self.station_code[:7])
+            }
+            switch_states = None
+        for code, state in track_states.items():
             if not code.startswith(self.station_code[:7]):
                 continue
-            if not self._track_branch_is_active(code, time_text):
+            # Locomotive depots use a binary rail map: 1=occupied, 2=clear.
+            # Their value 2 is not the interlocking "locked and clear" aspect.
+            state = self._displayed_track_state(code, state)
+            if not self._track_branch_is_active(code, time_text, switch_states):
                 continue
             feature = self.feature_by_code.get(code)
             if not feature or feature.feature_type != "轨道电路":
                 continue
-            state, source = self._track_state_at(code, time_text)
+            source = (
+                f"原始轨道快照 {time_text}"
+                if has_raw_snapshot else self._track_state_at(code, time_text)[1]
+            )
             if state == 0:
                 continue
             if state not in track_styles:
@@ -964,12 +1253,22 @@ class RouteMapPanel(QWidget):
         return "\n接通条件：" + "、".join(labels)
 
     def _render_station_switch_states(self, time_text: str) -> None:
-        switch_styles = {
-            2: ("#20c760", "定位"),
-            3: ("#f59f00", "反位"),
-            4: ("#e03131", "转换中/四开"),
-        }
-        for code in self.switch_events_by_code:
+        valid_states = {2, 3, 4}
+        has_raw_snapshot = bool(
+            self.frame_state_maps_by_station.get(self.station_code[:7])
+        )
+        if has_raw_snapshot:
+            maps = self._frame_state_maps_at(self.station_code, time_text)
+            switch_states = self._snapshot_states_by_code(
+                self.station_code, maps.get("switch_value_map", {}), "道岔"
+            )
+        else:
+            switch_states = {
+                code: self._switch_state_at(code, time_text)[0]
+                for code in self.switch_events_by_code
+                if code.startswith(self.station_code[:7])
+            }
+        for code, state in switch_states.items():
             if not code.startswith(self.station_code[:7]):
                 continue
             feature = self.feature_by_code.get(code)
@@ -978,29 +1277,13 @@ class RouteMapPanel(QWidget):
                 or not feature.parts or not feature.parts[0]
             ):
                 continue
-            state, source = self._switch_state_at(code, time_text)
-            if state not in switch_styles:
-                continue
-            color, state_name = switch_styles[state]
-            x, y = feature.parts[0][0]
-            radius = 5.2
-            path = QPainterPath()
-            path.moveTo(0, -radius)
-            path.lineTo(radius, 0)
-            path.lineTo(0, radius)
-            path.lineTo(-radius, 0)
-            path.closeSubpath()
-            item = self.scene.addPath(path, _pen(color, 2.0), QBrush(QColor(color)))
-            item.setPos(x, y)
-            item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
-            item.setData(0, feature.feature_type)
-            item.setData(1, feature.code)
-            item.setData(2, feature.name)
-            item.setToolTip(
-                f"道岔  {feature.name}\n{feature.code}\n状态：{state_name}"
-                f"\n显示时刻：{time_text}\n依据：{source}"
+            source = (
+                f"原始道岔快照 {time_text}"
+                if has_raw_snapshot else self._switch_state_at(code, time_text)[1]
             )
-            item.setZValue(14)
+            if state not in valid_states:
+                continue
+            item = self._add_switch_position(feature, state, source)
             self.station_state_items.append(item)
 
     @staticmethod
@@ -1018,7 +1301,7 @@ class RouteMapPanel(QWidget):
         self.show_route_phase("full")
 
     def highlight_feature(self, code: str = "", name: str = "",
-                          feature_type: str = "") -> bool:
+                          feature_type: str = "", station_code: str = "") -> bool:
         """按地图编码或设备名称定位、缩放并高亮单个要素。"""
         self.stop_playback()
         self.stop_station_signal_playback(exit_mode=True)
@@ -1040,6 +1323,7 @@ class RouteMapPanel(QWidget):
                     if simplified:
                         name_candidates.append(simplified)
             normalized_names = {value.casefold() for value in name_candidates}
+            requested_yard = str(station_code or "").strip()[:9]
             feature = next(
                 (
                     item
@@ -1048,13 +1332,26 @@ class RouteMapPanel(QWidget):
                     for item in group
                     if (not feature_type or item.feature_type == feature_type)
                     and item.name.strip().casefold() in normalized_names
+                    and (not requested_yard or item.code.startswith(requested_yard))
                 ),
                 None,
             )
 
         if feature is None or not feature.parts or not feature.parts[0]:
             label = requested_name or str(code or "").strip() or "未命名设备"
-            self.info.setText(f"平面图中未找到要素：{label}")
+            yard_text = f"（场码 {station_code}）" if station_code else ""
+            message = (
+                f"无法定位：{feature_type or '要素'} {label}{yard_text}。"
+                "该异常表示 .map 中没有对应对象，因此不存在可展示的地图坐标。"
+            )
+            self.location_notice.setText("⚠ " + message)
+            self.location_notice.setStyleSheet(
+                "color:#9a3412;background:#fff7ed;border:1px solid #fdba74;"
+                "border-radius:5px;padding:7px 10px;font-weight:600;"
+            )
+            self.location_notice.setVisible(True)
+            self.info.setText(message)
+            self.fit_station()
             return False
 
         if feature.feature_type in {"轨道", "轨道电路"}:
@@ -1066,12 +1363,73 @@ class RouteMapPanel(QWidget):
         else:
             self._highlight_point(feature.code, "#ff922b", 5.0)
 
+        self._add_feature_locator(feature)
+
         self.fit_route_button.setEnabled(True)
-        self.info.setText(
-            f"已定位：{feature.feature_type} {feature.name or '未命名'}　{feature.code}"
+        located_text = (
+            f"已定位异常要素：{feature.feature_type} {feature.name or '未命名'}　"
+            f"{feature.code}"
         )
-        self.fit_route()
+        self.location_notice.setText("⌖ " + located_text)
+        self.location_notice.setStyleSheet(
+            "color:#075985;background:#f0f9ff;border:1px solid #7dd3fc;"
+            "border-radius:5px;padding:7px 10px;font-weight:600;"
+        )
+        self.location_notice.setVisible(True)
+        self.info.setText(located_text + "；橙色线条及十字标记为目标位置")
+        self._focus_feature(feature)
         return True
+
+    @staticmethod
+    def _feature_anchor(feature: MapFeature) -> QPointF:
+        points = [point for part in feature.parts for point in part]
+        if not points:
+            return QPointF()
+        x, y = points[len(points) // 2]
+        return QPointF(x, y)
+
+    def _add_feature_locator(self, feature: MapFeature) -> None:
+        """叠加固定屏幕尺寸的十字准星和名称，缩放后仍清晰可见。"""
+        anchor = self._feature_anchor(feature)
+        color = QColor("#ff922b")
+        marker_pen = QPen(color, 2.6)
+        marker_pen.setCosmetic(True)
+        marker_items = [
+            self.scene.addEllipse(-17, -17, 34, 34, marker_pen, QBrush(Qt.BrushStyle.NoBrush)),
+            self.scene.addLine(-24, 0, 24, 0, marker_pen),
+            self.scene.addLine(0, -24, 0, 24, marker_pen),
+        ]
+        for item in marker_items:
+            item.setPos(anchor)
+            item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+            item.setZValue(30)
+            self._tag(item, feature)
+            self.route_items.append(item)
+        # 作为准星子项使用局部像素偏移，避免地图倍率把文字甩到视口外。
+        label = QGraphicsSimpleTextItem(
+            f"异常要素：{feature.name or feature.code}", marker_items[0]
+        )
+        label.setFont(QFont(self.font().family(), 11, QFont.Weight.Bold))
+        label.setBrush(color)
+        label.setPos(20, -34)
+        label.setZValue(31)
+        self._tag(label, feature)
+
+    def _focus_feature(self, feature: MapFeature) -> None:
+        """以适中倍率显示异常要素及其周边线路。"""
+        viewport = self.view.viewport().size()
+        aspect = viewport.width() / max(1, viewport.height())
+        target = feature_focus_rect(
+            self.scene.sceneRect(), _feature_rect(feature),
+            self._feature_anchor(feature), aspect,
+        )
+        self.route_bounds = _feature_rect(feature)
+        if self.route_bounds.isNull():
+            anchor = self._feature_anchor(feature)
+            self.route_bounds = QRectF(anchor.x(), anchor.y(), 0.0000001, 0.0000001)
+        self.view.fitInView(target, Qt.AspectRatioMode.KeepAspectRatio)
+        self.view.centerOn(self._feature_anchor(feature))
+        self._update_label_visibility()
 
     @staticmethod
     def _route_reference_time(row: dict[str, str]) -> str:
@@ -1092,8 +1450,17 @@ class RouteMapPanel(QWidget):
             for time_text in times
         })
 
+    def _invalidate_station_time_caches(self) -> None:
+        self.station_change_times_cache = {}
+        self.station_raw_signal_times_cache = {}
+
     def _station_signal_change_times(self, station_code: str) -> list[str]:
         prefix = str(station_code)[:7]
+        cache = getattr(self, "station_change_times_cache", None)
+        if cache is None:
+            cache = self.station_change_times_cache = {}
+        if prefix in cache:
+            return cache[prefix]
         event_times = {
             time_text
             for events_by_code in (
@@ -1106,20 +1473,63 @@ class RouteMapPanel(QWidget):
             if time_text
         }
         event_times.update(self._station_raw_signal_change_times(prefix))
-        return sorted(event_times)
+        result = sorted(event_times)
+        cache[prefix] = result
+        return result
 
     def _station_raw_signal_change_times(self, station_code: str) -> list[str]:
+        prefix = str(station_code)[:7]
+        cache = getattr(self, "station_raw_signal_times_cache", None)
+        if cache is None:
+            cache = self.station_raw_signal_times_cache = {}
+        if prefix in cache:
+            return cache[prefix]
         station_maps = getattr(self, "frame_state_maps_by_station", {}).get(
-            str(station_code)[:7], {}
+            prefix, {}
         )
         previous: dict[str, int] | None = None
         change_times: list[str] = []
         for time_text in sorted(station_maps):
-            current = station_maps[time_text].get("signal_value_map", {})
+            current = self._snapshot_states_by_code(
+                station_code,
+                station_maps[time_text].get("signal_value_map", {}),
+                "信号机",
+            )
             if previous is None or current != previous:
                 change_times.append(time_text)
             previous = current
+        cache[prefix] = change_times
         return change_times
+
+    def _snapshot_states_by_code(
+        self,
+        station_code: str,
+        values: dict[str, int],
+        feature_type: str,
+    ) -> dict[str, int]:
+        """Resolve a raw ValueMap to map device codes without losing yard identity."""
+        prefix = str(station_code)[:7]
+        result: dict[str, int] = {}
+        for identity, value in values.items():
+            feature = getattr(self, "feature_by_code", {}).get(identity)
+            if feature and feature.feature_type == feature_type and identity.startswith(prefix):
+                result[identity] = value
+                continue
+            source_station, separator, raw_name = str(identity).partition("|")
+            name = raw_name if separator else str(identity)
+            source_prefix = source_station if separator else prefix
+            matched = False
+            for code, candidate in getattr(self, "feature_by_code", {}).items():
+                if (
+                    candidate.feature_type == feature_type
+                    and code.startswith(source_prefix)
+                    and candidate.name == name
+                ):
+                    result[code] = value
+                    matched = True
+            if not matched:
+                result[str(identity)] = value
+        return result
 
     def _station_raw_signal_states_at(
         self, station_code: str, time_text: str
@@ -1131,15 +1541,7 @@ class RouteMapPanel(QWidget):
         if not selected_time:
             return {}
         values = station_maps[selected_time].get("signal_value_map", {})
-        codes_by_name = {
-            feature.name: code
-            for code, feature in getattr(self, "feature_by_code", {}).items()
-            if feature.feature_type == "信号机" and code.startswith(str(station_code)[:7])
-        }
-        return {
-            codes_by_name.get(name, name): value
-            for name, value in values.items()
-        }
+        return self._snapshot_states_by_code(station_code, values, "信号机")
 
     def _station_raw_signal_changes_at(
         self, station_code: str, time_text: str
@@ -1151,23 +1553,21 @@ class RouteMapPanel(QWidget):
             return []
         times = sorted(station_maps)
         index = bisect.bisect_left(times, time_text)
-        current = station_maps[time_text].get("signal_value_map", {})
+        current = self._snapshot_states_by_code(
+            station_code,
+            station_maps[time_text].get("signal_value_map", {}),
+            "信号机",
+        )
         previous = (
-            station_maps[times[index - 1]].get("signal_value_map", {})
+            self._snapshot_states_by_code(
+                station_code,
+                station_maps[times[index - 1]].get("signal_value_map", {}),
+                "信号机",
+            )
             if index > 0 else {}
         )
-        states = self._station_raw_signal_states_at(station_code, time_text)
-        codes_by_name = {
-            feature.name: code
-            for code, feature in getattr(self, "feature_by_code", {}).items()
-            if feature.feature_type == "信号机" and code.startswith(str(station_code)[:7])
-        }
         return sorted(
-            (
-                (codes_by_name.get(name, name), states.get(codes_by_name.get(name, name), value))
-                for name, value in current.items()
-                if previous.get(name) != value
-            ),
+            ((code, value) for code, value in current.items() if previous.get(code) != value),
             key=lambda item: item[0],
         )
 
@@ -1334,8 +1734,61 @@ class RouteMapPanel(QWidget):
 
     def navigate_route_phase(self, phase: str) -> None:
         self.stop_playback()
+        if self.station_signal_mode:
+            self.stop_station_signal_playback()
+            self._navigate_station_signal_frame(phase)
+            return
         self.stop_station_signal_playback(exit_mode=True)
         self.show_route_phase(phase)
+
+    def _navigate_station_signal_frame(self, phase: str) -> None:
+        """在全站回放模式中按设备变化帧前后移动。"""
+        frame_times = self._station_signal_change_times(self.station_code)
+        if not frame_times:
+            return
+        if self.station_signal_frame_time in frame_times:
+            index = frame_times.index(self.station_signal_frame_time)
+        else:
+            index = bisect.bisect_left(frame_times, self.station_signal_frame_time)
+            index = max(0, min(index, len(frame_times) - 1))
+        if phase == "before":
+            index = max(0, index - 1)
+        elif phase == "after":
+            index = min(len(frame_times) - 1, index + 1)
+        self.station_signal_frame_time = frame_times[index]
+        self._show_station_signal_frame(self.station_signal_frame_time)
+
+    def _update_station_frame_navigation(self, frame_times: list[str]) -> None:
+        """更新全站回放的单帧按钮状态和边界。"""
+        if not frame_times:
+            for button in self.phase_buttons.values():
+                button.setEnabled(False)
+                button.setChecked(False)
+            return
+        index = (
+            frame_times.index(self.station_signal_frame_time)
+            if self.station_signal_frame_time in frame_times else 0
+        )
+        self.before_button.setEnabled(index > 0)
+        self.full_button.setEnabled(True)
+        self.after_button.setEnabled(index < len(frame_times) - 1)
+        self.before_button.setChecked(False)
+        self.full_button.setChecked(True)
+        self.after_button.setChecked(False)
+        self.before_button.setToolTip("查看全站设备回放的前一变化帧")
+        self.full_button.setToolTip("重新显示当前全站设备帧")
+        self.after_button.setToolTip("查看全站设备回放的后一变化帧")
+
+    def _restore_route_frame_navigation(self) -> None:
+        """退出全站回放后恢复进路回放按钮状态。"""
+        enabled = bool(self.current_route_row)
+        reference_time = self._route_reference_time(self.current_route_row) if enabled else ""
+        for name, button in self.phase_buttons.items():
+            button.setEnabled(enabled)
+            button.setChecked(
+                enabled and name == "full" and self.current_frame_time == reference_time
+            )
+            button.setToolTip("")
 
     def toggle_playback(self, checked: bool) -> None:
         if not checked:
@@ -1425,6 +1878,7 @@ class RouteMapPanel(QWidget):
             self.signal_detail_time.setText("等待全站回放")
             self.clear_station_state()
             self._set_track_circuit_base_visible(True)
+            self._restore_route_frame_navigation()
 
     def _advance_station_signal_playback(self) -> None:
         frame_times = self._station_signal_change_times(self.station_code)
@@ -1439,13 +1893,13 @@ class RouteMapPanel(QWidget):
             self.info.setText(self.info.text() + "　全站设备回放已结束")
 
     def _show_station_signal_frame(self, time_text: str) -> None:
+        frame_times = self._station_signal_change_times(self.station_code)
         self._set_station_signal_slider_time(time_text)
         self.route_shunting_signal_codes.clear()
         self.clear_route()
         self.clear_station_state()
         self._set_track_circuit_base_visible(False)
-        for button in self.phase_buttons.values():
-            button.setChecked(False)
+        self._update_station_frame_navigation(frame_times)
         self.set_signal_time(time_text, raw_signal_values=True)
         self._update_signal_details(time_text)
         self._render_station_track_states(time_text)
@@ -1520,7 +1974,15 @@ class RouteMapPanel(QWidget):
         ]
         for label, key in labels:
             values = maps.get(key, {})
-            entries = ", ".join(f"{name}={value}" for name, value in values.items())
+            display_values: dict[str, int] = {}
+            for identity, value in values.items():
+                feature = self.feature_by_code.get(identity)
+                name = feature.name if feature and feature.name else str(identity).split("|", 1)[-1]
+                if name not in display_values or display_values[name] == value:
+                    display_values[name] = value
+                else:
+                    display_values[f"{name}({str(identity)[:9]})"] = value
+            entries = ", ".join(f"{name}={value}" for name, value in display_values.items())
             lines.append(f"{label}: {{{entries}}}")
             lines.append("")
         self.signal_detail_view.setPlainText("\n".join(lines).rstrip())
@@ -1532,15 +1994,21 @@ class RouteMapPanel(QWidget):
     def load_frame_state_maps(self, path: str | Path) -> None:
         """Load raw station ValueMap snapshots exported by the extractor."""
         self.frame_state_maps_by_station.clear()
+        self.no_white_band_station_codes.clear()
+        self._invalidate_station_time_caches()
         state_path = Path(path)
         if not state_path.exists():
             return
+        raw_rows: list[tuple[str, str, dict[str, dict[str, int]]]] = []
         with state_path.open("r", encoding="utf-8-sig", newline="") as fh:
             for row in csv.DictReader(fh):
                 station = str(row.get("station_code", "")).strip()
+                station_name = str(row.get("station_name", "")).strip()
                 time_text = str(row.get("time", "")).strip()
                 if not station or not time_text:
                     continue
+                if "机务段" in station_name:
+                    self.no_white_band_station_codes.add(station)
                 parsed: dict[str, dict[str, int]] = {}
                 for key in ("signal_value_map", "switch_value_map", "rail_value_map", "switch_occupy_map"):
                     try:
@@ -1553,11 +2021,52 @@ class RouteMapPanel(QWidget):
                         str(name): int(raw_value) for name, raw_value in value.items()
                         if str(raw_value).lstrip("-").isdigit()
                     }
-                self.frame_state_maps_by_station.setdefault(station[:7], {})[time_text] = parsed
+                raw_rows.append((time_text, station, parsed))
+
+        feature_types = {
+            "signal_value_map": "信号机",
+            "switch_value_map": "道岔",
+            "rail_value_map": "轨道电路",
+            "switch_occupy_map": "道岔",
+        }
+        codes_by_station_type_name: dict[tuple[str, str, str], list[str]] = {}
+        for code, feature in getattr(self, "feature_by_code", {}).items():
+            codes_by_station_type_name.setdefault(
+                (code[:9], feature.feature_type, feature.name), []
+            ).append(code)
+
+        # A whole map can contain several yards sharing the same seven-digit station
+        # prefix.  Each API record is a yard snapshot.  Carry the latest snapshot of
+        # every yard forward and merge records at the same timestamp instead of letting
+        # the final CSV row overwrite all earlier yards.
+        composite_by_prefix: dict[str, dict[str, dict[str, int]]] = {}
+        for time_text, station, parsed in sorted(raw_rows, key=lambda item: (item[0], item[1])):
+            prefix = station[:7]
+            composite = composite_by_prefix.setdefault(
+                prefix, {key: {} for key in feature_types}
+            )
+            for key, feature_type in feature_types.items():
+                current = composite[key]
+                current_keys = [
+                    identity for identity in current
+                    if identity.startswith(station) or identity.startswith(station + "|")
+                ]
+                for identity in current_keys:
+                    current.pop(identity, None)
+                for name, value in parsed.get(key, {}).items():
+                    codes = codes_by_station_type_name.get((station, feature_type, name), [])
+                    if codes:
+                        for code in codes:
+                            current[code] = value
+                    else:
+                        current[f"{station}|{name}"] = value
+            self.frame_state_maps_by_station.setdefault(prefix, {})[time_text] = {
+                key: dict(values) for key, values in composite.items()
+            }
         self._update_station_signal_play_button()
 
     def _frame_state_maps_at(self, station_code: str, time_text: str) -> dict[str, dict[str, int]]:
-        station_maps = self.frame_state_maps_by_station.get(station_code, {})
+        station_maps = self.frame_state_maps_by_station.get(str(station_code)[:7], {})
         if not station_maps:
             station_maps = {
                 time_text: {
@@ -1708,7 +2217,8 @@ class RouteMapPanel(QWidget):
         last_track_code = path_codes[-1] if path_codes else ""
         self.set_signal_time(
             display_time or None, inferred_open, inferred_closed, set(path_codes), active_signal_codes,
-            set(), released_signal_codes | closed_terminal_codes
+            set(), released_signal_codes | closed_terminal_codes,
+            raw_signal_values=True,
         )
         self.clear_route()
         open_time = row.get("complete_route_full_open_time", "") or row.get("open_time", "")
@@ -1725,6 +2235,7 @@ class RouteMapPanel(QWidget):
                 self.route_bounds = self.route_bounds.united(_feature_rect(feature))
                 continue
             state, source = self._track_state_at(code, display_time)
+            state = self._displayed_track_state(code, state)
             was_occupied = self._track_was_occupied(code, open_time, display_time)
             configured_tracks = self.configured_tracks_by_station.get(code[:9], set())
             has_track_circuit = feature.name in configured_tracks
@@ -1767,6 +2278,7 @@ class RouteMapPanel(QWidget):
             if not feature:
                 continue
             state, source = self._track_state_at(code, display_time)
+            state = self._displayed_track_state(code, state)
             was_occupied = self._track_was_occupied(code, open_time, display_time)
             if state == 1:
                 color, width, state_name = "#e03131", 6.2, "接近区段占用"
@@ -1829,18 +2341,32 @@ class RouteMapPanel(QWidget):
             parents = [item for item in self.items_by_code.get(code, []) if item.scene() is self.scene]
             parent = parents[0] if parents else None
             item = QGraphicsEllipseItem(-radius, -radius, radius * 2, radius * 2, parent)
-            head_x, head_y = self._signal_head_offset(feature)
+            head_x, head_y = self._signal_head_offset(
+                feature,
+                mast_vector=self.signal_mast_vectors_by_code.get(feature.code),
+            )
             item.setPos(head_x, head_y)
             if parent is None:
                 item.setPos(x, y)
                 item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
                 self.scene.addItem(item)
+        elif feature.feature_type == "道岔":
+            state, source = self._switch_state_at(
+                code, self.current_frame_time or self.station_signal_frame_time
+            )
+            if state in (2, 3, 4):
+                item = self._add_switch_position(feature, state, source)
+            else:
+                item = self.scene.addEllipse(-radius, -radius, radius * 2, radius * 2)
+                item.setPos(x, y)
+                item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
         else:
             item = self.scene.addEllipse(-radius, -radius, radius * 2, radius * 2)
             item.setPos(x, y)
             item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
-        item.setPen(_pen(color, 2.8))
-        item.setBrush(QBrush(QColor(255, 255, 255, 35)))
+        if feature.feature_type != "道岔" or state not in (2, 3, 4):
+            item.setPen(_pen(color, 2.8))
+            item.setBrush(QBrush(QColor(255, 255, 255, 35)))
         self._tag(item, feature)
         item.setZValue(15)
         self.route_items.append(item)
@@ -1869,3 +2395,4 @@ class RouteMapPanel(QWidget):
         visible = detail_labels_visible(zoom_percent, self.detail_label_zoom_threshold)
         for label in self.detail_labels:
             label.setVisible(visible)
+        self._update_switch_indicator_scales()

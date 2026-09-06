@@ -3,8 +3,10 @@ import hashlib
 import json
 import sys
 import unittest
+from argparse import Namespace
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -36,6 +38,43 @@ class JsonResponse:
 
 
 class SignalHistoryApiTest(unittest.TestCase):
+    def test_analyze_reaches_online_fetch_without_validating_local_logs(self):
+        class StopAfterFetch(Exception):
+            pass
+
+        with TemporaryDirectory() as output_dir:
+            args = Namespace(
+                log="/missing/stale.log",
+                logs=["/missing/stale.log"],
+                signal_api_url="http://lsp.teeechina.com:19113",
+                signal_api_start_ts=100,
+                signal_api_end_ts=200,
+                signal_api_timeout=30.0,
+                signal_api_user="",
+                signal_api_password="",
+                station_code=["0922931"],
+                map="/unused.map",
+                output_dir=output_dir,
+            )
+            with patch.object(
+                signal_route_extractor,
+                "fetch_history_signal_data",
+                side_effect=StopAfterFetch,
+            ) as fetch:
+                with self.assertRaises(StopAfterFetch):
+                    signal_route_extractor.analyze(args)
+
+        fetch.assert_called_once_with(
+            "http://lsp.teeechina.com:19113", "0922931", 100, 200,
+            30.0, "", "",
+        )
+
+    def test_local_mode_still_requires_a_log(self):
+        args = Namespace(log="", logs=[], signal_api_url="")
+
+        with self.assertRaisesRegex(ValueError, "至少需要选择一份信号日志"):
+            signal_route_extractor.normalize_log_paths(args)
+
     def test_time_window_is_symmetric_in_minutes(self):
         center = datetime(2026, 8, 19, 12, 0, 0)
 

@@ -45,6 +45,17 @@ except ImportError as exc:
 APP_TITLE = "铁路信号进路分析器"
 ORG_NAME = "TEEE"
 STATION_LOOKUP_API = "http://teeechina.xicp.net:10007/gis/v2/railway/fuzzySearchByName"
+SIDE_PANEL_WIDTH = 430
+
+
+def application_icon_path() -> Path:
+    """返回开发环境或 cx_Freeze 构建目录中的应用图标。"""
+    base_dir = (
+        Path(sys.executable).resolve().parent
+        if getattr(sys, "frozen", False)
+        else Path(__file__).resolve().parent
+    )
+    return base_dir / "assets" / "signal_analyzer_icon.png"
 
 
 def configure_chinese_font(app: QApplication) -> None:
@@ -801,6 +812,10 @@ class MainWindow(QMainWindow):
         self.station_lookup_worker: StationLookupWorker | None = None
         self.current_output = ""
         self.current_map_file = ""
+        self.results_fullscreen = False
+        self._results_previous_window_state = Qt.WindowState.WindowNoState
+        self._results_previous_splitter_sizes: list[int] = []
+        self._results_previous_geometry: Any = None
         self.setWindowTitle(APP_TITLE)
         self.setMinimumSize(1120, 720)
         self.resize(1460, 900)
@@ -815,6 +830,7 @@ class MainWindow(QMainWindow):
         root_layout = QVBoxLayout(root)
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(0)
+        self.root_layout = root_layout
 
         top = QFrame()
         top.setObjectName("topBar")
@@ -843,6 +859,7 @@ class MainWindow(QMainWindow):
         )
         top_layout.addWidget(self.status_pill)
         root_layout.addWidget(top)
+        self.top_bar = top
 
         body = QSplitter(Qt.Orientation.Horizontal)
         body.setObjectName("mainSplitter")
@@ -864,11 +881,9 @@ class MainWindow(QMainWindow):
     def _build_side_panel(self) -> QWidget:
         outer = QFrame()
         outer.setObjectName("sidePanel")
-        # 配置项包含长中文标签、路径输入及在线查询按钮；390px 在高 DPI 下会
-        # 挤压字段布局并裁掉按钮，因此为侧栏保留足够的固定工作宽度。
-        # 低于此宽度时标签和输入框无法保持可读；仍可通过“收起”按钮完全隐藏。
-        outer.setMinimumWidth(340)
-        outer.setMaximumWidth(560)
+        # 展开状态固定宽度，避免回放详情栏显示/隐藏时外层 splitter 重新分配
+        # 空间并缩放配置栏；仍可通过“收起”按钮完全隐藏。
+        outer.setFixedWidth(SIDE_PANEL_WIDTH)
         outer_layout = QVBoxLayout(outer)
         outer_layout.setContentsMargins(0, 0, 0, 0)
         scroll = QScrollArea()
@@ -1054,7 +1069,9 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(content)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
-        metric_layout = QGridLayout()
+        metrics_panel = QWidget()
+        metric_layout = QGridLayout(metrics_panel)
+        metric_layout.setContentsMargins(0, 0, 0, 0)
         metric_layout.setSpacing(10)
         self.metric_frames = MetricCard("有效日志帧", "#168aad")
         self.metric_routes = MetricCard("信号开放进路", "#13a6a6")
@@ -1063,7 +1080,8 @@ class MainWindow(QMainWindow):
         for col, card in enumerate((self.metric_frames, self.metric_routes, self.metric_actual, self.metric_anomalies)):
             metric_layout.addWidget(card, 0, col)
             metric_layout.setColumnStretch(col, 1)
-        layout.addLayout(metric_layout)
+        layout.addWidget(metrics_panel)
+        self.metrics_panel = metrics_panel
 
         card = QFrame()
         card.setObjectName("contentCard")
@@ -1074,6 +1092,13 @@ class MainWindow(QMainWindow):
         title.setObjectName("sectionTitle")
         header.addWidget(title)
         header.addStretch()
+        self.fullscreen_button = QPushButton("全屏展示")
+        self.fullscreen_button.setIcon(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_TitleBarMaxButton)
+        )
+        self.fullscreen_button.setToolTip("全屏显示分析结果（Esc 退出）")
+        self.fullscreen_button.clicked.connect(self._toggle_results_fullscreen)
+        header.addWidget(self.fullscreen_button)
         self.open_button = QPushButton("打开输出目录")
         self.open_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DirOpenIcon))
         self.open_button.setEnabled(False)
@@ -1107,6 +1132,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.log_view, "运行记录")
         card_layout.addWidget(self.tabs, 1)
         layout.addWidget(card, 1)
+        self.result_card = card
         return content
 
     def _show_route_map(self, row: dict[str, str]) -> None:
@@ -1126,12 +1152,17 @@ class MainWindow(QMainWindow):
             else "轨道电路" if "轨道" in category
             else ""
         )
-        self.route_map.highlight_feature(
-            str(row.get("object_code", "")),
-            str(row.get("object_name", "")),
-            feature_type,
-        )
+        code = str(row.get("object_code", ""))
+        name = str(row.get("object_name", ""))
+        station_code = str(row.get("station_code", ""))
+        # 先显示地图页，让图形视口完成布局；随后定位才能使用正确的可视尺寸。
         self.tabs.setCurrentIndex(self.map_tab_index)
+        QTimer.singleShot(
+            0,
+            lambda: self.route_map.highlight_feature(
+                code, name, feature_type, station_code,
+            ),
+        )
 
     def _tab_changed(self, index: int) -> None:
         result_table = self.result_tab_indices.get(index)
@@ -1175,15 +1206,89 @@ class MainWindow(QMainWindow):
         sizes = self.main_splitter.sizes()
         collapsed = sizes[0] <= 4
         if collapsed:
-            restore_width = getattr(self, "_side_panel_restore_width", 430)
+            restore_width = SIDE_PANEL_WIDTH
+            self.side_panel.setFixedWidth(SIDE_PANEL_WIDTH)
             self.main_splitter.setSizes([restore_width, max(1, sum(sizes) - restore_width)])
             self.side_toggle_button.setText("收起")
             self.side_toggle_button.setToolTip("收起分析配置栏")
         else:
-            self._side_panel_restore_width = max(340, sizes[0])
+            self.side_panel.setMinimumWidth(0)
+            self.side_panel.setMaximumWidth(SIDE_PANEL_WIDTH)
             self.main_splitter.setSizes([0, sum(sizes)])
             self.side_toggle_button.setText("展开")
             self.side_toggle_button.setToolTip("展开分析配置栏")
+
+    def _toggle_results_fullscreen(self) -> None:
+        """让分析结果区域独占屏幕，并可无损恢复原布局。"""
+        if self.results_fullscreen:
+            self._exit_results_fullscreen()
+            return
+
+        self._results_previous_window_state = self.windowState()
+        self._results_previous_splitter_sizes = self.main_splitter.sizes()
+        self._results_previous_geometry = self.saveGeometry()
+        self.results_fullscreen = True
+        self.top_bar.hide()
+        self.metrics_panel.hide()
+        self.side_panel.hide()
+        self.main_splitter.setContentsMargins(0, 0, 0, 0)
+        self.fullscreen_button.setText("退出全屏")
+        self.fullscreen_button.setIcon(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_TitleBarNormalButton)
+        )
+        self.fullscreen_button.setToolTip("退出全屏（Esc）")
+        self.showFullScreen()
+        self._refit_fullscreen_map()
+
+    def _exit_results_fullscreen(self) -> None:
+        if not self.results_fullscreen:
+            return
+
+        self.results_fullscreen = False
+        previous_state = self._results_previous_window_state
+        self.showNormal()
+        if previous_state & Qt.WindowState.WindowFullScreen:
+            self.showFullScreen()
+        elif previous_state & Qt.WindowState.WindowMaximized:
+            self.showMaximized()
+
+        self.top_bar.show()
+        self.metrics_panel.show()
+        self.side_panel.show()
+        self.main_splitter.setContentsMargins(16, 16, 16, 16)
+        sizes = self._results_previous_splitter_sizes
+        was_collapsed = bool(sizes) and sizes[0] <= 4
+        if was_collapsed:
+            self.side_panel.setMinimumWidth(0)
+            self.side_panel.setMaximumWidth(SIDE_PANEL_WIDTH)
+            self.main_splitter.setSizes([0, max(1, sum(sizes))])
+            self.side_toggle_button.setText("展开")
+            self.side_toggle_button.setToolTip("展开分析配置栏")
+        else:
+            self.side_panel.setFixedWidth(SIDE_PANEL_WIDTH)
+            total = max(sum(sizes), self.main_splitter.width())
+            self.main_splitter.setSizes([SIDE_PANEL_WIDTH, max(1, total - SIDE_PANEL_WIDTH)])
+            self.side_toggle_button.setText("收起")
+            self.side_toggle_button.setToolTip("收起分析配置栏")
+        self.fullscreen_button.setText("全屏展示")
+        self.fullscreen_button.setIcon(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_TitleBarMaxButton)
+        )
+        self.fullscreen_button.setToolTip("全屏显示分析结果（Esc 退出）")
+        self._refit_fullscreen_map()
+
+    def _refit_fullscreen_map(self) -> None:
+        if self.tabs.currentIndex() != self.map_tab_index:
+            return
+        action = self.route_map.fit_route if self.route_map.route_items else self.route_map.fit_station
+        QTimer.singleShot(0, action)
+
+    def keyPressEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名约定
+        if self.results_fullscreen and event.key() == Qt.Key.Key_Escape:
+            self._exit_results_fullscreen()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def lookup_station(self) -> None:
         """从 GIS 接口查询站场，并将候选项显示在输入框下拉列表中。"""
@@ -1332,7 +1437,12 @@ class MainWindow(QMainWindow):
         )
         self.settings.setValue("filter_station_logs", self.station_filter_check.isChecked())
         self.settings.setValue("use_signal_api", self.signal_api_check.isChecked())
-        self.settings.setValue("geometry", self.saveGeometry())
+        geometry = (
+            self._results_previous_geometry
+            if self.results_fullscreen and self._results_previous_geometry is not None
+            else self.saveGeometry()
+        )
+        self.settings.setValue("geometry", geometry)
 
     def _number(self, widget: QLineEdit, label: str, cast: type = float) -> Any:
         try:
@@ -1349,7 +1459,8 @@ class MainWindow(QMainWindow):
             item.strip() for line in self.log_path.edit.text().splitlines()
             for item in line.split(";") if item.strip()
         ]
-        log_paths = [Path(item) for item in log_values]
+        # 在线模式完全使用接口快照；忽略本地日志框中可能残留的路径。
+        log_paths = [] if api_mode else [Path(item) for item in log_values]
         map_dir = Path(self.map_path.edit.text().strip())
         output = self.output_path.edit.text().strip()
         if not api_mode and not log_paths:
@@ -1552,6 +1663,7 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName(APP_TITLE)
     app.setOrganizationName(ORG_NAME)
+    app.setWindowIcon(QIcon(str(application_icon_path())))
     app.setStyle("Fusion")
     configure_chinese_font(app)
     window = MainWindow()

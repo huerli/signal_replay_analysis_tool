@@ -63,6 +63,7 @@ DEFAULT_HISTORY_SIGNAL_URL = "http://lsp.teeechina.com:19113"
 
 SIGNAL_LABEL = {3: "开放", 4: "关闭"}
 TDCS_SIGNAL_LABEL = {1: "关闭", 2: "开放", 3: "开放", 4: "关闭"}
+RAW_SIGNAL_NORMALIZED_STATE = {1: 4, 2: 3, 3: 3, 4: 4}
 SWITCH_LABEL = {2: "定位", 3: "反位", 4: "转换中/四开"}
 TRACK_LABEL = {0: "空闲/常态", 1: "占用", 2: "锁闭且空闲"}
 MAX_CASCADE_OPENING_GAP_SECONDS = 5.0
@@ -506,27 +507,9 @@ def code_maps_from_history_records(
     return result
 
 
-def normalize_tdcs_signal_value(value: int, is_shunting: bool = False) -> int:
-    """Normalize a TDCS aspect to the analyzer's open(3)/closed(4) state.
-
-    Train signals use red(1) or the TDCS closed indication(4) as closed and
-    permissive aspects(2/3) as open. Shunting signals use permissive white(2/3)
-    as open, while both red(1) and blue(4) are closed. TDCS sources in use
-    encode the white aspect with either 2 or 3.
-    Values that do not belong to the signal type become unknown(0) so they
-    can be reported as anomalous instead of being mistaken for an aspect.
-    """
-    if is_shunting:
-        if value in (2, 3):
-            return 3
-        if value in (1, 4):
-            return 4
-    else:
-        if value in (2, 3):
-            return 3
-        if value in (1, 4):
-            return 4
-    return 0
+def normalize_tdcs_signal_value(value: int) -> int:
+    """按原始灯色值统一归一化：1/4=关闭，2/3=开放。"""
+    return RAW_SIGNAL_NORMALIZED_STATE.get(value, 0)
 
 
 def write_csv(path: Path, rows: list[dict[str, Any]], fields: list[str]) -> None:
@@ -1717,17 +1700,20 @@ def shunting_route_end_time(
 
 
 def analyze(args: argparse.Namespace) -> dict[str, Any]:
-    log_paths = normalize_log_paths(args)
+    signal_api_url = str(getattr(args, "signal_api_url", "") or "").strip()
+    # 在线回放会在下方把接口快照转换成临时日志，因此只在本地模式
+    # 校验日志路径。这样也不会让界面里残留的失效路径阻止接口请求。
+    log_paths = [] if signal_api_url else normalize_log_paths(args)
     input_log_paths = list(log_paths)
     map_path, output_dir = Path(args.map), Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     requested_codes = args.station_code or []
     direct_history_code_maps: dict[str, dict[int, list[str]]] | None = None
-    if getattr(args, "signal_api_url", ""):
+    if signal_api_url:
         if len(requested_codes) != 1:
             raise ValueError("信号回放接口模式必须提供一个7位站码")
         records, response = fetch_history_signal_data(
-            args.signal_api_url, requested_codes[0], args.signal_api_start_ts,
+            signal_api_url, requested_codes[0], args.signal_api_start_ts,
             args.signal_api_end_ts, getattr(args, "signal_api_timeout", 30.0),
             getattr(args, "signal_api_user", ""), getattr(args, "signal_api_password", ""),
         )
@@ -1845,10 +1831,7 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                 switch_occupy_map = parse_java_value_map(match.group("switch_occupies") or "{}")
                 raw_aa = [light_map.get(name, 1) for name in cm.get(3, [])]
                 aa = [
-                    normalize_tdcs_signal_value(
-                        raw_value,
-                        topo.signal_function_type_by_name.get(name) == 5,
-                    )
+                    normalize_tdcs_signal_value(raw_value)
                     for name, raw_value in zip(cm.get(3, []), raw_aa)
                 ]
                 bb = [switch_map.get(name, 2) for name in cm.get(2, [])]
@@ -3087,7 +3070,7 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
             "signal": TDCS_SIGNAL_LABEL,
             "signal_normalized": SIGNAL_LABEL,
             "log_compatibility": "支持 replayYDSignal 十六进制帧及 signal-forward-server TDCS update cache 完整状态快照，可混合按时间拼接",
-            "tdcs_signal_normalization": "列车信号红灯1=关闭、允许灯色2/3=开放；调车信号白灯2/3=开放、红灯1或蓝灯4=关闭；道岔2/3、轨道0/1/2保持原值",
+            "tdcs_signal_normalization": "原始值1=红灯/关闭、2=绿灯/开放、3=白灯/开放、4=蓝灯/关闭；归一化状态为1/4→关闭4、2/3→开放3",
             "route_kind": "实际走行进路=候选路径获得后续轨道占用序列支持；候选进路=只有开放信号与拓扑/道岔条件支持",
             "route_mode": "调车进路=调车信号机(function_type==5)办理，或列调兼用信号(attach==1)以调车白灯(3)开放；列车进站=进站信号机(function_type==1)开放且进路终止于站内；列车出站=站内列车信号机(function_type==2/3，含列调兼用)以列车灯色开放且终点延伸站外；列车通过=进站信号机(function_type==1)开放且终点延伸站外；进站基本进路与出站基本进路连续合并后判为列车通过",
             "route_grouping": "同批信号必须拓扑连续、在始端开放时仍开放，并绑定具体信号开放事件；每批仅保留最外侧始端的主进路记录",

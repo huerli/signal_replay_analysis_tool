@@ -22,6 +22,15 @@ def moment(seconds: int) -> datetime:
 
 
 class SignalRouteLifecycleTest(unittest.TestCase):
+    def test_signal_aspects_use_only_the_raw_value_mapping(self):
+        self.assertEqual(
+            {
+                value: signal_route_extractor.normalize_tdcs_signal_value(value)
+                for value in (1, 2, 3, 4, 99)
+            },
+            {1: 4, 2: 3, 3: 3, 4: 4, 99: 0},
+        )
+
     def test_initial_device_state_is_always_emitted(self):
         self.assertTrue(signal_route_extractor.should_emit_device_state(None, 2))
         self.assertTrue(signal_route_extractor.should_emit_device_state(None, 3))
