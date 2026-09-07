@@ -44,6 +44,7 @@ except ImportError as exc:
 
 APP_TITLE = "铁路信号进路分析器"
 ORG_NAME = "TEEE"
+WINDOWS_APP_USER_MODEL_ID = "TEEE.SignalRouteAnalyzer"
 STATION_LOOKUP_API = "http://teeechina.xicp.net:10007/gis/v2/railway/fuzzySearchByName"
 SIDE_PANEL_WIDTH = 430
 
@@ -55,7 +56,23 @@ def application_icon_path() -> Path:
         if getattr(sys, "frozen", False)
         else Path(__file__).resolve().parent
     )
-    return base_dir / "assets" / "signal_analyzer_icon.png"
+    suffix = ".ico" if sys.platform == "win32" else ".png"
+    return base_dir / "assets" / f"signal_analyzer_icon{suffix}"
+
+
+def configure_windows_app_identity() -> None:
+    """让任务栏将应用识别为独立程序，而不是 python.exe。"""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            WINDOWS_APP_USER_MODEL_ID
+        )
+    except (AttributeError, OSError):
+        # 老版本 Windows 或精简运行环境不支持时，Qt 仍可正常启动。
+        pass
 
 
 def configure_chinese_font(app: QApplication) -> None:
@@ -1659,14 +1676,17 @@ class MainWindow(QMainWindow):
 
 
 def main() -> int:
+    configure_windows_app_identity()
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication(sys.argv)
     app.setApplicationName(APP_TITLE)
     app.setOrganizationName(ORG_NAME)
-    app.setWindowIcon(QIcon(str(application_icon_path())))
+    app_icon = QIcon(str(application_icon_path()))
+    app.setWindowIcon(app_icon)
     app.setStyle("Fusion")
     configure_chinese_font(app)
     window = MainWindow()
+    window.setWindowIcon(app_icon)
     window.show()
     return app.exec()
 

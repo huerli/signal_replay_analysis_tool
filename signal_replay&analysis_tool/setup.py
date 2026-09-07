@@ -1,4 +1,4 @@
-"""使用 cx_Freeze 构建铁路信号进路分析器。
+r"""使用 cx_Freeze 构建铁路信号进路分析器。
 
 构建命令：python setup.py build
 & E:/ProgramFiles/anaconda/envs/work/python.exe D:/df_ana_tool/signal_replay&analysis_tool/setup.py build  D:\df_ana_tool\ana_histrack_v12.7\map_tool\铁路地图搜索稳定版v1.8.2.html
@@ -31,7 +31,10 @@ def _patch_pyside6_hook_for_cxfreeze_81() -> None:
     except ImportError:
         return
 
-    original = pyside6_hook.get_resource_file_path
+    original = getattr(pyside6_hook, "get_resource_file_path", None)
+    if original is None:
+        # cx-Freeze 8.2+ 已不再使用这个资源查找接口。
+        return
 
     def get_resource_file_path(dirname, name, ext):
         path = original(dirname, name, ext)
