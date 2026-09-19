@@ -23,10 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 
-SIGNAL_ROTATE_180_CODES = {
-    "0923483080300001",  # D24，地图数据的已知方向修正
-    "0923483080300002",  # D26，地图数据的已知方向修正
-}
+SIGNAL_MAX_SCALE = 0.6
 DEFAULT_MAP_TEXT_SIZE = 8.0
 DEFAULT_DETAIL_LABEL_ZOOM_THRESHOLD = 1500.0
 ROUTE_PLAYBACK_INTERVAL_MS = 800
@@ -86,6 +83,8 @@ class MapFeature:
     direction: int = 0
     posi_side: int = 0
     function_type: int = 0
+    install_type: int = 0
+    attach: int = 0
 
 
 def _read_wkb(data: bytes, offset: int = 0) -> tuple[list[list[tuple[float, float]]], int]:
@@ -144,29 +143,35 @@ def load_station_features(map_path: str, station_code: str) -> tuple[str, dict[s
         result: dict[str, list[MapFeature]] = {
             x: [] for x in ("轨道", "轨道电路", "信号机", "道岔", "绝缘节", "标签")
         }
+        # 兼容没有新增属性列的旧地图；只有 install_type=1 才绘制高柱。
+        signal_columns = {row[1].lower() for row in conn.execute("PRAGMA table_info(t_signal_comm)")}
+        install_type_sql = "COALESCE(c.install_type,0)" if "install_type" in signal_columns else "0"
+        attach_sql = "COALESCE(c.attach,0)" if "attach" in signal_columns else "0"
         queries = (
-            ("轨道", "SELECT c.code,COALESCE(c.name,''),g.geom,0,0,0,0 FROM t_track_graph g "
+            ("轨道", "SELECT c.code,COALESCE(c.name,''),g.geom,0,0,0,0,0,0 FROM t_track_graph g "
                    "JOIN t_track_comm c ON c.code=g.code WHERE c.stcode=?"),
-            ("轨道电路", "SELECT c.code,COALESCE(c.name,''),g.geom,0,0,0,0 FROM t_track_circuit_graph g "
+            ("轨道电路", "SELECT c.code,COALESCE(c.name,''),g.geom,0,0,0,0,0,0 FROM t_track_circuit_graph g "
                        "JOIN t_track_circuit_comm c ON c.code=g.code WHERE c.stcode=?"),
             ("信号机", "SELECT c.code,COALESCE(c.name,''),g.geom,COALESCE(g.angle,0),"
-                    "COALESCE(c.direction,0),COALESCE(c.posi_side,0),COALESCE(c.function_type,0) "
+                    "COALESCE(c.direction,0),COALESCE(c.posi_side,0),COALESCE(c.function_type,0),"
+                    f"{install_type_sql},{attach_sql} "
                     "FROM t_signal_graph g "
                     "JOIN t_signal_comm c ON c.code=g.code WHERE c.stcode=?"),
-            ("道岔", "SELECT c.code,COALESCE(c.name,''),g.geom,0,0,0,0 FROM t_switch_graph g "
+            ("道岔", "SELECT c.code,COALESCE(c.name,''),g.geom,0,0,0,0,0,0 FROM t_switch_graph g "
                    "JOIN t_switch_comm c ON c.code=g.code WHERE c.stcode=?"),
-            ("绝缘节", "SELECT c.code,COALESCE(c.name,''),g.geom,0,0,0,0 FROM t_insulation_graph g "
+            ("绝缘节", "SELECT c.code,COALESCE(c.name,''),g.geom,0,0,0,0,0,0 FROM t_insulation_graph g "
                     "JOIN t_insulation_comm c ON c.code=g.code WHERE c.stcode=?"),
         )
         for feature_type, query in queries:
-            for code, name, geom, angle, direction, posi_side, function_type in conn.execute(
+            for code, name, geom, angle, direction, posi_side, function_type, install_type, attach in conn.execute(
                 query.replace("c.stcode=?", "c.stcode LIKE ?"), (station_prefix + "%",)
             ):
                 parts = parse_wkb(geom)
                 if parts:
                     result[feature_type].append(MapFeature(
                         feature_type, str(code), str(name), parts, float(angle or 0), 0,
-                        int(direction or 0), int(posi_side or 0), int(function_type or 0)
+                        int(direction or 0), int(posi_side or 0), int(function_type or 0),
+                        int(install_type or 0), int(attach or 0)
                     ))
         for name, stcode, category, lblcode, code, angle, geom in conn.execute(
             "SELECT COALESCE(name,''),stcode,category,lblcode,code,COALESCE(angle,0),geom "
@@ -287,7 +292,6 @@ class RouteMapPanel(QWidget):
         self.configured_tracks_by_station: dict[str, set[str]] = {}
         self.configured_track_count = 0
         self.signal_heads_by_code: dict[str, QGraphicsEllipseItem] = {}
-        self.signal_mast_vectors_by_code: dict[str, tuple[float, float]] = {}
         self.switch_leg_vectors_by_code: dict[str, list[tuple[float, float]]] = {}
         self.signal_events_by_code: dict[str, list[tuple[str, int, int | None]]] = {}
         self.frame_state_maps_by_station: dict[str, dict[str, dict[str, int]]] = {}
@@ -483,9 +487,6 @@ class RouteMapPanel(QWidget):
         self.graph_labels.clear()
         self.detail_labels.clear()
         self.signal_heads_by_code.clear()
-        self.signal_mast_vectors_by_code = self._signal_group_mast_vectors(
-            self.features.get("信号机", [])
-        )
         self.switch_leg_vectors_by_code = self._switch_leg_vectors(
             self.features.get("道岔", []), self.features.get("轨道", [])
         )
@@ -789,112 +790,75 @@ class RouteMapPanel(QWidget):
 
     @staticmethod
     def _signal_vector(feature: MapFeature) -> tuple[float, float]:
-        # t_signal_graph.angle 已包含信号机的最终朝向；direction 负责业务方向，
-        # posi_side 负责灯头安装侧，二者都不应再次旋转图元。
-        effective_angle = feature.angle + (
-            180.0 if feature.code in SIGNAL_ROTATE_180_CODES else 0.0
-        )
-        radians = math.radians(effective_angle)
-        vx, vy = math.cos(radians), math.sin(radians)
-        length = math.hypot(vx, vy) or 1.0
-        return vx / length, vy / length
+        # Qt 和 OpenLayers 图标都使用屏幕坐标：旋转角为地图 angle 的负值。
+        radians = math.radians(-feature.angle)
+        return math.cos(radians), math.sin(radians)
 
     @staticmethod
-    def _signal_group_mast_vectors(
-        features: list[MapFeature],
-    ) -> dict[str, tuple[float, float]]:
-        """仅为同坐标的相向信号选择同一根立柱方向。"""
-        groups: dict[tuple[float, float], list[MapFeature]] = {}
-        for feature in features:
-            if not feature.parts or not feature.parts[0]:
-                continue
-            x, y = feature.parts[0][0]
-            groups.setdefault((round(x, 6), round(y, 6)), []).append(feature)
-        result: dict[str, tuple[float, float]] = {}
-        for group in groups.values():
-            if len(group) < 2:
-                continue
-            primary = next(
-                (feature for feature in group if feature.posi_side == 1),
-                group[0],
-            )
-            vector = RouteMapPanel._signal_vector(primary)
-            for feature in group:
-                result[feature.code] = vector
-        return result
+    def _signal_local_point(feature: MapFeature, x: float, y: float) -> tuple[float, float]:
+        """按 Canvas 的镜像、底角锚点和旋转规则转换图元坐标。"""
+        width = 38.0  # round((12 + 3) * 2.5)
+        height = 43.0 if feature.install_type == 1 else 30.0
+        x = width - x if feature.posi_side == 2 else x - width
+        y -= height
+        vx, vy = RouteMapPanel._signal_vector(feature)
+        return x * vx - y * vy, x * vy + y * vx
 
     @staticmethod
-    def _signal_head_offset(feature: MapFeature, radius: float = 6.0,
-                            mast_distance: float = 12.0,
-                            mast_vector: tuple[float, float] | None = None) -> tuple[float, float]:
-        if mast_vector is None:
-            # 单架信号的 posi_side 是相对于自身 angle 的安装侧。右侧咽喉的
-            # angle=-90 信号因此会把灯头画在立柱右边，而非固定在屏幕左边。
-            vx, vy = RouteMapPanel._signal_vector(feature)
-            hand = -1.0 if feature.posi_side == 2 else 1.0
-            lateral_x, lateral_y = -vy * radius * hand, vx * radius * hand
-            return vx * mast_distance + lateral_x, vy * mast_distance + lateral_y
+    def _signal_head_offset(feature: MapFeature) -> tuple[float, float]:
+        return RouteMapPanel._signal_local_point(feature, 13.5, 13.5)
 
-        vx, vy = mast_vector
-        # 共杆信号共享同一根立柱，需要把轨道切向量规范到屏幕的右/下方向，
-        # 避免相向信号因各自 angle 相反而把两个灯头画到同一侧。
-        tx, ty = -vy, vx
-        if tx < -1e-9 or (abs(tx) <= 1e-9 and ty < 0):
-            tx, ty = -tx, -ty
-        side = -1.0 if feature.posi_side == 1 else 1.0
-        lateral_x, lateral_y = tx * radius * side, ty * radius * side
-        return vx * mast_distance + lateral_x, vy * mast_distance + lateral_y
+    def _apply_signal_scale(self, item: QGraphicsItem) -> None:
+        # 以整站适配缩放为基准，随视图缩小；放大时图标最大为 Canvas 的 0.6 倍。
+        item.setScale(min(SIGNAL_MAX_SCALE * self._current_zoom_percent() / 100.0,
+                          SIGNAL_MAX_SCALE))
+
+    def _update_signal_scales(self) -> None:
+        for head in self.signal_heads_by_code.values():
+            mast = head.parentItem()
+            if mast is not None and mast.scene() is self.scene:
+                self._apply_signal_scale(mast)
 
     def _add_signal(self, feature: MapFeature) -> QGraphicsItem:
-        # 信号机的坐标、朝向和灯位安装侧始终来自地图属性；状态值只在
-        # set_signal_time() 中更新灯头颜色，不参与图元几何计算。
+        # 每架独立使用 angle/posi_side，不叠加 direction 或特定编码方向修正。
         x, y = feature.parts[0][0]
-        shared_mast_vector = self.signal_mast_vectors_by_code.get(feature.code)
-        vx, vy = shared_mast_vector or self._signal_vector(feature)
-        mast_length = 20.0
+        high = feature.install_type == 1
+        column_y = 42.0 if high else 28.5
         path = QPainterPath()
-        path.moveTo(0, 0)
-        path.lineTo(vx * mast_length, vy * mast_length)
-        mast = self.scene.addPath(path, _pen("#e2c900", 1.6))
+        path.moveTo(*self._signal_local_point(feature, 0.0, column_y))
+        path.lineTo(*self._signal_local_point(feature, 38.0, column_y))
+        if high:
+            path.moveTo(*self._signal_local_point(feature, 13.5, 27.0))
+            path.lineTo(*self._signal_local_point(feature, 13.5, 40.5))
+        pen = _pen("#ffffff", 3.0)
+        pen.setCosmetic(False)
+        mast = self.scene.addPath(path, pen)
         mast.setPos(x, y)
         mast.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
-        # Boundary-signal masts run along the track after direction correction.
-        # Keep them above route overlays so the stem is not hidden by the path.
-        mast.setZValue(16 if feature.direction == 3 else 3)
+        mast.setZValue(12)
         self._tag(mast, feature)
-        anchor_radius = 2.5
-        anchor = QGraphicsEllipseItem(
-            -anchor_radius, -anchor_radius, anchor_radius * 2, anchor_radius * 2, mast
-        )
-        anchor.setPen(_pen("#ffd400", 2.0))
-        anchor.setBrush(QBrush(QColor("#111315")))
-        radius = 6.0
+        radius = 12.0
         head = QGraphicsEllipseItem(-radius, -radius, radius * 2, radius * 2, mast)
-        head_x, head_y = self._signal_head_offset(
-            feature, radius, mast_vector=shared_mast_vector
-        )
-        head.setPos(head_x, head_y)
-        head.setPen(_pen("#8a929c", 1.4))
-        head.setBrush(QBrush(QColor("#59616a")))
+        head.setPos(*self._signal_head_offset(feature))
+        head.setPen(pen)
+        head.setBrush(QBrush(Qt.BrushStyle.NoBrush))  # 加载默认 state=0：透明灯心。
         head.setData(0, feature.feature_type)
         head.setData(1, feature.code)
         head.setData(2, feature.name)
-        head.setToolTip(f"信号机  {feature.name}\n{feature.code}")
+        head.setToolTip(f"信号机  {feature.name}\n{feature.code}\n状态：无信号")
         self.signal_heads_by_code[feature.code] = head
+        self._apply_signal_scale(mast)
         return mast
 
     @staticmethod
-    def _signal_colors(value: int | None, raw_aspect: bool = False) -> tuple[str, str]:
-        if raw_aspect:
-            return {
-                1: ("#e03131", "#ff6b6b"),
-                2: ("#20c760", "#71e39a"),
-                3: ("#f7f8fa", "#d9dde2"),
-                4: ("#063cff", "#5d79ff"),
-            }.get(value, ("#59616a", "#8a929c"))
-        # 归一化值只表示开闭，无法区分原始值2/3或1/4对应的灯色；
-        # 缺少原始快照时保持灰色，不再按列车/调车类型猜测颜色。
-        return "#59616a", "#8a929c"
+    def _signal_colors(value: int | None, raw_aspect: bool = False,
+                       feature: MapFeature | None = None) -> tuple[str, str]:
+        # 归一化开闭值不是灯位编码，不能直接套用原始灯色映射。
+        colors = {1: "#ff0000", 2: "#008000", 3: "#ffffff", 4: "#0000ff"}
+        color = colors.get(value) if raw_aspect else None
+        if color == "#0000ff" and (feature is None or feature.attach == 1 or feature.function_type != 5):
+            color = "#ff0000"
+        return color or "transparent", "#ffffff"
 
     def load_signal_events(self, path: str | Path) -> None:
         self.stop_station_signal_playback(exit_mode=True)
@@ -940,7 +904,9 @@ class RouteMapPanel(QWidget):
         for code, head in self.signal_heads_by_code.items():
             if active_signal_codes is not None and code not in active_signal_codes:
                 head.setBrush(QBrush(Qt.BrushStyle.NoBrush))
-                head.setPen(_pen("#59616a", 1.2))
+                pen = _pen("#ffffff", 3.0)
+                pen.setCosmetic(False)
+                head.setPen(pen)
                 feature = self.feature_by_code.get(code)
                 name = feature.name if feature else ""
                 head.setToolTip(f"信号机  {name}\n{code}\n未参与当前选中进路")
@@ -950,6 +916,17 @@ class RouteMapPanel(QWidget):
             state_time = ""
             events = self.signal_events_by_code.get(code, [])
             uses_raw_aspect = code in raw_states
+            if not time_text:
+                # 加载或退出回放时复位，不取日志最后一帧的保持值。
+                fill, border = self._signal_colors(0, raw_aspect=True)
+                head.setBrush(QBrush(QColor(fill)))
+                pen = _pen(border, 3.0)
+                pen.setCosmetic(False)
+                head.setPen(pen)
+                feature = self.feature_by_code.get(code)
+                name = feature.name if feature else ""
+                head.setToolTip(f"信号机  {name}\n{code}\n状态：无信号")
+                continue
             if uses_raw_aspect:
                 state = raw_states[code]
                 source = f"原始信号快照 {time_text}"
@@ -983,16 +960,20 @@ class RouteMapPanel(QWidget):
             # is occupied; preserve the log state and show the circuit independently.
             feature = self.feature_by_code.get(code)
             shunting_override = code in self.route_shunting_signal_codes
-            fill, border = self._signal_colors(state, raw_aspect=uses_raw_aspect)
+            fill, border = self._signal_colors(state, raw_aspect=uses_raw_aspect, feature=feature)
             head.setBrush(QBrush(QColor(fill)))
-            head.setPen(_pen(border, 1.4))
+            pen = _pen(border, 3.0)
+            pen.setCosmetic(False)
+            head.setPen(pen)
             name = feature.name if feature else ""
             is_shunting = bool(feature and feature.function_type == 5) or shunting_override
             if uses_raw_aspect:
                 label = {
                     1: "红灯 关闭", 2: "绿灯 开放",
                     3: "白灯 开放", 4: "蓝灯 关闭",
-                }.get(state, "未知")
+                }.get(state, "无信号")
+                if state == 4 and fill == "#ff0000":
+                    label = "红灯 关闭（蓝灯按地图属性转红）"
             else:
                 label = {
                     3: "开放（缺少原始灯色）",
@@ -2338,13 +2319,11 @@ class RouteMapPanel(QWidget):
         x, y = feature.parts[0][0]
         radius = 2.5 * factor
         if feature.feature_type == "信号机":
+            radius *= 2.0  # 高亮环保持包围半径 12 的 Canvas 灯头。
             parents = [item for item in self.items_by_code.get(code, []) if item.scene() is self.scene]
             parent = parents[0] if parents else None
             item = QGraphicsEllipseItem(-radius, -radius, radius * 2, radius * 2, parent)
-            head_x, head_y = self._signal_head_offset(
-                feature,
-                mast_vector=self.signal_mast_vectors_by_code.get(feature.code),
-            )
+            head_x, head_y = self._signal_head_offset(feature)
             item.setPos(head_x, head_y)
             if parent is None:
                 item.setPos(x, y)
@@ -2396,3 +2375,4 @@ class RouteMapPanel(QWidget):
         for label in self.detail_labels:
             label.setVisible(visible)
         self._update_switch_indicator_scales()
+        self._update_signal_scales()
