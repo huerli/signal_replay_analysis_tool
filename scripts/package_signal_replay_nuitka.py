@@ -1,4 +1,8 @@
-"""使用 Nuitka 打包铁路信号进路分析器（signal_replay&analysis_tool）。"""
+"""使用 Nuitka 打包铁路信号进路分析器（signal_replay&analysis_tool）。
+
+本脚本可在 Windows / macOS / Linux 上直接运行，产出本机平台的产物。
+Nuitka 不支持交叉编译，指定非本机 --target 会直接报错。
+"""
 
 from __future__ import annotations
 
@@ -11,17 +15,35 @@ import shutil
 import subprocess
 import sys
 
+# 允许直接以 `python scripts/package_xxx.py` 运行：此时脚本目录不一定在
+# sys.path 上，需要显式加入才能导入共享的平台差异模块。
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import nuitka_platform as np  # noqa: E402
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 APP_DIRECTORY = PROJECT_ROOT / "signal_replay&analysis_tool"
 ENTRY_SCRIPT = APP_DIRECTORY / "signal_route_gui.py"
 ASSETS_DIRECTORY = APP_DIRECTORY / "assets"
-ICON_PATH = ASSETS_DIRECTORY / "signal_analyzer_icon.ico"
+#: 不含后缀的图标路径。按平台自动选 .ico / .icns，Linux 不嵌图标。
+ICON_BASE = ASSETS_DIRECTORY / "signal_analyzer_icon"
 SHARED_CONFIG_FILE = PROJECT_ROOT / "config.ini"
 BUILD_ROOT = PROJECT_ROOT / "build_nuitka" / "signal_route_analyzer"
 CACHE_DIRECTORY = PROJECT_ROOT / "build_nuitka" / "cache"
-EXECUTABLE_NAME = "signal_route_analyzer.exe"
+#: 不含后缀的可执行文件名。Windows 会补 .exe，Linux 无后缀。
+EXECUTABLE_BASE = "signal_route_analyzer"
+#: 当前构建目标平台，由 main() 依据 --target 设定。
+PROFILE: np.PlatformProfile = (
+    np.PROFILES[np.TARGET_WINDOWS] if sys.platform == "win32"
+    else np.PROFILES[np.TARGET_MACOS] if sys.platform == "darwin"
+    else np.PROFILES[np.TARGET_LINUX]
+)
 RELEASE_DIRECTORY = BUILD_ROOT / "release"
+
+
+def executable_name() -> str:
+    """当前平台的可执行文件名（含后缀）。"""
+    return f"{EXECUTABLE_BASE}{PROFILE.executable_suffix}"
 
 # 入口脚本同级的本地模块。显式列出可覆盖函数内导入，
 # 也让后续代码调整时的打包范围更直观。
@@ -58,6 +80,12 @@ def parse_args() -> argparse.Namespace:
             "使用 Nuitka 构建 signal_replay&analysis_tool/signal_route_gui.py "
             "的 Windows 可执行程序。"
         )
+    )
+    parser.add_argument(
+        "--target",
+        choices=("native",) + np.ALL_TARGETS,
+        default="native",
+        help=np.target_help(),
     )
     parser.add_argument(
         "--mode",
@@ -141,8 +169,11 @@ def validate_project_files() -> None:
     missing: list[Path] = []
     if not ENTRY_SCRIPT.is_file():
         missing.append(ENTRY_SCRIPT)
-    if not ICON_PATH.is_file():
-        missing.append(ICON_PATH)
+    # 图标按平台选 .ico / .icns；Linux 不使用图标，两项都不存在也不阻塞。
+    if not PROFILE.is_linux:
+        icon = ICON_BASE.with_suffix(".ico" if PROFILE.is_windows else ".icns")
+        if not icon.is_file():
+            missing.append(icon)
     for module_name in LOCAL_MODULES:
         module_file = APP_DIRECTORY / f"{module_name}.py"
         if not module_file.is_file():
@@ -324,22 +355,32 @@ def copy_runtime_resources(output_directory: Path) -> None:
 
 def prepare_onefile_release(executable: Path, *, version: str) -> Path:
     """把可交付的单文件版整理到 build_nuitka\\release\\<产物名>_<版本> 目录。"""
-    release_directory = (
-        RELEASE_DIRECTORY / f"{Path(EXECUTABLE_NAME).stem}_{version}"
-    )
+    release_directory = RELEASE_DIRECTORY / f"{EXECUTABLE_BASE}_{version}"
     remove_build_directory(release_directory)
     release_directory.mkdir(parents=True, exist_ok=True)
-    release_executable = release_directory / EXECUTABLE_NAME
-    shutil.copy2(executable, release_executable)
+
+    if executable.is_dir():
+        # macOS 的 onefile + app bundle 产物是 .app 目录，整体复制
+        release_executable = release_directory / executable.name
+        if release_executable.exists():
+            shutil.rmtree(release_executable)
+        shutil.copytree(executable, release_executable, symlinks=True)
+    else:
+        release_executable = release_directory / executable.name
+        shutil.copy2(executable, release_executable)
     copy_runtime_resources(release_directory)
     write_release_version(release_directory, version)
     return release_executable
 
 
 def expected_executable(mode: str, output_directory: Path) -> Path:
-    if mode == "onefile":
-        return output_directory / EXECUTABLE_NAME
-    return output_directory / "signal_route_gui.dist" / EXECUTABLE_NAME
+    return np.expected_executable_path(
+        PROFILE,
+        mode,
+        output_directory,
+        executable_name=EXECUTABLE_BASE,
+        dist_name="signal_route_gui",
+    )
 
 
 def build(
@@ -356,22 +397,26 @@ def build(
         remove_build_directory(output_directory)
     output_directory.mkdir(parents=True, exist_ok=True)
 
-    console_mode = "force" if show_console else "disable"
     arguments = [
         "-m",
         "nuitka",
         f"--{mode}",
-        "--mingw64",
+        # ── 平台相关参数 ──────────────────────────────────────────
+        *np.compiler_arguments(PROFILE),
+        *(["--lto=no"] if PROFILE.is_windows else []),
+        *np.console_arguments(PROFILE, show_console=show_console),
+        *np.icon_arguments(PROFILE, ICON_BASE),
+        *np.macos_app_bundle_arguments(
+            PROFILE, app_name=EXECUTABLE_BASE, mode=mode),
+        # ── 平台无关参数 ──────────────────────────────────────────
         "--assume-yes-for-downloads",
         # 构建不需要联网查询 Nuitka 新版本；关掉可省掉每次构建的
         # 「Update status」查询。
         "--update-check=never",
         # 界面与地图面板都基于 PySide6。
         "--enable-plugin=pyside6",
-        f"--windows-console-mode={console_mode}",
-        f"--windows-icon-from-ico={ICON_PATH}",
         f"--output-dir={output_directory}",
-        f"--output-filename={EXECUTABLE_NAME}",
+        f"--output-filename={EXECUTABLE_BASE}",
     ]
     for source, target in DATA_DIRECTORIES:
         arguments.append(f"--include-data-dir={source}={target.as_posix()}")
@@ -400,16 +445,20 @@ def build(
 
 
 def main() -> int:
+    global PROFILE
+
     configure_console_encoding()
     args = parse_args()
-    if os.name != "nt":
-        raise SystemExit("此脚本用于构建 Windows 可执行程序，请在 Windows 中运行。")
+    # 非本机平台会在此直接报错：Nuitka 不能交叉编译。
+    PROFILE = np.resolve_target(args.target)
     validate_project_files()
 
     CACHE_DIRECTORY.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env["NUITKA_CACHE_DIR"] = str(CACHE_DIRECTORY)
     env["PYTHONIOENCODING"] = "utf-8"
+    # 把项目内免 root 工具（patchelf）与 Qt 库加入搜索路径。
+    np.apply_build_environment(env, PROJECT_ROOT)
     # 入口脚本在 signal_replay&analysis_tool 下，把该目录加进 PYTHONPATH
     # 以保证 --include-module 能解析到同级的 signal_route_*.py。
     existing_pythonpath = env.get("PYTHONPATH", "")
@@ -422,6 +471,15 @@ def main() -> int:
     print(f"项目目录：{PROJECT_ROOT}")
     print(f"入口脚本：{ENTRY_SCRIPT}")
     print(f"Python：{args.python_executable}")
+    print(f"构建目标：{PROFILE.description}（{PROFILE.target}）")
+    print(f"可执行文件：{executable_name()}")
+
+    hints = np.build_tools_hint(PROJECT_ROOT)
+    if hints:
+        for line in hints:
+            print(line)
+        raise SystemExit("缺少构建工具，请先按上面的提示安装。")
+
     run_python(args.python_executable, ["--version"], env=env)
     run_python(
         args.python_executable,
