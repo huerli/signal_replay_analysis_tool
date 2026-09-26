@@ -400,7 +400,7 @@ def build(
     arguments = [
         "-m",
         "nuitka",
-        f"--{mode}",
+        *np.compilation_mode_arguments(PROFILE, mode),
         # ── 平台相关参数 ──────────────────────────────────────────
         *np.compiler_arguments(PROFILE),
         *(["--lto=no"] if PROFILE.is_windows else []),
@@ -429,10 +429,15 @@ def build(
     run_python(python_executable, arguments, env=env)
 
     executable = expected_executable(mode, output_directory)
-    if not executable.is_file():
+    if not executable.exists():
         raise SystemExit(f"Nuitka 未生成预期文件：{executable}")
 
-    size_mb = executable.stat().st_size / (1024 * 1024)
+    if executable.is_dir():
+        size_mb = sum(
+            item.stat().st_size for item in executable.rglob("*") if item.is_file()
+        ) / (1024 * 1024)
+    else:
+        size_mb = executable.stat().st_size / (1024 * 1024)
     print(f"构建完成：{executable}（{size_mb:.2f} MB）")
     if mode == "onefile":
         release_executable = prepare_onefile_release(
