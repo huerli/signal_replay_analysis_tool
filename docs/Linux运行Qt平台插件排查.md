@@ -9,7 +9,7 @@ Windows / macOS 不会遇到本问题。
 在 Ubuntu 24.04 上直接运行：
 
 ```bash
-.venv/bin/python tools/download_histrack_lts.py
+.venv/bin/python download_his_track_replay_track/download_histrack_lts.py
 ```
 
 得到：
@@ -107,7 +107,7 @@ sudo apt install -y libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 \
 ```bash
 ./scripts/setup_qt_libs.sh          # 下载并解包到 .qtlibs/
 export LD_LIBRARY_PATH="$(pwd)/.qtlibs:$LD_LIBRARY_PATH"
-.venv/bin/python tools/download_histrack_lts.py
+.venv/bin/python download_his_track_replay_track/download_histrack_lts.py
 ```
 
 或一步启动：
@@ -131,7 +131,7 @@ export LD_LIBRARY_PATH="$(pwd)/.qtlibs:$LD_LIBRARY_PATH"
 修复后即可正常启动：
 
 ```bash
-.venv/bin/python tools/download_histrack_lts.py
+.venv/bin/python download_his_track_replay_track/download_histrack_lts.py
 ```
 
 ## 一个相关的验证细节
