@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+build/
+dist/
+build_nuitka/
+*.log
+logs/
+log/
+signal_route_output/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

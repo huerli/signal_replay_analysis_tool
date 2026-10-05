@@ -16,9 +16,10 @@ import subprocess
 import sys
 
 # 允许直接以 `python scripts/package_xxx.py` 运行：此时脚本目录不一定在
-# sys.path 上，需要显式加入才能导入共享的平台差异模块。
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import nuitka_platform as np  # noqa: E402
+# sys.path 上，需要显式加入仓库根目录才能导入 his_common 子模块里的
+# 共享平台差异模块。
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from his_common import nuitka_platform as np  # noqa: E402
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]

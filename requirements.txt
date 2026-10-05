@@ -1,0 +1,3 @@
+# signal_replay&analysis_tool 的界面与部分测试需要 PySide6。
+# 命令行提取逻辑（signal_route_extractor.py）只用 Python 标准库。
+PySide6>=6.6
