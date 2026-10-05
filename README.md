@@ -7,7 +7,11 @@
 本仓由 `his_sim_tools` 主仓按 `signal_replay&analysis_tool/` 路径拆分而来，保留了原提交
 历史（`git filter-repo`）。
 
-> 仓库目录名含 `&`：在 PowerShell / bash 里引用路径要加引号，例如
+> 目录名说明：**仓库目录名**为 `signal_replay_analysis_tool`（gitee 的仓库路径不允许
+> `&`），而仓内的**工具包目录名**仍是 `signal_replay&analysis_tool`（测试与代码按此名
+> 定位模块，不能改）。
+>
+> 在 PowerShell / bash 里引用包目录要加引号，例如
 > `python "signal_replay&analysis_tool/signal_route_gui.py"`。
 
 ## 运行
