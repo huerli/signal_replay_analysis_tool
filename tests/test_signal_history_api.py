@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 
 MODULE_PATH = (
     Path(__file__).resolve().parents[1]
-    / "signal_replay&analysis_tool"
+
     / "signal_route_extractor.py"
 )
 SPEC = importlib.util.spec_from_file_location("signal_route_extractor_history", MODULE_PATH)

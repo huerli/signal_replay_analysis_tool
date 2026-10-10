@@ -10,7 +10,7 @@ logs/
 log/
 signal_route_output/
 # 站场图数据（*.map，用户数据 / 运行期获取，不入库）
-signal_replay&analysis_tool/map/
+map/
 # 接口配置（含凭据，见 config.example.ini）
 config.ini
 cache.json

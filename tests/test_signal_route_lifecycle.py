@@ -7,7 +7,7 @@ from pathlib import Path
 
 MODULE_PATH = (
     Path(__file__).resolve().parents[1]
-    / "signal_replay&analysis_tool"
+
     / "signal_route_extractor.py"
 )
 SPEC = importlib.util.spec_from_file_location("signal_route_extractor", MODULE_PATH)

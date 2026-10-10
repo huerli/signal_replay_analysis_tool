@@ -1,7 +1,7 @@
 r"""使用 cx_Freeze 构建铁路信号进路分析器。
 
 构建命令：python setup.py build
-& E:/ProgramFiles/anaconda/envs/work/python.exe D:/df_ana_tool/signal_replay&analysis_tool/setup.py build  D:\df_ana_tool\ana_histrack_v12.7\map_tool\铁路地图搜索稳定版v1.8.2.html
+& E:/ProgramFiles/anaconda/envs/work/python.exe D:/df_ana_tool/setup.py build  D:\df_ana_tool\ana_histrack_v12.7\map_tool\铁路地图搜索稳定版v1.8.2.html
 """
 
 from __future__ import annotations
@@ -115,7 +115,7 @@ setup(
                     "requirements_signal_gui.txt",
                 ),
                 (
-                    str(BASE_DIR.parent / "config.ini"),
+                    str(BASE_DIR / "config.ini"),
                     "config.ini",
                 ),
             ],

@@ -23,7 +23,7 @@ from his_common import nuitka_platform as np  # noqa: E402
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-APP_DIRECTORY = PROJECT_ROOT / "signal_replay&analysis_tool"
+APP_DIRECTORY = PROJECT_ROOT
 ENTRY_SCRIPT = APP_DIRECTORY / "signal_route_gui.py"
 ASSETS_DIRECTORY = APP_DIRECTORY / "assets"
 #: 不含后缀的图标路径。按平台自动选 .ico / .icns，Linux 不嵌图标。
@@ -78,7 +78,7 @@ def configure_console_encoding() -> None:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "使用 Nuitka 构建 signal_replay&analysis_tool/signal_route_gui.py "
+            "使用 Nuitka 构建 signal_route_gui.py "
             "的 Windows 可执行程序。"
         )
     )
@@ -465,7 +465,7 @@ def main() -> int:
     env["PYTHONIOENCODING"] = "utf-8"
     # 把项目内免 root 工具（patchelf）与 Qt 库加入搜索路径。
     np.apply_build_environment(env, PROJECT_ROOT)
-    # 入口脚本在 signal_replay&analysis_tool 下，把该目录加进 PYTHONPATH
+    # 入口脚本位于工具根目录，将该目录加入 PYTHONPATH
     # 以保证 --include-module 能解析到同级的 signal_route_*.py。
     existing_pythonpath = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = (

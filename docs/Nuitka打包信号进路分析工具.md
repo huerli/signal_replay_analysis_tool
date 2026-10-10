@@ -1,6 +1,6 @@
 # 使用 Nuitka 打包铁路信号进路分析器
 
-本文说明如何在 Windows x64 环境中，把 `signal_replay&analysis_tool/signal_route_gui.py` 打包为可执行程序。命令均在本仓库根目录（目录名 `signal_replay&analysis_tool`，PowerShell 里含 `&` 的路径要用引号）中运行。
+本文说明如何在 Windows x64 环境中，把 `signal_route_gui.py` 打包为可执行程序。命令均在本仓库根目录（目录名 `signal_replay&analysis_tool`，PowerShell 里含 `&` 的路径要用引号）中运行。
 
 > 前置条件：① 克隆后先执行 `git submodule update --init`（`scripts/` 依赖 `his_common` 子模块里的 `nuitka_platform.py`）；② 在仓库根放一份 `config.ini`（接口端点配置，模板见 `config.example.ini`），否则脚本会以「缺少打包所需文件」退出。
 

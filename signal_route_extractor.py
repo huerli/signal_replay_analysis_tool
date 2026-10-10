@@ -186,7 +186,7 @@ def load_history_signal_endpoints(config_path: Path | None = None) -> list[dict[
     else:
         candidates = [
             Path.cwd() / "config.ini",
-            Path(__file__).resolve().parent.parent / "config.ini",
+            Path(__file__).resolve().parent / "config.ini",
             Path(sys.executable).resolve().parent / "config.ini",
         ]
     config_file = next((path for path in candidates if path.is_file()), None)
