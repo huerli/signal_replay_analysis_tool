@@ -18,3 +18,18 @@ cache.json
 .vscode/
 .DS_Store
 Thumbs.db
+
+# 运行生成的接口缓存和根目录分析结果
+/.signal_api/
+/output/
+/anomalies.csv
+/code_map_cache.json
+/frame_state_maps.csv
+/frame_times.csv
+/mapping_report.json
+/route_element_index.csv
+/route_events.csv
+/signal_events.csv
+/summary.json
+/switch_events.csv
+/track_events.csv

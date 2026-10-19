@@ -294,5 +294,79 @@ class SignalRouteLifecycleTest(unittest.TestCase):
         self.assertEqual(end, moment(8))
 
 
+    def test_converging_paths_remain_available_for_occupancy_scoring(self):
+        m = signal_route_extractor
+        topo = m.StationTopology.__new__(m.StationTopology)
+        topo.signal_name_by_code = {"S": "S", "E": "E"}
+        topo.signal_direction_by_code = {"S": 1, "E": 1}
+        topo.signal_function_type_by_name = {"S": 2, "E": 2}
+        topo.nodes_by_signal_code = {"S": ["A"]}
+        topo.signal_codes_by_node = {"A": ["S"], "F": ["E"]}
+        topo.signal_role_by_node = {("S", "A"): "up", ("E", "F"): "up"}
+        topo.switch_name_by_code = {}
+        topo.bumper_by_track_code = {}
+        topo.bumper_name_by_track_code = {}
+        topo.edges = [m.Edge(code, a, b, code) for code, a, b in (
+            ("left1", "A", "B"), ("right1", "A", "C"),
+            ("left2", "B", "D"), ("right2", "C", "D"), ("common", "D", "F"),
+        )]
+        topo.adj = {}
+        for i, edge in enumerate(topo.edges):
+            for node in (edge.a, edge.b):
+                topo.adj.setdefault(node, []).append(i)
+        candidates = topo.candidates("S", {}, 20, 100)
+        paths = {tuple(c.track_names) for c in candidates if c.end_signal_codes == ["E"]}
+        self.assertIn(("left1", "left2", "common"), paths)
+        self.assertIn(("right1", "right2", "common"), paths)
+
+    def test_branching_search_reaches_terminal_before_budget_is_exhausted(self):
+        m = signal_route_extractor
+        topo = m.StationTopology.__new__(m.StationTopology)
+        topo.signal_name_by_code = {"S": "S", "E": "E"}
+        topo.signal_direction_by_code = {"S": 1, "E": 1}
+        topo.signal_function_type_by_name = {"S": 2, "E": 2}
+        topo.nodes_by_signal_code = {"S": ["N0"]}
+        topo.signal_codes_by_node = {"N0": ["S"], "N10": ["E"]}
+        topo.signal_role_by_node = {("S", "N0"): "up", ("E", "N10"): "up"}
+        topo.switch_name_by_code = {}
+        topo.bumper_by_track_code = {}
+        topo.bumper_name_by_track_code = {}
+        topo.edges, topo.adj = [], {}
+        for i in range(10):
+            for side in ("L", "R"):
+                for a, b in ((f"N{i}", f"{side}{i}"), (f"{side}{i}", f"N{i + 1}")):
+                    index = len(topo.edges)
+                    topo.edges.append(m.Edge(f"e{index}", a, b, f"T{index}"))
+                    for node in (a, b):
+                        topo.adj.setdefault(node, []).append(index)
+        candidates = topo.candidates("S", {}, 128, 500)
+        endpoints = [c for c in candidates if c.end_signal_codes == ["E"]]
+        self.assertGreater(len(endpoints), 1)
+        self.assertLessEqual(len(candidates), 500)
+        self.assertTrue(all(len(c.track_codes) == 20 for c in endpoints))
+
+    def test_equal_time_occupancy_has_no_artificial_name_order(self):
+        m = signal_route_extractor
+        station = "123456701"
+        candidate = m.Candidate("s", "e", [], [], [], [], [],
+                                ["B", "A", "C"], [station + str(i) for i in range(3)], [], {}, False)
+        events = [(station, name) for name in ("A", "B", "C")]
+        matched, relevant, direction = m.match_candidate(candidate, events, [moment(5)] * 3)
+        self.assertEqual((matched, relevant, direction),
+                         (3, [(station, name) for name in ("B", "A", "C")], "正向"))
+        # A genuinely later B must not be moved ahead of an earlier A.
+        self.assertEqual(m.match_candidate(candidate, events, [moment(4), moment(5), moment(6)])[0], 2)
+
+    def test_equal_time_matching_preserves_reverse_direction(self):
+        m = signal_route_extractor
+        station = "123456701"
+        candidate = m.Candidate("s", "e", [], [], [], [], [],
+                                ["A", "B", "C"], [station + str(i) for i in range(3)], [], {}, False)
+        events = [(station, name) for name in ("C", "A", "B")]
+        matched, relevant, direction = m.match_candidate(candidate, events, [moment(3), moment(4), moment(4)])
+        self.assertEqual((matched, direction), (3, "反向"))
+        self.assertEqual(relevant, [(station, name) for name in ("C", "B", "A")])
+
+
 if __name__ == "__main__":
     unittest.main()

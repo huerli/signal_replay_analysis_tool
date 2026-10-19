@@ -1290,13 +1290,13 @@ class StationTopology:
                 return [self.signal_name_by_code.get(code, code) for code in codes], codes
 
             queue = deque([(start, [], {start}, {})])
-            best_state_depth: dict[tuple[str, tuple[tuple[str, int], ...]], int] = {
-                (start, ()): 0
-            }
             expansion_count = 0
             expansion_limit = max(1000, max_candidates * 10)
             while queue and len(result) < max_candidates and expansion_count < expansion_limit:
-                node, path, visited_nodes, path_requirements = queue.popleft()
+                # Finish a bounded path before exploring its siblings. Breadth-first
+                # enumeration can exhaust the budget on shallow converging branches
+                # before any path reaches a terminal signal.
+                node, path, visited_nodes, path_requirements = queue.pop()
                 expansion_count += 1
                 endpoint_codes = [
                     code for code in self.signal_codes_by_node.get(node, [])
@@ -1439,7 +1439,7 @@ class StationTopology:
                             or any(code not in switch_states_by_code for e in edges for code in e.requirements),
                             end_reason,
                         ))
-                for edge_index, other in next_edges:
+                for edge_index, other in reversed(next_edges):
                     edge = self.edges[edge_index]
                     next_requirements = dict(path_requirements)
                     conflict = False
@@ -1451,10 +1451,9 @@ class StationTopology:
                     if conflict:
                         continue
                     next_path = path + [edge_index]
-                    state_key = (other, tuple(sorted(next_requirements.items())))
-                    if best_state_depth.get(state_key, max_depth + 1) <= len(next_path):
-                        continue
-                    best_state_depth[state_key] = len(next_path)
+                    # Distinct paths may converge with identical switch requirements.
+                    # Preserve their evidence paths; visited_nodes prevents cycles and
+                    # the existing depth/candidate/expansion limits bound the search.
                     queue.append((other, next_path, visited_nodes | {other}, next_requirements))
         return result
 
@@ -1510,21 +1509,36 @@ def lcs_match_indices(left: list[str], right: list[str]) -> list[int]:
     return indexes
 
 
-def match_candidate(candidate: Candidate, occupied: list[tuple[str, str]]) -> tuple[int, list[tuple[str, str]], str]:
+def match_candidate(
+    candidate: Candidate, occupied: list[tuple[str, str]],
+    timestamps: list[datetime] | None = None,
+) -> tuple[int, list[tuple[str, str]], str]:
+    """Match chronology while treating events from one snapshot as unordered."""
+    if timestamps is not None and len(timestamps) != len(occupied):
+        raise ValueError("占用时刻数量与占用记录数量不一致")
     path = list(dict.fromkeys(
         f"{code[:9]}|{name}" for code, name in zip(candidate.track_codes, candidate.track_names)
     ))
     path_set = set(path)
-    relevant = [(station, name) for station, name in occupied if f"{station}|{name}" in path_set]
-    relevant_keys = [f"{station}|{name}" for station, name in relevant]
-    forward_indexes = lcs_match_indices(path, relevant_keys)
-    reverse_indexes = lcs_match_indices(list(reversed(path)), relevant_keys)
-    if len(forward_indexes) >= len(reverse_indexes):
-        direction, indexes = "正向", forward_indexes
-    else:
-        direction, indexes = "反向", reverse_indexes
-    matched_relevant = [relevant[index] for index in indexes]
-    return len(indexes), matched_relevant, direction
+    relevant_indexes = [index for index, (station, name) in enumerate(occupied)
+                        if f"{station}|{name}" in path_set]
+
+    def match(ordered_path: list[str]) -> list[tuple[str, str]]:
+        indexes = relevant_indexes
+        if timestamps is not None:
+            ranks = {key: rank for rank, key in enumerate(ordered_path)}
+            indexes = sorted(indexes, key=lambda index: (
+                timestamps[index], ranks[f"{occupied[index][0]}|{occupied[index][1]}"]
+            ))
+        relevant = [occupied[index] for index in indexes]
+        keys = [f"{station}|{name}" for station, name in relevant]
+        return [relevant[index] for index in lcs_match_indices(ordered_path, keys)]
+
+    forward = match(path)
+    reverse = match(list(reversed(path)))
+    if len(forward) >= len(reverse):
+        return len(forward), forward, "正向"
+    return len(reverse), reverse, "反向"
 
 
 def state_bound_candidate_occupancy(
@@ -1795,6 +1809,7 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                                   "object_name": name, "detail": "码位名称在 .map 对应对象中不存在"})
 
     previous: dict[str, tuple[list[int], list[int], list[int]]] = {}
+    previous_raw_signals: dict[str, list[int]] = {}
     signal_events: list[dict[str, Any]] = []
     switch_events: list[dict[str, Any]] = []
     track_events: list[dict[str, Any]] = []
@@ -1914,7 +1929,15 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                     prior = old_values[index] if old_values is not None else None
                     # Persist every device's first state so full-station replay can
                     # render equipment that never changes during the log window.
-                    if not should_emit_device_state(prior, value):
+                    raw_prior = None
+                    raw_value = None
+                    if kind == "signal":
+                        old_raw = previous_raw_signals.get(station)
+                        raw_prior = old_raw[index] if old_raw is not None else None
+                        raw_value = raw_aa[index]
+                    if not should_emit_device_state(prior, value) and not (
+                        kind == "signal" and should_emit_device_state(raw_prior, raw_value)
+                    ):
                         continue
                     event = {
                         "time": iso(timestamp), "station_code": station, "station_name": topo.station_name,
@@ -1929,10 +1952,13 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                         "new_value": value, "old_state": "初始" if prior is None else labels.get(prior, f"未知({prior})"),
                         "new_state": labels.get(value, f"未知({value})"),
                     }
+                    if kind == "signal":
+                        event["raw_old_value"] = "" if raw_prior is None else raw_prior
+                        event["raw_new_value"] = raw_value
                     target.append(event)
                     key = (station, name)
                     if kind == "signal":
-                        if prior in SIGNAL_LABEL and value in SIGNAL_LABEL:
+                        if prior != value and prior in SIGNAL_LABEL and value in SIGNAL_LABEL:
                             history = signal_toggle_history[key]
                             history.append((timestamp, value))
                             while history and (
@@ -1998,6 +2024,7 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                             anomalies.append({"time": iso(timestamp), "station_code": station, "category": "未知轨道值",
                                               "object_name": name, "detail": str(value)})
             previous[station] = current
+            previous_raw_signals[station] = list(raw_aa)
 
     for (station, name), attempt in pending_signal.items():
         duration = (last_time[station] - attempt["open"]).total_seconds()
@@ -2144,16 +2171,21 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
             matched, relevant, direction = match_candidate(
                 candidate,
                 [(event_station, name) for _, event_station, name in available_occurrences],
+                [time for time, _, _ in available_occurrences],
             )
             evidence_occurrences: list[tuple[datetime, str, str]] = []
-            occurrence_index = 0
+            occurrences_by_key: dict[tuple[str, str], deque] = defaultdict(deque)
+            for occurrence in available_occurrences:
+                occurrences_by_key[occurrence[1:]].append(occurrence)
+            evidence_time = None
             for evidence_key in relevant:
-                while occurrence_index < len(available_occurrences):
-                    occurrence = available_occurrences[occurrence_index]
-                    occurrence_index += 1
-                    if occurrence[1:] == evidence_key:
-                        evidence_occurrences.append(occurrence)
-                        break
+                available = occurrences_by_key[evidence_key]
+                while available and evidence_time is not None and available[0][0] < evidence_time:
+                    available.popleft()
+                if available:
+                    occurrence = available.popleft()
+                    evidence_occurrences.append(occurrence)
+                    evidence_time = occurrence[0]
             scored.append((
                 matched, -len(candidate.track_names), candidate, relevant, direction,
                 evidence_occurrences, state_backed, state_start, state_end,
@@ -2573,24 +2605,26 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                     if occ is not None:
                         end_candidates.append(occ)
                     continue
-                # 外方走行区段:取进路建立(full_time)后占用/锁闭(1/2)之后首次出清(0)的时刻。
-                # 必须限定在 full_time 之后,否则会取到进路开放之前的历史占用出清时刻,
-                # 得到早于进路开始的错误结束时间。
+                # Continue the cycle already active at signal opening; its last
+                # occupied/locked transition may precede full_time.
                 state_changes = track_state_changes.get((path_station, path_name), [])
-                release_time = None
-                for idx, (t, s) in enumerate(state_changes):
-                    if t < full_time:
-                        continue
-                    if s in (1, 2):
-                        for nt, ns in state_changes[idx + 1:]:
-                            if ns == 0:
-                                release_time = nt
-                                break
-                        break
-                if release_time is None:
+                active_index = next(
+                    (idx for idx in range(len(state_changes) - 1, -1, -1)
+                     if state_changes[idx][0] <= full_time), None,
+                )
+                if active_index is None or state_changes[active_index][1] not in (1, 2):
+                    active_index = next(
+                        (idx for idx, (t, value) in enumerate(state_changes)
+                         if t >= full_time and value in (1, 2)), None,
+                    )
+                section_clear_time = next(
+                    (t for t, value in state_changes[active_index + 1:]
+                     if t >= full_time and value == 0), None,
+                ) if active_index is not None else None
+                if section_clear_time is None:
                     end_candidates = None
                     break
-                end_candidates.append(release_time)
+                end_candidates.append(section_clear_time)
             if end_candidates:
                 completed_time = max(end_candidates)
                 if end_time is None or completed_time > end_time:
@@ -3017,7 +3051,8 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
 
     event_fields = ["time", "station_code", "station_name", "source_kind", "object_name", "object_code", "index",
                     "old_value", "new_value", "old_state", "new_state"]
-    write_csv(output_dir / "signal_events.csv", signal_events, event_fields)
+    write_csv(output_dir / "signal_events.csv", signal_events,
+              event_fields[:-4] + ["raw_old_value", "raw_new_value"] + event_fields[-4:])
     write_csv(output_dir / "switch_events.csv", switch_events, event_fields)
     write_csv(output_dir / "track_events.csv", track_events, event_fields)
     write_csv(output_dir / "frame_times.csv", frame_rows,
@@ -3067,8 +3102,6 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
         "filtered_logs": filtered_log_counts,
         "station_prefix": station_prefix, "code_map_source": code_map_source, "stations": {},
         "definitions": {
-            "signal": TDCS_SIGNAL_LABEL,
-            "signal_normalized": SIGNAL_LABEL,
             "log_compatibility": "支持 replayYDSignal 十六进制帧及 signal-forward-server TDCS update cache 完整状态快照，可混合按时间拼接",
             "tdcs_signal_normalization": "原始值1=红灯/关闭、2=绿灯/开放、3=白灯/开放、4=蓝灯/关闭；归一化状态为1/4→关闭4、2/3→开放3",
             "route_kind": "实际走行进路=候选路径获得后续轨道占用序列支持；候选进路=只有开放信号与拓扑/道岔条件支持",

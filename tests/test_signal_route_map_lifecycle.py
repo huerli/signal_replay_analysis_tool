@@ -1,6 +1,8 @@
 import csv
 import importlib.util
 import json
+import sqlite3
+import struct
 import sys
 import tempfile
 import unittest
@@ -20,6 +22,57 @@ SPEC.loader.exec_module(signal_route_map)
 
 
 class SignalRouteMapLifecycleTest(unittest.TestCase):
+    def test_snapshot_name_resolution_caches_missing_names_and_keeps_yards_separate(self):
+        class CountingFeatures(dict):
+            scans = 0
+
+            def items(self):
+                self.scans += 1
+                return super().items()
+
+        panel = signal_route_map.RouteMapPanel.__new__(signal_route_map.RouteMapPanel)
+        signal_a = signal_route_map.MapFeature("信号机", "0923021010300001", "D1", [])
+        signal_b = signal_route_map.MapFeature("信号机", "0923021040300001", "D1", [])
+        switch = signal_route_map.MapFeature("道岔", "0923021010200001", "D1", [])
+        panel.feature_by_code = CountingFeatures({
+            feature.code: feature for feature in (signal_a, signal_b, switch)
+        })
+        values = {"092302101|D1": 1, "092302104|D1": 2, "missing": 4}
+        expected = {signal_a.code: 1, signal_b.code: 2, "missing": 4}
+
+        for _ in range(100):
+            self.assertEqual(panel._snapshot_states_by_code("0923021", values, "信号机"), expected)
+        self.assertEqual(panel.feature_by_code.scans, 3)
+        self.assertEqual(panel._snapshot_states_by_code(
+            "0923021", {"092302101|D1": 3}, "道岔"
+        ), {switch.code: 3})
+        self.assertEqual(panel._snapshot_states_by_code(
+            "0923021", {"D1": 2}, "信号机"
+        ), {signal_a.code: 2, signal_b.code: 2})
+
+        # Replacing a loaded station map must invalidate negative cache entries.
+        newly_mapped = signal_route_map.MapFeature("信号机", "0923021010300002", "missing", [])
+        panel.feature_by_code = {newly_mapped.code: newly_mapped}
+        self.assertEqual(panel._snapshot_states_by_code(
+            "0923021", {"missing": 4}, "信号机"
+        ), {newly_mapped.code: 4})
+
+    def test_preparing_missing_snapshots_requires_no_panel_and_clears_applied_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            prepared = signal_route_map.prepare_frame_state_maps(Path(directory) / "missing.csv", {})
+        self.assertEqual(prepared, ({}, set()))
+        panel = signal_route_map.RouteMapPanel.__new__(signal_route_map.RouteMapPanel)
+        panel.frame_state_maps_by_station = {"old": {}}
+        panel.no_white_band_station_codes = {"old"}
+        panel.station_raw_signal_times_cache = {"old": ["time"]}
+        updates = []
+        panel._update_station_signal_play_button = lambda: updates.append(True)
+        panel.apply_frame_state_maps(prepared)
+        self.assertEqual(panel.frame_state_maps_by_station, {})
+        self.assertEqual(panel.no_white_band_station_codes, set())
+        self.assertEqual(panel.station_raw_signal_times_cache, {})
+        self.assertEqual(updates, [True])
+
     def test_feature_focus_keeps_surrounding_station_context(self):
         target = signal_route_map.feature_focus_rect(
             signal_route_map.QRectF(0, 0, 1000, 500),
@@ -94,6 +147,83 @@ class SignalRouteMapLifecycleTest(unittest.TestCase):
             max((x * x + y * y) ** 0.5 for x, y in normal),
             signal_route_map.SWITCH_INDICATOR_LENGTH,
         )
+
+    def test_station_loader_preserves_native_switch_legs_survey_status_and_categories(self):
+        point = struct.pack("<BIdd", 1, 1, 10.0, 20.0)
+        line = struct.pack("<BII4d", 1, 2, 2, 10.0, 20.0, 40.0, 35.0)
+        station = "092302101"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "station.map"
+            with sqlite3.connect(path) as conn:
+                conn.execute("CREATE TABLE t_station(code TEXT,name TEXT,yard_code TEXT)")
+                conn.execute("INSERT INTO t_station VALUES(?,?,?)", (station, "测试站", "00"))
+                for kind in ("track", "track_circuit", "signal", "switch", "insulation"):
+                    conn.execute(f"CREATE TABLE t_{kind}_graph(code TEXT,geom BLOB,angle REAL)")
+                    conn.execute(f"CREATE TABLE t_{kind}_comm("
+                                 "code TEXT,name TEXT,stcode TEXT,direction INT,posi_side INT,"
+                                 "function_type INT,install_type INT,attach INT,category INT)")
+                conn.execute("CREATE TABLE t_track_geom(code TEXT)")
+                conn.execute("CREATE TABLE t_switch_loc("
+                             "id INT,s_code TEXT,location TEXT,geom BLOB,stcode TEXT)")
+                conn.execute("CREATE TABLE t_label_graph("
+                             "name TEXT,stcode TEXT,category INT,lblcode TEXT,code TEXT,angle REAL,geom BLOB)")
+                for code in ("surveyed", "unsurveyed"):
+                    conn.execute("INSERT INTO t_track_graph VALUES(?,?,0)", (code, line))
+                    conn.execute("INSERT INTO t_track_comm(code,name,stcode) VALUES(?,?,?)",
+                                 (code, code, station))
+                conn.execute("INSERT INTO t_track_geom VALUES('surveyed')")
+                conn.execute("INSERT INTO t_switch_loc VALUES(?,?,?,?,?)",
+                             (7, "switch", "3", line, station))
+                conn.execute("INSERT INTO t_switch_loc VALUES(?,?,?,?,?)",
+                             (8, "other-switch", "2", line, "999999901"))
+                conn.execute("INSERT INTO t_insulation_graph VALUES(?,?,0)", ("joint", point))
+                conn.execute("INSERT INTO t_insulation_comm(code,name,stcode,category) VALUES(?,?,?,?)",
+                             ("joint", "绝缘", station, 2))
+                conn.execute("INSERT INTO t_label_graph VALUES(?,?,?,?,?,?,?)",
+                             ("hidden", station, 2, "switch", "label", 0, point))
+            name, features = signal_route_map.load_station_features(str(path), station)
+        self.assertEqual(name, "测试站")
+        self.assertEqual({f.code: f.is_surveying for f in features["轨道"]},
+                         {"surveyed": True, "unsurveyed": False})
+        self.assertEqual(len(features["道岔股道"]), 1)
+        leg = features["道岔股道"][0]
+        self.assertEqual((leg.code, leg.source_code, leg.location), ("7", "switch", "3"))
+        self.assertEqual(leg.parts, [[(10.0, -20.0), (40.0, -35.0)]])
+        self.assertEqual(features["绝缘节"][0].category, 2)
+        self.assertEqual(features["标签"], [])
+
+    def test_native_switch_rendering_selects_actual_common_and_active_legs(self):
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication([])
+        panel = signal_route_map.RouteMapPanel.__new__(signal_route_map.RouteMapPanel)
+        panel.scene = signal_route_map.QGraphicsScene()
+        panel.station_signal_frame_time = ""
+        panel.current_frame_time = ""
+        switch = signal_route_map.MapFeature("道岔", "switch", "1", [[(100.0, 200.0)]])
+        legs = [
+            signal_route_map.MapFeature("道岔股道", str(index), "", [points],
+                                        source_code="switch", location=str(index))
+            for index, points in (
+                (1, [(100.0, 200.0), (70.0, 200.0)]),
+                (2, [(100.0, 200.0), (140.0, 200.0)]),
+                (3, [(100.0, 200.0), (140.0, 235.0)]),
+            )
+        ]
+        panel.switch_paths_by_code = {"switch": legs}
+        for state, expected_color, expected_bottom in (
+            (2, "#99ff33", 200.0), (3, "#ffa500", 235.0), (4, "#000000", 235.0),
+        ):
+            with self.subTest(state=state):
+                item = panel._add_switch_position(switch, state, "test")
+                self.assertEqual(item.data(4), "map_geometry")
+                self.assertEqual(item.pen().color().name(), expected_color)
+                self.assertEqual(item.pos(), signal_route_map.QPointF(0, 0))
+                self.assertEqual(item.scale(), 1.0)
+                self.assertFalse(item.flags() & signal_route_map.QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+                self.assertEqual(item.path().boundingRect(),
+                                 signal_route_map.QRectF(70, 200, 70, expected_bottom - 200))
+        panel.scene.clear()
+        app.processEvents()
 
     def test_frame_snapshots_merge_yards_and_carry_other_yards_forward(self):
         panel = signal_route_map.RouteMapPanel.__new__(signal_route_map.RouteMapPanel)
@@ -188,6 +318,15 @@ class SignalRouteMapLifecycleTest(unittest.TestCase):
     def test_detail_label_visibility_uses_configured_threshold(self):
         self.assertFalse(signal_route_map.detail_labels_visible(899, 900))
         self.assertTrue(signal_route_map.detail_labels_visible(900, 900))
+
+    def test_signal_icons_grow_slower_than_map_and_stop_before_obscuring_tracks(self):
+        scale = signal_route_map.signal_icon_scale
+        self.assertAlmostEqual(scale(100), 0.12)
+        self.assertAlmostEqual(scale(400), 0.24)
+        self.assertLess(scale(400) / scale(100), 4)
+        self.assertAlmostEqual(scale(1111), 0.30)
+        self.assertEqual(scale(10000), scale(1111))
+        self.assertLessEqual(36 * scale(1111), 11)  # Lamp diameter in screen pixels.
 
     def test_switch_indicator_shrinks_in_whole_station_view(self):
         self.assertEqual(
@@ -323,138 +462,83 @@ class SignalRouteMapLifecycleTest(unittest.TestCase):
             ("0923021010300002", 4),
         ])
 
-    def test_full_station_replay_uses_raw_signal_aspect_colors(self):
-        colors = {
-            value: signal_route_map.RouteMapPanel._signal_colors(value, raw_aspect=True)[0]
-            for value in (1, 2, 3, 4)
-        }
-
-        self.assertEqual(colors, {
-            1: "#e03131",
-            2: "#20c760",
-            3: "#f7f8fa",
-            4: "#063cff",
-        })
-
-    def test_normalized_signal_state_does_not_guess_a_lamp_color(self):
-        expected = ("#59616a", "#8a929c")
-
-        self.assertEqual(signal_route_map.RouteMapPanel._signal_colors(3), expected)
-        self.assertEqual(signal_route_map.RouteMapPanel._signal_colors(4), expected)
-
-    def test_signal_geometry_uses_map_angle_and_installation_side(self):
-        left_side = signal_route_map.MapFeature(
-            "信号机", "signal-left", "D1", [[(0.0, 0.0)]],
-            angle=0.0, direction=1, posi_side=1, function_type=5,
+    def test_full_station_replay_uses_reference_raw_aspect_colors(self):
+        shunting = signal_route_map.MapFeature(
+            "信号机", "D1", "D1", [], function_type=5,
         )
-        right_side = signal_route_map.MapFeature(
-            "信号机", "signal-right", "D2", [[(0.0, 0.0)]],
-            angle=0.0, direction=1, posi_side=2, function_type=2,
-        )
+        for value, expected in {
+            1: "#ff0000", 2: "#99ff33", 3: "#ffffff", 4: "#0000ff",
+        }.items():
+            with self.subTest(value=value):
+                self.assertEqual(
+                    signal_route_map.RouteMapPanel._signal_colors(
+                        value, raw_aspect=True, feature=shunting,
+                    ), (expected, expected),
+                )
 
-        self.assertEqual(
-            signal_route_map.RouteMapPanel._signal_head_offset(left_side),
-            (12.0, 6.0),
-        )
-        self.assertEqual(
-            signal_route_map.RouteMapPanel._signal_head_offset(right_side),
-            (12.0, -6.0),
-        )
-
-    def test_single_signal_installation_side_rotates_with_map_angle(self):
-        right_facing = signal_route_map.MapFeature(
-            "信号机", "right-facing", "D1", [[(0.0, 0.0)]],
-            angle=-90.0, direction=1, posi_side=1, function_type=5,
-        )
-        left_facing = signal_route_map.MapFeature(
-            "信号机", "left-facing", "D2", [[(10.0, 0.0)]],
-            angle=90.0, direction=2, posi_side=1, function_type=5,
-        )
-
-        right_x, right_y = signal_route_map.RouteMapPanel._signal_head_offset(right_facing)
-        left_x, left_y = signal_route_map.RouteMapPanel._signal_head_offset(left_facing)
-
-        self.assertGreater(right_x, 0.0)
-        self.assertLess(right_y, 0.0)
-        self.assertLess(left_x, 0.0)
-        self.assertGreater(left_y, 0.0)
-
-    def test_single_signal_does_not_receive_a_shared_mast_vector(self):
-        signal = signal_route_map.MapFeature(
-            "信号机", "single", "D1", [[(0.0, 0.0)]],
-            angle=-90.0, direction=1, posi_side=1, function_type=5,
-        )
-
-        vectors = signal_route_map.RouteMapPanel._signal_group_mast_vectors([signal])
-
-        self.assertNotIn(signal.code, vectors)
-
-    def test_boundary_signal_uses_map_angle_without_extra_rotation(self):
-        boundary_signal = signal_route_map.MapFeature(
-            "信号机", "boundary", "X", [[(0.0, 0.0)]],
-            angle=-90.0, direction=3, posi_side=2, function_type=1,
-        )
-
-        vx, vy = signal_route_map.RouteMapPanel._signal_vector(boundary_signal)
-
-        self.assertAlmostEqual(vx, 0.0)
-        self.assertAlmostEqual(vy, -1.0)
-
-    def test_known_bad_map_signal_keeps_its_explicit_direction_correction(self):
-        corrected_signal = signal_route_map.MapFeature(
-            "信号机", "0923483080300001", "D24", [[(0.0, 0.0)]],
-            angle=90.0, direction=2, posi_side=2, function_type=5,
-        )
-
-        vx, vy = signal_route_map.RouteMapPanel._signal_vector(corrected_signal)
-
-        self.assertAlmostEqual(vx, 0.0)
-        self.assertAlmostEqual(vy, -1.0)
-
-    def test_opposing_signal_pairs_keep_heads_on_the_map_installation_side(self):
-        upper_pair = (
-            signal_route_map.MapFeature(
-                "信号机", "XBA", "XBA", [[(0.0, 0.0)]],
-                angle=-90.0, direction=3, posi_side=1, function_type=1,
-            ),
-            signal_route_map.MapFeature(
-                "信号机", "SZA", "SZA", [[(0.0, 0.0)]],
-                angle=90.0, direction=2, posi_side=2, function_type=2,
-            ),
-        )
-        lower_pair = (
-            signal_route_map.MapFeature(
-                "信号机", "XBB", "XBB", [[(0.0, 100.0)]],
-                angle=-90.0, direction=3, posi_side=2, function_type=1,
-            ),
-            signal_route_map.MapFeature(
-                "信号机", "SZB", "SZB", [[(0.0, 100.0)]],
-                angle=90.0, direction=2, posi_side=1, function_type=2,
-            ),
-        )
-
-        vectors = signal_route_map.RouteMapPanel._signal_group_mast_vectors(
-            [*upper_pair, *lower_pair]
-        )
-        upper_offsets = [
-            signal_route_map.RouteMapPanel._signal_head_offset(
-                feature, mast_vector=vectors[feature.code]
+    def test_blue_aspect_respects_signal_function_and_attachment(self):
+        for function_type, attach, expected in (
+            (5, 0, "#0000ff"), (5, 1, "#ff0000"), (2, 0, "#ff0000"),
+        ):
+            feature = signal_route_map.MapFeature(
+                "信号机", "signal", "", [], function_type=function_type, attach=attach,
             )
-            for feature in upper_pair
-        ]
-        lower_offsets = [
-            signal_route_map.RouteMapPanel._signal_head_offset(
-                feature, mast_vector=vectors[feature.code]
-            )
-            for feature in lower_pair
-        ]
+            with self.subTest(function_type=function_type, attach=attach):
+                self.assertEqual(signal_route_map.RouteMapPanel._signal_colors(
+                    4, raw_aspect=True, feature=feature,
+                ), (expected, expected))
 
-        self.assertTrue(all(y < 0 for _, y in upper_offsets))
-        self.assertLess(upper_offsets[0][0], 0)
-        self.assertGreater(upper_offsets[1][0], 0)
-        self.assertTrue(all(y > 0 for _, y in lower_offsets))
-        self.assertGreater(lower_offsets[0][0], 0)
-        self.assertLess(lower_offsets[1][0], 0)
+    def test_unknown_and_normalized_states_keep_transparent_lamp_and_base_border(self):
+        for value, raw in ((3, False), (4, False), (0, True), (5, True), (None, True)):
+            with self.subTest(value=value, raw=raw):
+                self.assertEqual(signal_route_map.RouteMapPanel._signal_colors(
+                    value, raw_aspect=raw,
+                ), ("transparent", "#5578b6"))
+
+    def test_signal_canvas_geometry_uses_installation_height_mirror_and_anchor(self):
+        for side, installation, expected in (
+            (1, 0, (44.0, 26.0)), (1, 1, (44.0, 46.0)),
+            (2, 0, (-44.0, 26.0)), (2, 1, (-44.0, 46.0)),
+        ):
+            feature = signal_route_map.MapFeature(
+                "信号机", "signal", "", [[(0.0, 0.0)]],
+                angle=0.0, posi_side=side, install_type=installation,
+            )
+            with self.subTest(side=side, installation=installation):
+                actual = signal_route_map.RouteMapPanel._signal_head_offset(feature)
+                self.assertAlmostEqual(actual[0], expected[0])
+                self.assertAlmostEqual(actual[1], expected[1])
+
+    def test_signal_rotation_matches_clockwise_maplibre_side_offsets(self):
+        for side, angle, expected in (
+            (1, -90.0, (1.0, 0.0)), (1, 0.0, (0.0, 1.0)),
+            (2, -90.0, (-1.0, 0.0)), (2, 0.0, (0.0, -1.0)),
+            (2, 90.0, (1.0, 0.0)),
+        ):
+            feature = signal_route_map.MapFeature(
+                "信号机", "signal", "", [], angle=angle, posi_side=side,
+            )
+            with self.subTest(side=side, angle=angle):
+                actual = signal_route_map.RouteMapPanel._signal_vector(feature)
+                self.assertAlmostEqual(actual[0], expected[0])
+                self.assertAlmostEqual(actual[1], expected[1])
+
+    def test_colocated_signals_keep_independent_orientation_and_ignore_code_corrections(self):
+        # Same coordinates must not create a shared mast or overwrite either angle.
+        cases = (
+            ("XBA", 1, -90.0, 1, (26.0, -44.0)),
+            ("SZA", 2, 90.0, 2, (-26.0, -44.0)),
+            ("0923483080300001", 2, 90.0, 3, (-26.0, -44.0)),
+        )
+        for code, side, angle, direction, expected in cases:
+            feature = signal_route_map.MapFeature(
+                "信号机", code, code, [[(0.0, 0.0)]],
+                angle=angle, direction=direction, posi_side=side,
+            )
+            with self.subTest(code=code):
+                actual = signal_route_map.RouteMapPanel._signal_head_offset(feature)
+                self.assertAlmostEqual(actual[0], expected[0])
+                self.assertAlmostEqual(actual[1], expected[1])
 
     def test_raw_signal_aspect_changes_are_kept_as_replay_nodes(self):
         panel = signal_route_map.RouteMapPanel.__new__(signal_route_map.RouteMapPanel)

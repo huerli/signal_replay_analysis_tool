@@ -21,7 +21,7 @@ try:
     from PySide6.QtCore import QDateTime, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal
     from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontDatabase, QIcon, QStandardItem, QStandardItemModel
     from PySide6.QtWidgets import (
-        QApplication, QCheckBox, QComboBox, QDateTimeEdit, QFileDialog, QFormLayout, QFrame,
+        QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDateTimeEdit, QFileDialog, QFormLayout, QFrame,
         QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
         QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea,
         QSizePolicy, QSpinBox, QSplitter, QStackedWidget, QStyle, QTableView, QTabWidget,
@@ -37,7 +37,7 @@ try:
         analyze, history_signal_time_chunks, history_signal_time_window,
         load_history_signal_endpoints, resolve_map_path,
     )
-    from signal_route_map import RouteMapPanel
+    from signal_route_map import RouteMapPanel, load_station_features, prepare_frame_state_maps
 except ImportError as exc:
     raise SystemExit("找不到分析或地图模块，请将 signal_route_*.py 放在同一目录。") from exc
 
@@ -208,6 +208,7 @@ FIELD_TITLES = {
     "matched_occupancy_count": "占用匹配数", "candidate_count": "候选数",
     "route_kind": "判定", "confidence": "可信度", "notes": "说明",
     "time": "时间", "object_name": "设备名称", "object_code": "地图编码", "index": "码位序号",
+    "raw_old_value": "原始前值", "raw_new_value": "原始后值",
     "old_value": "原值", "new_value": "新值", "old_state": "原状态", "new_state": "新状态",
     "category": "异常类别", "detail": "异常详情",
     "element_type": "要素类型", "element_code": "要素编码", "element_name": "要素名称",
@@ -261,6 +262,9 @@ class CurrentDateTimeEdit(QDateTimeEdit):
         self.reset_action.setToolTip("清除并使用当前时间")
         self.reset_action.triggered.connect(self._set_current_datetime)
         self.editingFinished.connect(self._restore_current_if_empty)
+
+    def wheelEvent(self, event: Any) -> None:
+        event.ignore()
 
     def _set_current_datetime(self) -> None:
         self.setDateTime(QDateTime.currentDateTime())
@@ -434,8 +438,12 @@ class ResultTable(QWidget):
             [field for field in ROUTE_TABLE_FIELDS if field in self.headers]
             if self.name == "进路分析" else list(self.headers)
         )
+        titles = dict(FIELD_TITLES)
+        if self.name == "信号事件":
+            titles.update(old_value="转换前值", new_value="转换后值",
+                          old_state="转换前状态", new_state="转换后状态")
         self.model.setHorizontalHeaderLabels([
-            FIELD_TITLES.get(x, x) for x in self.table_headers
+            titles.get(x, x) for x in self.table_headers
         ])
         self._append_rows(0, min(RESULT_TABLE_PAGE_SIZE, len(selected)))
         self.loaded_count = min(RESULT_TABLE_PAGE_SIZE, len(selected))
@@ -609,6 +617,9 @@ class ElementSearchPanel(QWidget):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.rows: list[dict[str, str]] = []
+        self.pending_csv_path: Path | None = None
+        self.proxy_rows: list[int] = []
+        self.loaded_count = 0
         self.headers = ["route_id", "open_time", "element_type", "element_name", "element_code",
                         "role", "required_state", "evidence_time", "route_kind", "confidence"]
         self.model = QStandardItemModel(self)
@@ -645,11 +656,28 @@ class ElementSearchPanel(QWidget):
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.doubleClicked.connect(self._activate)
         layout.addWidget(self.table, 1)
+        self.load_more_button = QPushButton("加载更多")
+        self.load_more_button.setVisible(False)
+        self.load_more_button.clicked.connect(self.load_more)
+        layout.addWidget(self.load_more_button)
         self.keyword.textChanged.connect(self.apply_filter)
         self.type_filter.currentTextChanged.connect(self.apply_filter)
         self.role_filter.currentTextChanged.connect(self.apply_filter)
 
+    def defer_csv(self, path: Path) -> None:
+        self.pending_csv_path = path
+        self.rows, self.proxy_rows = [], []
+        self.loaded_count = 0
+        self.model.clear()
+        self.count_label.setText("等待打开此页后加载")
+        self.load_more_button.setVisible(False)
+
+    def load_pending_csv(self) -> None:
+        if self.pending_csv_path is not None:
+            self.load_csv(self.pending_csv_path)
+
     def load_csv(self, path: Path) -> None:
+        self.pending_csv_path = None
         self.rows = []
         if path.exists():
             with path.open("r", encoding="utf-8-sig", newline="") as fh:
@@ -673,7 +701,20 @@ class ElementSearchPanel(QWidget):
         self.table.setSortingEnabled(False)
         self.model.clear()
         self.model.setHorizontalHeaderLabels([FIELD_TITLES.get(x, x) for x in self.headers])
-        for source_index in selected:
+        self.proxy_rows = selected
+        self.loaded_count = min(RESULT_TABLE_PAGE_SIZE, len(selected))
+        self._append_rows(0, self.loaded_count)
+        self.table.setSortingEnabled(sorting)
+        self._update_loaded_state()
+        header = self.table.horizontalHeader()
+        for col, field in enumerate(self.headers):
+            header.setSectionResizeMode(
+                col, QHeaderView.ResizeMode.Stretch if field in {"route_id", "element_code"}
+                else QHeaderView.ResizeMode.ResizeToContents
+            )
+
+    def _append_rows(self, start: int, end: int) -> None:
+        for source_index in self.proxy_rows[start:end]:
             row = self.rows[source_index]
             items = []
             for field in self.headers:
@@ -684,16 +725,24 @@ class ElementSearchPanel(QWidget):
                     item.setForeground(QColor("#087f5b"))
                 items.append(item)
             self.model.appendRow(items)
+
+    def _update_loaded_state(self) -> None:
+        remaining = len(self.proxy_rows) - self.loaded_count
+        self.count_label.setText(f"{len(self.proxy_rows):,} 条，已载入 {self.loaded_count:,} 条")
+        self.load_more_button.setVisible(remaining > 0)
+        self.load_more_button.setText(f"加载更多（剩余 {remaining:,} 条）")
+
+    def load_more(self) -> None:
+        end = min(self.loaded_count + RESULT_TABLE_PAGE_SIZE, len(self.proxy_rows))
+        sorting = self.table.isSortingEnabled()
+        self.table.setSortingEnabled(False)
+        self._append_rows(self.loaded_count, end)
+        self.loaded_count = end
         self.table.setSortingEnabled(sorting)
-        self.count_label.setText(f"{len(selected):,} 条")
-        header = self.table.horizontalHeader()
-        for col, field in enumerate(self.headers):
-            header.setSectionResizeMode(
-                col, QHeaderView.ResizeMode.Stretch if field in {"route_id", "element_code"}
-                else QHeaderView.ResizeMode.ResizeToContents
-            )
+        self._update_loaded_state()
 
     def search_feature(self, feature_type: str, code: str, name: str = "") -> None:
+        self.load_pending_csv()
         index = self.type_filter.findText(feature_type)
         self.type_filter.setCurrentIndex(index if index >= 0 else 0)
         self.keyword.setText(code or name)
@@ -710,7 +759,7 @@ class ElementSearchPanel(QWidget):
 
 
 class AnalysisWorker(QThread):
-    succeeded = Signal(dict, str)
+    succeeded = Signal(dict, str, object)
     failed = Signal(str, str)
     stage = Signal(str)
 
@@ -729,7 +778,24 @@ class AnalysisWorker(QThread):
             self.stage.emit(stage_text)
             summary = analyze(self.args)
             self.stage.emit("正在载入分析结果…")
-            self.succeeded.emit(summary, self.output_dir)
+            prepared = {}
+            root = Path(self.output_dir)
+            station_codes = list(summary.get("stations", {}))
+            station_prefix = summary.get("station_prefix") or (station_codes[0][:7] if station_codes else "")
+            map_file = getattr(self.args, "map", "") or summary.get("map", "")
+            if station_prefix and map_file:
+                try:
+                    self.stage.emit("正在后台载入回放状态快照…")
+                    _, features = load_station_features(map_file, station_prefix)
+                    feature_by_code = {
+                        f.code: f for name, group in features.items() if name != "标签" for f in group
+                    }
+                    prepared["frame_state_maps"] = prepare_frame_state_maps(
+                        root / "frame_state_maps.csv", feature_by_code
+                    )
+                except Exception as exc:
+                    prepared["map_error"] = str(exc)
+            self.succeeded.emit(summary, self.output_dir, prepared)
         except Exception as exc:  # 后台线程必须将详细错误带回主线程
             self.failed.emit(str(exc), traceback.format_exc())
 
@@ -973,6 +1039,7 @@ class MainWindow(QMainWindow):
         self.signal_api_group = QGroupBox("信号回放接口")
         api_form = QFormLayout(self.signal_api_group)
         api_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        api_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.signal_api_endpoint = NoWheelComboBox()
         self.signal_api_endpoints = load_history_signal_endpoints()
         for option in self.signal_api_endpoints:
@@ -981,10 +1048,23 @@ class MainWindow(QMainWindow):
         self.signal_api_time = CurrentDateTimeEdit(QDateTime.currentDateTime())
         self.signal_api_time.setDisplayFormat("yyyy-MM-dd HH:mm:ss")
         self.signal_api_time.setCalendarPopup(True)
+        self.signal_api_time.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
         self.signal_api_range_minutes = NoWheelSpinBox()
         self.signal_api_range_minutes.setRange(1, 7 * 24 * 60)
         self.signal_api_range_minutes.setValue(30)
-        self.signal_api_range_minutes.setSuffix(" 分钟")
+        # Hide subcontrols explicitly: Qt's styled NoButtons layout can collapse the editor.
+        self.signal_api_range_minutes.setStyleSheet(
+            "QSpinBox::up-button, QSpinBox::down-button {width: 0; height: 0; border: none;}"
+        )
+        self.signal_api_range_minutes.setToolTip("时间范围（分钟）：在所选时间前后各取此分钟数")
+        self.signal_api_range_minutes.lineEdit().setPlaceholderText("时间范围（分钟）")
+        for field in (self.signal_api_time, self.signal_api_range_minutes):
+            field.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            # The outer spin box supplies padding; avoid padding its nested editor twice.
+            field.lineEdit().setStyleSheet("padding: 0; border: none; background: transparent;")
+        self.signal_api_range_minutes.lineEdit().setStyleSheet(
+            "padding: 0 10px; border: none; background: transparent;"
+        )
         self.signal_api_user = QLineEdit()
         self.signal_api_user.setPlaceholderText("接口需要登录时填写")
         self.signal_api_password = QLineEdit()
@@ -1185,6 +1265,8 @@ class MainWindow(QMainWindow):
         result_table = self.result_tab_indices.get(index)
         if result_table is not None:
             result_table.load_pending_csv()
+        if index == self.element_tab_index:
+            self.element_search.load_pending_csv()
         if index == self.map_tab_index:
             action = self.route_map.fit_route if self.route_map.route_items else self.route_map.fit_station
             QTimer.singleShot(0, action)
@@ -1591,7 +1673,7 @@ class MainWindow(QMainWindow):
         self.stage_label.setText(message)
         self.log_view.append(message)
 
-    def _on_success(self, summary: dict, output_dir: str) -> None:
+    def _on_success(self, summary: dict, output_dir: str, prepared: dict | None = None) -> None:
         self.worker = None
         self.current_output = str(Path(output_dir).resolve())
         self.progress.setRange(0, 1)
@@ -1620,7 +1702,7 @@ class MainWindow(QMainWindow):
         current_table = self.result_tab_indices.get(self.tabs.currentIndex())
         if current_table is not None:
             current_table.load_pending_csv()
-        self.element_search.load_csv(root / "route_element_index.csv")
+        self.element_search.defer_csv(root / "route_element_index.csv")
         station_codes = list(summary.get("stations", {}))
         station_prefix = summary.get("station_prefix") or (station_codes[0][:7] if station_codes else "")
         map_file = self.current_map_file or summary.get("map", "")
@@ -1636,7 +1718,12 @@ class MainWindow(QMainWindow):
                 self.route_map.load_track_events(root / "track_events.csv")
                 self.route_map.load_switch_events(root / "switch_events.csv")
                 self.route_map.load_frame_times(root / "frame_times.csv")
-                self.route_map.load_frame_state_maps(root / "frame_state_maps.csv")
+                if prepared and "map_error" in prepared:
+                    raise ValueError(prepared["map_error"])
+                if prepared and "frame_state_maps" in prepared:
+                    self.route_map.apply_frame_state_maps(prepared["frame_state_maps"])
+                else:
+                    self.route_map.load_frame_state_maps(root / "frame_state_maps.csv")
             except Exception as exc:
                 self.log_view.append(
                     "<span style='color:#b26a00'><b>平面图载入失败：</b>" + html.escape(str(exc)) + "</span>"
