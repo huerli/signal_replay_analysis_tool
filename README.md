@@ -15,6 +15,10 @@
 python "signal_route_gui.py"
 ```
 
+Linux 下使用安装了 PySide6 的 Python 执行
+`python scripts/install_linux_desktop.py`，即可安装带中文名称和应用图标的桌面启动项。
+修改后需退出旧进程并重新启动，任务栏标识才会更新。
+
 命令行提取（详细参数见 `--help`）：
 
 ```bash

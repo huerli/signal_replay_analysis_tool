@@ -2333,6 +2333,8 @@ class RouteMapPanel(QWidget):
             feature = self.feature_by_code.get(code)
             if not feature:
                 continue
+            if not self._track_branch_is_active(code, display_time):
+                continue
             cycle_end = self._device_cycle_end_time(
                 self.track_events_by_code.get(code, []), reference_time, {1, 2}, 0
             )
@@ -2381,6 +2383,8 @@ class RouteMapPanel(QWidget):
                 continue
             feature = self.feature_by_code.get(code)
             if not feature:
+                continue
+            if not self._track_branch_is_active(code, display_time):
                 continue
             state, source = self._track_state_at(code, display_time)
             state = self._displayed_track_state(code, state)

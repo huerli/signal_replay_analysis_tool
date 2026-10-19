@@ -43,6 +43,7 @@ except ImportError as exc:
 
 
 APP_TITLE = "铁路信号进路分析器"
+APP_ID = "teee-signal-route-analyzer"
 ORG_NAME = "TEEE"
 WINDOWS_APP_USER_MODEL_ID = "TEEE.SignalRouteAnalyzer"
 STATION_LOOKUP_API = "http://teeechina.xicp.net:10007/gis/v2/railway/fuzzySearchByName"
@@ -1765,8 +1766,13 @@ class MainWindow(QMainWindow):
 def main() -> int:
     configure_windows_app_identity()
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
-    app = QApplication(sys.argv)
-    app.setApplicationName(APP_TITLE)
+    # X11 WM_CLASS uses a legacy string encoding: keep the identity ASCII.
+    # Preserve the existing settings namespace independently of that identity.
+    if sys.platform.startswith("linux"):
+        QApplication.setDesktopFileName(APP_ID)
+    app = QApplication([APP_ID, *sys.argv[1:]])
+    app.setApplicationName(APP_ID)
+    app.setApplicationDisplayName(APP_TITLE)
     app.setOrganizationName(ORG_NAME)
     app_icon = QIcon(str(application_icon_path()))
     app.setWindowIcon(app_icon)
