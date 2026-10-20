@@ -1713,7 +1713,433 @@ def shunting_route_end_time(
     return max(completed_times)
 
 
+RAW_ANOMALY_LABELS = {
+    "malformed": "报文格式错误",
+    "invalid": "非法报文",
+    "receiverVariant": "接收端扩展副本",
+    "padding": "全量包额外填充",
+    "gap": "完整性编号断档",
+    "fullMismatch": "全量/增量状态不一致",
+    "outOfRange": "变化码位越界",
+}
+
+RAW_DISCARD_LABELS = {
+    "exactDuplicate": "精确重复报文",
+    "receiverVariant": "接收端扩展副本",
+    "malformed": "格式错误报文",
+    "invalid": "非法报文",
+}
+
+
+def raw_anomaly_rows(raw: dict[str, Any]) -> list[dict[str, Any]]:
+    """Convert decoder findings into rows consumed by the GUI anomaly table."""
+    frame_time_by_line = {
+        frame.get("logLine"): frame.get("logTime", "")
+        for frame in raw.get("frames", [])
+    }
+    rows: list[dict[str, Any]] = []
+    for index, issue in enumerate(raw.get("issues", []), 1):
+        issue_type = str(issue.get("type", ""))
+        time_text = str(
+            issue.get("logTime") or frame_time_by_line.get(issue.get("line"), "")
+        )
+        points = issue.get("points")
+        point = issue.get("point")
+        if points:
+            object_name = "码位 " + ",".join(str(value) for value in points)
+        elif point is not None:
+            object_name = f"码位 {point}"
+        elif issue.get("sequence") is not None:
+            object_name = f"完整性编号 {issue['sequence']}"
+        else:
+            object_name = "原始报文"
+        source = ""
+        if issue.get("file"):
+            source = f"（{Path(issue['file']).name} 第{issue.get('sourceLine', '?')}行）"
+        endpoint = ""
+        if issue.get("sourceIp"):
+            endpoint = f" {issue['sourceIp']}:{issue.get('sourcePort', '')}"
+        rows.append({
+            "time": time_text,
+            "station_code": raw.get("station", {}).get("code", ""),
+            "category": RAW_ANOMALY_LABELS.get(issue_type, issue_type or "未知异常"),
+            "object_name": object_name,
+            "source_ip": issue.get("sourceIp", ""),
+            "source_port": issue.get("sourcePort", ""),
+            "detail": (
+                f"{issue.get('message', '')}{endpoint}{source} "
+                f"[异常序号 {index}]"
+            ),
+        })
+    devices = raw.get("devices", [])
+    for frame in raw.get("frames", []):
+        groups = {}
+        for device, state in zip(devices, frame.get("states", [])):
+            if state.get("quality") != "known":
+                groups.setdefault(state.get("reason", "missingBits"), []).append(device.get("name", ""))
+            if state.get("conflict"):
+                groups.setdefault("conflict", []).append(device.get("name", ""))
+        descriptions = {
+            "missingBits": ("状态数据不完整", "缺少完整全量基线或码位，地图按未知状态显示"),
+            "noActiveAspect": ("信号灯位未置位", "灯位码位已读取，但已配置灯位均为0，无法确定灯色，地图按未知状态显示"),
+            "noAspectMapping": ("信号灯位未配置", "未配置受支持的灯位映射，地图按未知状态显示"),
+            "conflict": ("设备状态冲突", "存在多个不同状态同时置位，当前按配置优先级显示，需核对映射及原始报文"),
+        }
+        for reason, names in groups.items():
+            category, detail = descriptions.get(reason, descriptions["missingBits"])
+            conflict_details = []
+            if reason == "conflict":
+                for device, state in zip(devices, frame.get("states", [])):
+                    if not state.get("conflict"):
+                        continue
+                    refs = [
+                        f"{ref['name']}（{'逻辑索引' if ref.get('isLogic') else '码位'} {ref['point']}，"
+                        f"有效值={ref['value']}，{ref.get('label') or '状态' + str(ref.get('code'))}）"
+                        for ref in state.get("activeRefs", [])
+                    ]
+                    if refs:
+                        conflict_details.append(f"{device.get('name', '')}：" + "、".join(refs)
+                                                + f"；当前显示 {state.get('label', '')}")
+            rows.append({
+                "time": frame.get("logTime", ""),
+                "station_code": raw.get("station", {}).get("code", ""),
+                "category": category, "object_name": "、".join(names),
+                "source_ip": frame.get("sourceIp", ""), "source_port": frame.get("sourcePort", ""),
+                "detail": f"本帧有 {len(names)} 个设备{detail}"
+                          + ("；" + "；".join(conflict_details) if conflict_details else ""),
+            })
+    return sorted(rows, key=lambda row: (str(row["time"]), str(row["detail"])))
+
+def raw_discarded_message_rows(raw: dict[str, Any]) -> list[dict[str, Any]]:
+    """Retain the exact hexadecimal payloads that were not used by replay."""
+    rows: list[dict[str, Any]] = []
+    for item in raw.get("discarded", []):
+        source = item.get("file", "")
+        source_line = item.get("sourceLine", "")
+        kept_file = item.get("keptFile", "")
+        kept_line = item.get("keptSourceLine", "")
+        kept_source = (
+            f"{Path(kept_file).name}:{kept_line}"
+            if kept_file and kept_line not in ("", None)
+            else ""
+        )
+        kept_ip = item.get("keptIp", "")
+        if kept_ip:
+            kept_source += f" ({kept_ip}:{item.get('keptPort', '')})"
+        rows.append({
+            "time": item.get("logTime", ""),
+            "station_code": raw.get("station", {}).get("code", ""),
+            "category": RAW_DISCARD_LABELS.get(
+                str(item.get("type", "")), str(item.get("type", ""))
+            ),
+            "source_file": str(source),
+            "source_line": source_line,
+            "source_ip": item.get("sourceIp", ""),
+            "source_port": item.get("sourcePort", ""),
+            "sequence": item.get("sequence", ""),
+            "whole_pack_hex": item.get("wholeHex", ""),
+            "kept_source": kept_source,
+            "kept_whole_pack_hex": item.get("keptWholeHex", ""),
+            "reason": item.get("reason", ""),
+        })
+    return sorted(
+        rows,
+        key=lambda row: (
+            str(row["time"]),
+            str(row["source_file"]),
+            int(row["source_line"] or 0),
+        ),
+    )
+
+
+def _digit_replay_value(
+    map_type: str, related: list[dict[str, Any]], states: dict[int, int]
+) -> int:
+    active = {
+        row["relation_suffix"]
+        for row in related
+        if row.get("qualifier") == ""
+        and states.get(int(row["digit_bit_position"])) == 1
+    }
+    if map_type == "signal":
+        from raw_signal_decode import SIGNAL_SUFFIX_CODES
+        colors = SIGNAL_SUFFIX_CODES
+        colored = active.intersection(colors)
+        codes = {colors[suffix] for suffix in colored}
+        return next(iter(codes)) if len(codes) == 1 else -1
+    if map_type == "switch":
+        positions = active.intersection({"L", "U"})
+        if positions == {"L"}:
+            return 2
+        if positions == {"U"}:
+            return 3
+        return -1
+    if map_type == "track":
+        aspects = active.intersection({"H", "B"})
+        if aspects == {"H"}:
+            return 1
+        if aspects == {"B"}:
+            return 2
+        return -1
+    return -1
+
+
+def export_raw_replay_events(output_dir, frames, devices):
+    """Export initial states and observed transitions from replayed snapshots."""
+    fields = ["time", "station_code", "station_name", "source_kind", "object_name",
+              "object_code", "index", "old_value", "new_value", "old_state", "new_state"]
+    aspect_states = {**RAW_SIGNAL_NORMALIZED_STATE, 5: 3, 6: 3, 7: 3, 8: 4, 9: 3,
+                     10: 3, 11: 3, 12: 3, 13: 3, 14: 4}
+    previous = {}
+    events = {kind: [] for kind in ("signal", "switch", "track")}
+    columns = {"signal": "signal_value_map", "switch": "switch_value_map", "track": "rail_value_map"}
+    labels = {"signal": SIGNAL_LABEL, "switch": SWITCH_LABEL, "track": TRACK_LABEL}
+    for frame in frames:
+        maps = {kind: json.loads(frame.get(column) or "{}") for kind, column in columns.items()}
+        for index, device in enumerate(devices):
+            kind, name, code = device["map_type"], device["map_name"], device["map_code"]
+            if name not in maps[kind]:
+                continue
+            raw_value = maps[kind][name]
+            key = (frame["station_code"], kind, code, name)
+            prior = previous.get(key)
+            previous[key] = raw_value
+            if prior == raw_value:
+                continue
+            value = aspect_states.get(raw_value, 0) if kind == "signal" else raw_value
+            old = aspect_states.get(prior, 0) if kind == "signal" and prior is not None else prior
+            event = {key: frame.get(key, "") for key in ("time", "station_code", "station_name", "source_kind")}
+            event.update(object_name=name, object_code=code, index=index,
+                         old_value="" if old is None else old, new_value=value,
+                         old_state="初始" if old is None else labels[kind].get(old, "未知"),
+                         new_state=labels[kind].get(value, "未知"))
+            if kind == "signal":
+                event.update(raw_old_value="" if prior is None else prior, raw_new_value=raw_value)
+            events[kind].append(event)
+    for kind, rows in events.items():
+        columns_out = fields[:-4] + ["raw_old_value", "raw_new_value"] + fields[-4:] if kind == "signal" else fields
+        write_csv(output_dir / f"{kind}_events.csv", rows, columns_out)
+    write_csv(output_dir / "frame_times.csv", frames, ["time", "station_code", "station_name", "source_kind"])
+    return {f"{kind}_events": len(rows) for kind, rows in events.items()}
+
+
+def _analyze_digit_raw(args: argparse.Namespace) -> dict[str, Any]:
+    """Replay a CL01 search export using a Digit INI and the loaded map."""
+    from map_digit_relation import build_relations, load_map_devices
+    from tyd_digit_parser import (
+        build_result, load_digit, load_messages, packet_change_records,
+        packet_full_bits,
+    )
+
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    digit_path = Path(args.raw_signal_config)
+    raw_logs = getattr(args, "logs", None) or args.log
+    log_paths = (
+        [Path(raw_logs)]
+        if isinstance(raw_logs, (str, Path))
+        else [Path(value) for value in raw_logs]
+    )
+    if not log_paths:
+        raise ValueError("Digit原始模式必须提供日志")
+    if len(log_paths) > 1:
+        raise ValueError("Digit INI 模式当前只支持一份搜索结果或原始日志")
+    points = load_digit(digit_path)
+    packets, invalid = load_messages(log_paths[0])
+    tyd_result = build_result(points, packets, invalid)
+    devices = load_map_devices(args.map, args.station_code[0])
+    relations, _ = build_relations(devices, points)
+    primary_by_device: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for relation in relations:
+        if not relation["is_primary"]:
+            continue
+        key = (
+            relation["map_type"], relation["map_code"], relation["map_name"]
+        )
+        primary_by_device.setdefault(key, []).append(relation)
+
+    states: dict[int, int] = {}
+    frame_rows: list[dict[str, Any]] = []
+    for packet in packets:
+        if getattr(args, "raw_signal_full_only", False) and packet.kind != "full":
+            continue
+        if getattr(args, "raw_signal_full_only", False):
+            states.clear()
+        updates = (
+            list(packet_full_bits(packet)) if packet.kind == "full"
+            else [(position, value) for _, position, value in packet_change_records(packet)]
+        )
+        for position, value in updates:
+            states[position] = value
+        type_maps = {
+            "signal": {},
+            "switch": {},
+            "track": {},
+        }
+        for (map_type, _, name), related in primary_by_device.items():
+            type_maps[map_type][name] = _digit_replay_value(
+                map_type, related, states
+            )
+        packet_rows = {
+            "signal_value_map": json.dumps(type_maps["signal"], ensure_ascii=False),
+            "switch_value_map": json.dumps(type_maps["switch"], ensure_ascii=False),
+            "rail_value_map": json.dumps(type_maps["track"], ensure_ascii=False),
+        }
+        frame_rows.append({
+            "time": packet.log_time,
+            "station_code": args.station_code[0] + "00",
+            "station_name": "太原东",
+            "source_kind": "raw_interop",
+            **packet_rows,
+        })
+
+    write_csv(
+        output_dir / "frame_state_maps.csv",
+        frame_rows,
+        [
+            "time", "station_code", "station_name", "source_kind",
+            "signal_value_map", "switch_value_map", "rail_value_map",
+        ],
+    )
+    write_csv(
+        output_dir / "anomalies.csv",
+        tyd_result["report"]["anomalies"],
+        ["time", "severity", "category", "point", "device_name", "detail"],
+    )
+    write_csv(
+        output_dir / "change_events.csv",
+        tyd_result["events"],
+        [
+            "time", "packet_time", "source_ip", "source_port", "sequence",
+            "line", "record_index", "bit_position", "digit_index", "digit_ad",
+            "device_name", "point_type", "unit", "inverted", "raw_value",
+            "logical_value", "state",
+        ],
+    )
+    for filename in (
+        "route_events.csv", "route_element_index.csv",
+    ):
+        (output_dir / filename).write_text("", encoding="utf-8")
+    event_counts = export_raw_replay_events(output_dir, frame_rows, devices)
+    (output_dir / "raw_signal_decode_report.json").write_text(
+        json.dumps(tyd_result["report"], ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    report = {
+        "generated_at": iso(datetime.now()),
+        "map": str(Path(args.map).resolve()),
+        "station_prefix": args.station_code[0],
+        "raw_signal_summary": {
+            "uniqueFrames": len(packets),
+            "fullFrames": sum(packet.kind == "full" for packet in packets),
+            "changeFrames": sum(packet.kind == "change" for packet in packets),
+            "duplicateRecords": 0,
+            "firstLogTime": packets[0].log_time if packets else "",
+            "lastLogTime": packets[-1].log_time if packets else "",
+            "mappingMode": "Digit file order to packet bit position",
+        },
+        "stations": {
+            args.station_code[0] + "00": {
+                "station_name": "太原东",
+                "first_time": packets[0].log_time if packets else "",
+                "last_time": packets[-1].log_time if packets else "",
+                "frames": len(packets),
+                "source_frames": {"raw_interop": len(packets)},
+                "routes": 0,
+                "actual_routes": 0,
+                "candidate_routes": 0,
+                "unresolved_routes": 0,
+            }
+        },
+        "totals": {
+            "frames": len(frame_rows),
+            **event_counts,
+            "routes": 0,
+            "route_elements": 0,
+            "anomalies": len(tyd_result["report"]["anomalies"]),
+            "duplicate_input_frames": 0,
+        },
+    }
+    (output_dir / "summary.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return report
+
+
 def analyze(args: argparse.Namespace) -> dict[str, Any]:
+    # Direct CL01/TDCS whole_pack_hex replay mode.  Keep this path independent
+    # from PostgreSQL and the legacy route inference pipeline; the map panel can
+    # consume the exported frame_state_maps.csv directly.
+    raw_config = str(getattr(args, "raw_signal_config", "") or "").strip()
+    if raw_config:
+        if Path(raw_config).suffix.lower() == ".ini":
+            return _analyze_digit_raw(args)
+        from raw_signal_decode import build_data, raw_state_map_value
+        raw_logs = getattr(args, "logs", None) or getattr(args, "log", "")
+        raw = build_data(raw_logs, raw_config, full_only=getattr(args, "raw_signal_full_only", False))
+        output_dir = Path(args.output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        station = raw["station"]; prefix = station["code"][:7]
+        rows = []
+        by_kind = {"signal": "signal_value_map", "switch": "switch_value_map", "track": "track_value_map"}
+        for frame in raw["frames"]:
+            maps = {key: {} for key in by_kind.values()}
+            for device, state in zip(raw["devices"], frame["states"]):
+                maps[by_kind[device["kind"]]][device["name"]] = raw_state_map_value(device, state)
+            rows.append({"time": frame["logTime"], "station_code": station["code"],
+                         "station_name": station["name"], "source_kind": "raw_interop",
+                         "signal_value_map": json.dumps(maps["signal_value_map"], ensure_ascii=False),
+                         "switch_value_map": json.dumps(maps["switch_value_map"], ensure_ascii=False),
+                         "rail_value_map": json.dumps(maps["track_value_map"], ensure_ascii=False),
+                         "raw_signal_value_map": json.dumps(maps["signal_value_map"], ensure_ascii=False)})
+        write_csv(output_dir / "frame_state_maps.csv", rows,
+                  ["time", "station_code", "station_name", "source_kind", "signal_value_map",
+                   "switch_value_map", "rail_value_map", "raw_signal_value_map"])
+        write_csv(
+            output_dir / "anomalies.csv",
+            raw_anomaly_rows(raw),
+            [
+                "time", "station_code", "category", "object_name",
+                "source_ip", "source_port", "detail",
+            ],
+        )
+        write_csv(
+            output_dir / "discarded_messages.csv",
+            raw_discarded_message_rows(raw),
+            [
+                "time", "station_code", "category", "source_file", "source_line",
+                "source_ip", "source_port", "sequence", "whole_pack_hex", "kept_source",
+                "kept_whole_pack_hex", "reason",
+            ],
+        )
+        from map_digit_relation import load_map_devices
+        event_counts = export_raw_replay_events(
+            output_dir, rows, load_map_devices(args.map, prefix)
+        )
+        for filename in ("route_events.csv", "route_element_index.csv"):
+            (output_dir / filename).write_text("", encoding="utf-8")
+        write_csv(output_dir / "change_events.csv", raw["change_events"],
+                  ["time", "packet_time", "source_ip", "source_port", "source_file", "source_line",
+                   "sequence", "record_index", "bit_position", "device_name", "raw_value", "state"])
+        compact_raw_report = {
+            key: value for key, value in raw.items() if key != "frames"
+        }
+        compact_raw_report["framesExported"] = len(raw["frames"])
+        (output_dir / "raw_signal_decode_report.json").write_text(
+            json.dumps(compact_raw_report, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        report = dict(raw["summary"])
+        report["stations"] = {station["code"]: {"station_name": station["name"],
+            "first_time": raw["summary"].get("firstLogTime"), "last_time": raw["summary"].get("lastLogTime"),
+            "frames": len(raw["frames"]), "source_frames": {"raw_interop": len(raw["frames"])},
+            "routes": 0, "actual_routes": 0, "candidate_routes": 0, "unresolved_routes": 0}}
+        report.update({"generated_at": iso(datetime.now()), "map": str(Path(args.map).resolve()),
+                       "station_prefix": prefix, "raw_signal_summary": raw["summary"],
+                       "totals": {"frames": len(raw["frames"]), **event_counts, "routes": 0, "route_elements": 0, "anomalies": len(raw["issues"]),
+                                  "duplicate_input_frames": raw["summary"].get("duplicateRecords", 0)}})
+        (output_dir / "summary.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        return report
     signal_api_url = str(getattr(args, "signal_api_url", "") or "").strip()
     # 在线回放会在下方把接口快照转换成临时日志，因此只在本地模式
     # 校验日志路径。这样也不会让界面里残留的失效路径阻止接口请求。
@@ -3148,6 +3574,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--filter-station-logs", action="store_true",
                         help="按7位站码预筛选日志后再分析，筛选文件写入输出目录")
     parser.add_argument("--code-map-json", help="离线码位 JSON；提供后不连接 PostgreSQL")
+    parser.add_argument("--raw-signal-full-only", action="store_true",
+                        help="原始报文回放仅使用全量包，两次全量之间保持上次状态")
+    parser.add_argument("--raw-signal-config",
+                        help="CL01 whole_pack_hex 模式的站场配置 JSON（含 codeMapData）")
     parser.add_argument("--pg-host", default="10.0.1.187")
     parser.add_argument("--pg-port", type=int, default=5432)
     parser.add_argument("--pg-db", default="teee_signal_dc")
@@ -3174,6 +3604,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = build_parser().parse_args()
     try:
+        if args.raw_signal_config and not args.log:
+            raise ValueError("原始报文模式必须提供 --log")
         if not args.signal_api_url and not args.log:
             raise ValueError("请提供 --log，或使用 --signal-api-url 接口模式")
         if bool(args.signal_api_url) != bool(args.signal_api_start_ts and args.signal_api_end_ts):

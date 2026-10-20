@@ -212,6 +212,7 @@ class SignalRouteMapLifecycleTest(unittest.TestCase):
         panel.switch_paths_by_code = {"switch": legs}
         for state, expected_color, expected_bottom in (
             (2, "#99ff33", 200.0), (3, "#ffa500", 235.0), (4, "#000000", 235.0),
+            (-1, "#808080", 200.0),
         ):
             with self.subTest(state=state):
                 item = panel._add_switch_position(switch, state, "test")
@@ -288,6 +289,39 @@ class SignalRouteMapLifecycleTest(unittest.TestCase):
             track_b.code: 2,
         })
         self.assertEqual(panel.no_white_band_station_codes, {"092302104"})
+
+    def test_raw_interop_snapshots_keep_configured_white_track_state(self):
+        feature = signal_route_map.MapFeature(
+            "轨道电路", "1626447031200001", "1DG",
+            [[(0.0, 0.0), (5.0, 0.0)]],
+        )
+        fieldnames = [
+            "time", "station_code", "station_name", "source_kind",
+            "signal_value_map", "switch_value_map", "rail_value_map",
+            "switch_occupy_map",
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "frame_state_maps.csv"
+            with path.open("w", encoding="utf-8", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerow({
+                    "time": "2026-10-20 09:23:02.000",
+                    "station_code": "162644703",
+                    "station_name": "太原机务段（南区）",
+                    "source_kind": "raw_interop",
+                    "signal_value_map": "{}",
+                    "switch_value_map": "{}",
+                    "rail_value_map": json.dumps({"1DG": 2}),
+                    "switch_occupy_map": "{}",
+                })
+            prepared, no_white_band = signal_route_map.prepare_frame_state_maps(
+                path, {feature.code: feature},
+            )
+
+        self.assertEqual(no_white_band, set())
+        frame = prepared["1626447"]["2026-10-20 09:23:02.000"]
+        self.assertEqual(frame["rail_value_map"], {feature.code: 2})
 
     def test_trackpad_pixel_delta_produces_small_continuous_zoom_steps(self):
         zoom_in = signal_route_map.wheel_zoom_factor(6, 120)
@@ -488,12 +522,21 @@ class SignalRouteMapLifecycleTest(unittest.TestCase):
                     4, raw_aspect=True, feature=feature,
                 ), (expected, expected))
 
+    def test_extended_lamp_colors_are_renderable(self):
+        for value in range(5, 15):
+            fill, border = signal_route_map.RouteMapPanel._signal_colors(value, raw_aspect=True)
+            self.assertNotEqual(fill, 'transparent')
+            self.assertEqual(fill, border)
+
     def test_unknown_and_normalized_states_keep_transparent_lamp_and_base_border(self):
-        for value, raw in ((3, False), (4, False), (0, True), (5, True), (None, True)):
+        for value, raw in ((3, False), (4, False), (0, True), (99, True), (None, True)):
             with self.subTest(value=value, raw=raw):
                 self.assertEqual(signal_route_map.RouteMapPanel._signal_colors(
                     value, raw_aspect=raw,
                 ), ("transparent", "#5578b6"))
+        self.assertEqual(signal_route_map.RouteMapPanel._signal_colors(
+            -1, raw_aspect=True,
+        ), ("transparent", "#808080"))
 
     def test_signal_canvas_geometry_uses_installation_height_mirror_and_anchor(self):
         for side, installation, expected in (
@@ -561,6 +604,90 @@ class SignalRouteMapLifecycleTest(unittest.TestCase):
             "2026-08-15 13:00:05.000",
             "2026-08-15 13:00:12.000",
         ])
+
+    def test_raw_replay_nodes_include_track_and_switch_changes(self):
+        panel = signal_route_map.RouteMapPanel.__new__(signal_route_map.RouteMapPanel)
+        panel.signal_events_by_code = {}
+        panel.track_events_by_code = {}
+        panel.switch_events_by_code = {}
+        panel.frame_state_maps_by_station = {
+            "0923021": {
+                "2026-08-15 13:00:01.000": {
+                    "signal_value_map": {"D1": 1},
+                    "switch_value_map": {"1": 2},
+                    "rail_value_map": {"1G": 0},
+                },
+                "2026-08-15 13:00:05.000": {
+                    "signal_value_map": {"D1": 1},
+                    "switch_value_map": {"1": 3},
+                    "rail_value_map": {"1G": 0},
+                },
+                "2026-08-15 13:00:09.000": {
+                    "signal_value_map": {"D1": 1},
+                    "switch_value_map": {"1": 3},
+                    "rail_value_map": {"1G": 1},
+                },
+            }
+        }
+
+        times = panel._station_signal_change_times("0923021")
+
+        self.assertEqual(times, [
+            "2026-08-15 13:00:01.000",
+            "2026-08-15 13:00:05.000",
+            "2026-08-15 13:00:09.000",
+        ])
+
+    def test_anomaly_rows_are_loaded_and_added_to_replay_nodes(self):
+        panel = signal_route_map.RouteMapPanel.__new__(signal_route_map.RouteMapPanel)
+        panel.station_code = "0923021"
+        panel.signal_events_by_code = {}
+        panel.track_events_by_code = {}
+        panel.switch_events_by_code = {}
+        panel.frame_state_maps_by_station = {
+            "0923021": {
+                "2026-08-15 13:00:01.000": {
+                    "signal_value_map": {"D1": 1},
+                    "switch_value_map": {},
+                    "rail_value_map": {},
+                },
+            }
+        }
+        panel.anomaly_events_by_time = {}
+        panel.station_change_times_cache = {}
+        panel.station_raw_signal_times_cache = {}
+        panel._update_station_signal_play_button = lambda: None
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "anomalies.csv"
+            with path.open("w", encoding="utf-8", newline="") as fh:
+                writer = csv.DictWriter(
+                    fh,
+                    fieldnames=[
+                        "time", "station_code", "category", "object_name",
+                        "source_ip", "source_port", "detail",
+                    ],
+                )
+                writer.writeheader()
+                writer.writerow({
+                    "time": "2026-08-15 13:00:05.000",
+                    "station_code": "092302101",
+                    "category": "完整性编号断档",
+                    "object_name": "完整性编号 12",
+                    "source_ip": "10.72.137.19",
+                    "source_port": "59974",
+                    "detail": "缺 1 包",
+                })
+            panel.load_anomalies(path)
+
+        self.assertEqual(len(panel.anomaly_events_by_time), 1)
+        self.assertEqual(
+            panel.anomaly_events_by_time["2026-08-15 13:00:05.000"][0]["source_ip"],
+            "10.72.137.19",
+        )
+        self.assertEqual(
+            panel._station_signal_change_times("0923021"),
+            ["2026-08-15 13:00:01.000", "2026-08-15 13:00:05.000"],
+        )
 
     def test_station_change_times_include_tracks_and_switches(self):
         panel = signal_route_map.RouteMapPanel.__new__(signal_route_map.RouteMapPanel)

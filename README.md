@@ -26,6 +26,35 @@ python "signal_route_extractor.py" \
     --log 日志目录 --map 站场图.map --output-dir 输出目录
 ```
 
+### 互通原始日志地图回放
+
+界面中勾选“导入互通原始报文（whole_pack_hex）”，再选择：
+
+1. 一份或多份 `whole_pack_hex` 原始日志。
+2. 含 `codeMapData` 的站场配置 JSON。
+3. 包含对应 `<7位站码>.map` 的文件夹。
+4. 结果输出目录。
+
+分析完成后会自动切换至站场地图，可用“全站设备回放”、前后帧按钮和时间滑块查看信号、道岔和轨道区段状态。时间轴采用日志接收时间，原始报文时间保留在数据与详情中。
+
+异常会写入输出目录的 `anomalies.csv`，在“异常检测”表中列出，并进入全站回放节点。异常帧的地图标题带 `⚠`，右侧状态详情会显示异常类型、完整性编号、码位和来源行。
+
+所有未进入回放的原始消息还会写入 `discarded_messages.csv`，并在“丢弃消息”表中显示被丢弃报文的完整十六进制、来源 IP/端口、来源行、完整性编号、采用消息来源和丢弃原因。
+
+同一能力也可用于命令行：
+
+```bash
+python signal_route_extractor.py \
+    --log 原始日志.txt \
+    --raw-signal-config 配置.json \
+    --map-dir 地图目录 \
+    --station-code 1626447 \
+    --output-dir signal_route_output
+```
+
+原始模式不连接 PostgreSQL。详细数据口径和核验方法见
+`docs/原始信号日志地图回放.md`。
+
 站点日志批量抽取脚本：`extract_station_signal_logs.sh`。
 
 ## 配置
@@ -52,9 +81,7 @@ python -m pip install -r requirements.txt      # PySide6（界面与部分测试
 python -m unittest discover -s tests -p "test_signal_*.py" -v
 ```
 
-共 56 个用例。其中 `tests/test_signal_route_map_lifecycle.py` 有 4 个失败 + 2 个错误
-（`_signal_group_mast_vectors` 已不存在、信号颜色/几何常量与当前实现不一致），
-在拆分前的主仓里同样失败，属既有测试与实现脱节，与本次拆分无关。
+共 88 个用例，覆盖原始报文解码、异常上报、地图状态快照、TYD Digit 顺序映射、进路生命周期和历史接口。
 
 ## 打包
 
@@ -71,3 +98,11 @@ python -m unittest discover -s tests -p "test_signal_*.py" -v
 | `docs/Nuitka打包信号进路分析工具.md` | 打包说明（产物结构、版本号、常见问题） |
 | `tests/` | 进路生命周期与历史信号接口测试 |
 | `his_common/` | **git 子模块**：打包脚本共用的平台差异模块（`nuitka_platform.py`） |
+
+原始报文模式可勾选“仅全量信号回放”（默认关闭，自动保存设置），重新分析后只用全量包更新信号、道岔和区段；两次全量之间保持上次状态，期间的增量变化不会展示。支持 JSON 和 Digit INI 配置。主命令行使用 `--raw-signal-full-only`，独立原始报文解码及地图生成脚本使用 `--full-only`。
+
+“变化包状态”结果页可搜索设备名或零基码位，查看变化包每条记录的原始 0/1 值、时间、完整性编号及来源。JSON 配置和 Digit INI 均输出 `change_events.csv`；仅全量回放时仍解析并保留变化包明细，不将其应用到回放状态。原始位值不直接等同于信号开放/关闭，需结合配置解释。
+
+Digit 信号回放按后缀解释：`-H` 红灯(1)、`-L/-LL` 绿灯(2)、`-B` 白灯(3)、`-A` 蓝灯(4)。Digit INI 和标记为 `mappingOnly` 的映射 JSON 使用此规则，其他后缀不作为这四种灯色输入；无有效灯位时显示未知。事件原始灯色值采用相同编码。
+
+信号回放补充支持黄灯、双黄、黄闪黄、红闪/调车蓝闪、白闪、绿闪、黄闪、绿黄及红白；组合灯色分色显示，闪光灯位按显示动画呈现（不代表日志携带闪光相位）。所有已映射灯位均为0时继续显示未知，不自动推断红灯或蓝灯。

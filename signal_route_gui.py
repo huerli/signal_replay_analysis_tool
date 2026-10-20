@@ -184,6 +184,10 @@ QScrollBar::handle:vertical:hover { background: #91a6b8; }
 
 
 FIELD_TITLES = {
+    "packet_time": "报文时间", "bit_position": "零基码位", "device_name": "设备/码位名称",
+    "record_index": "包内记录序号", "raw_value": "原始状态值", "logical_value": "逻辑值",
+    "state": "状态", "digit_index": "Digit序号", "digit_ad": "Digit AD",
+    "point_type": "Digit类型", "unit": "单元", "inverted": "取反标记", "line": "来源行",
     "route_id": "进路唯一编码", "route_sequence": "序号", "station_code": "站场码",
     "station_name": "站场", "signal_source": "信号源", "route_mode": "进路类型",
     "open_signal_aspect": "开放灯位", "open_signal": "始端信号", "open_signal_code": "信号编码",
@@ -212,6 +216,10 @@ FIELD_TITLES = {
     "raw_old_value": "原始前值", "raw_new_value": "原始后值",
     "old_value": "原值", "new_value": "新值", "old_state": "原状态", "new_state": "新状态",
     "category": "异常类别", "detail": "异常详情",
+    "source_file": "来源文件", "source_line": "来源行", "sequence": "完整性编号",
+    "source_ip": "来源IP", "source_port": "来源端口",
+    "whole_pack_hex": "被丢弃原始报文", "kept_source": "采用消息来源",
+    "kept_whole_pack_hex": "采用原始报文", "reason": "丢弃原因",
     "element_type": "要素类型", "element_code": "要素编码", "element_name": "要素名称",
     "role": "参与角色", "required_state": "要求状态", "evidence_time": "证据时间",
 }
@@ -222,6 +230,8 @@ TABLE_FILES = {
     "道岔事件": "switch_events.csv",
     "轨道事件": "track_events.csv",
     "异常检测": "anomalies.csv",
+    "丢弃消息": "discarded_messages.csv",
+    "变化包状态": "change_events.csv",
 }
 ROUTE_TABLE_FIELDS = (
     "route_sequence",
@@ -774,6 +784,8 @@ class AnalysisWorker(QThread):
             stage_text = (
                 "正在根据历史信号键值建立站场拓扑…"
                 if getattr(self.args, "signal_api_url", "")
+                else "正在解码原始互通报文并映射站场…"
+                if getattr(self.args, "raw_signal_config", "")
                 else "正在读取码位表并建立站场拓扑…"
             )
             self.stage.emit(stage_text)
@@ -882,7 +894,10 @@ class PathRow(QWidget):
             )
             value = "; ".join(values)
         else:
-            value, _ = QFileDialog.getOpenFileName(self, "选择码位缓存", start, "JSON (*.json);;所有文件 (*)")
+            value, _ = QFileDialog.getOpenFileName(
+                self, "选择码位缓存或 Digit INI", start,
+                "配置文件 (*.json *.ini);;JSON (*.json);;INI (*.ini);;所有文件 (*)",
+            )
         if value:
             self.edit.setText(value)
             self.edit.setToolTip(value.replace("; ", "\n"))
@@ -1001,7 +1016,7 @@ class MainWindow(QMainWindow):
         form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
         form.setVerticalSpacing(9)
-        self.log_path = PathRow("signal-data-service / TDCS signal-forward-server 日志", "log")
+        self.log_path = PathRow("信号/TDCS/whole_pack_hex 原始日志", "log")
         self.map_path = PathRow("包含 <7位站码>.map 的文件夹", "map_dir")
         self.output_path = PathRow("结果输出目录", "dir")
         self.station_code = QLineEdit()
@@ -1032,6 +1047,16 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.offline_check)
         self.cache_path = PathRow("code_map_cache.json", "json")
         layout.addWidget(self.cache_path)
+
+        self.raw_signal_check = QCheckBox("导入互通原始报文（whole_pack_hex）")
+        self.raw_signal_check.toggled.connect(self._toggle_raw_signal)
+        layout.addWidget(self.raw_signal_check)
+        self.raw_signal_full_only_check = QCheckBox("仅全量信号回放")
+        self.raw_signal_full_only_check.setToolTip("仅使用全量包更新信号、道岔和区段；两次全量之间保持上次状态。需重新分析生效。")
+        layout.addWidget(self.raw_signal_full_only_check)
+        self.raw_signal_config_path = PathRow("原始信号配置 JSON（含 codeMapData）或 Digit INI", "json")
+        self.raw_signal_config_path.edit.textChanged.connect(self._raw_config_changed)
+        layout.addWidget(self.raw_signal_config_path)
 
         self.signal_api_check = QCheckBox("从信号回放接口获取数据（无需日志和码位）")
         self.signal_api_check.setChecked(True)
@@ -1160,6 +1185,7 @@ class MainWindow(QMainWindow):
         outer_layout.addWidget(footer)
         self._toggle_source(False)
         self._toggle_signal_api(self.signal_api_check.isChecked())
+        self._toggle_raw_signal(self.raw_signal_check.isChecked())
         return outer
 
     def _build_content(self) -> QWidget:
@@ -1272,7 +1298,38 @@ class MainWindow(QMainWindow):
             action = self.route_map.fit_route if self.route_map.route_items else self.route_map.fit_station
             QTimer.singleShot(0, action)
 
+    def _raw_config_changed(self, _text: str = "") -> None:
+        if not self.raw_signal_check.isChecked():
+            return
+        config_path = self.raw_signal_config_path.edit.text().strip()
+        try:
+            if Path(config_path).suffix.lower() == ".ini":
+                from tyd_digit_parser import load_digit
+                load_digit(config_path)
+                return
+            from raw_signal_decode import parse_config
+            station, _, _ = parse_config(config_path)
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        self.station_code.setText(station["code"][:7])
+
+    def _toggle_raw_signal(self, enabled: bool) -> None:
+        if not hasattr(self, "signal_api_check"):
+            return
+        if enabled:
+            self.signal_api_check.setChecked(False)
+            self._raw_config_changed()
+        self.raw_signal_config_path.setVisible(enabled)
+        self.raw_signal_full_only_check.setVisible(enabled)
+        self.offline_check.setEnabled(not enabled and not self.signal_api_check.isChecked())
+        self.station_filter_check.setEnabled(not enabled)
+        self._toggle_source(self.offline_check.isChecked())
+
     def _toggle_source(self, offline: bool) -> None:
+        if getattr(self, "raw_signal_check", None) and self.raw_signal_check.isChecked():
+            self.cache_path.setVisible(False)
+            self.db_group.setVisible(False)
+            return
         if getattr(self, "signal_api_check", None) and self.signal_api_check.isChecked():
             self.cache_path.setVisible(False)
             self.db_group.setVisible(False)
@@ -1281,9 +1338,11 @@ class MainWindow(QMainWindow):
         self.db_group.setVisible(not offline)
 
     def _toggle_signal_api(self, enabled: bool) -> None:
+        if enabled and hasattr(self, "raw_signal_check"):
+            self.raw_signal_check.setChecked(False)
         self.signal_api_group.setVisible(enabled)
         self.log_path.setEnabled(not enabled)
-        self.offline_check.setEnabled(not enabled)
+        self.offline_check.setEnabled(not enabled and not self.raw_signal_check.isChecked())
         self.cache_path.setEnabled(not enabled)
         self.db_group.setEnabled(not enabled)
         if enabled:
@@ -1461,6 +1520,10 @@ class MainWindow(QMainWindow):
         self.signal_api_check.setChecked(
             self.settings.value("use_signal_api", True, type=bool)
         )
+        self.raw_signal_config_path.edit.setText(self.settings.value("raw_signal_config", ""))
+        self.raw_signal_full_only_check.setChecked(self.settings.value("raw_signal_full_only", False, type=bool))
+        self.raw_signal_check.setChecked(self.settings.value("use_raw_signal", False, type=bool))
+        self._toggle_raw_signal(self.raw_signal_check.isChecked())
         self.pg_host.setText(self.settings.value("pg_host", "10.0.1.187"))
         self.pg_port.setText(self.settings.value("pg_port", "5432"))
         self.pg_db.setText(self.settings.value("pg_db", "teee_signal_dc"))
@@ -1537,6 +1600,9 @@ class MainWindow(QMainWindow):
         )
         self.settings.setValue("filter_station_logs", self.station_filter_check.isChecked())
         self.settings.setValue("use_signal_api", self.signal_api_check.isChecked())
+        self.settings.setValue("raw_signal_full_only", self.raw_signal_full_only_check.isChecked())
+        self.settings.setValue("use_raw_signal", self.raw_signal_check.isChecked())
+        self.settings.setValue("raw_signal_config", self.raw_signal_config_path.edit.text().strip())
         geometry = (
             self._results_previous_geometry
             if self.results_fullscreen and self._results_previous_geometry is not None
@@ -1555,6 +1621,7 @@ class MainWindow(QMainWindow):
 
     def _validate(self) -> Namespace:
         api_mode = self.signal_api_check.isChecked()
+        raw_mode = self.raw_signal_check.isChecked()
         log_values = [
             item.strip() for line in self.log_path.edit.text().splitlines()
             for item in line.split(";") if item.strip()
@@ -1563,6 +1630,8 @@ class MainWindow(QMainWindow):
         log_paths = [] if api_mode else [Path(item) for item in log_values]
         map_dir = Path(self.map_path.edit.text().strip())
         output = self.output_path.edit.text().strip()
+        if raw_mode and not log_paths:
+            raise ValueError("原始报文模式必须选择至少一份信号日志")
         if not api_mode and not log_paths:
             raise ValueError("请至少选择一份信号日志")
         invalid_logs = [str(path) for path in log_paths if not path.is_file()]
@@ -1572,6 +1641,22 @@ class MainWindow(QMainWindow):
             raise ValueError("请选择有效的地图文件夹")
         if not output:
             raise ValueError("请选择结果输出目录")
+        raw_config = self.raw_signal_config_path.edit.text().strip() if raw_mode else None
+        if raw_mode:
+            try:
+                if Path(raw_config or "").suffix.lower() == ".ini":
+                    from tyd_digit_parser import load_digit
+                    load_digit(raw_config or "")
+                    raw_station = None
+                else:
+                    from raw_signal_decode import parse_config
+                    raw_station, _, _ = parse_config(raw_config or "")
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise ValueError("请选择有效的原始信号配置 JSON 或 Digit INI：" + str(exc)) from exc
+            if raw_station is not None and not self.station_code.text().strip():
+                self.station_code.setText(raw_station["code"][:7])
+            if raw_station is not None and self.station_code.text().strip() != raw_station["code"][:7]:
+                raise ValueError("7位站码与原始信号配置不一致")
         station = self.station_code.text().strip()
         if len(station) != 7 or not station.isdigit():
             raise ValueError("请输入7位数字站码，例如 0923483")
@@ -1589,10 +1674,10 @@ class MainWindow(QMainWindow):
             signal_api_start_ts, signal_api_end_ts = history_signal_time_window(
                 center, self.signal_api_range_minutes.value()
             )
-        cache = self.cache_path.edit.text().strip() if offline else None
-        if not api_mode and offline and not Path(cache or "").is_file():
+        cache = self.cache_path.edit.text().strip() if offline and not raw_mode else None
+        if not api_mode and not raw_mode and offline and not Path(cache or "").is_file():
             raise ValueError("离线模式下请选择有效的 code_map_cache.json")
-        if not api_mode and not offline and not self.pg_password.text() and not os.environ.get("SIGNAL_PG_PASSWORD"):
+        if not api_mode and not raw_mode and not offline and not self.pg_password.text() and not os.environ.get("SIGNAL_PG_PASSWORD"):
             raise ValueError("请输入数据库密码，或设置 SIGNAL_PG_PASSWORD 环境变量")
         map_text_size = self._number(self.map_text_size, "平面图文字基准字号")
         map_text_visibility_zoom = self._number(
@@ -1603,9 +1688,11 @@ class MainWindow(QMainWindow):
         return Namespace(
             log=first_log, logs=[str(path) for path in log_paths],
             map=str(map_file), station_code=[station], output_dir=output,
-            encoding="utf-8", filter_station_logs=self.station_filter_check.isChecked(),
+            encoding="utf-8", filter_station_logs=self.station_filter_check.isChecked() and not raw_mode,
+            raw_signal_config=raw_config,
+            raw_signal_full_only=raw_mode and self.raw_signal_full_only_check.isChecked(),
             code_map_json=cache, pg_host=self.pg_host.text().strip(),
-            pg_port=int(self._number(self.pg_port, "端口", int)), pg_db=self.pg_db.text().strip(),
+            pg_port=5432 if (api_mode or raw_mode or offline) else int(self._number(self.pg_port, "端口", int)), pg_db=self.pg_db.text().strip(),
             pg_user=self.pg_user.text().strip(), pg_password=self.pg_password.text(),
             pg_schema="public", pg_table="t_signal_code_map", pg_tdcs_table="t_tdcs_signal_code_map",
             pg_timeout=10.0,
@@ -1657,6 +1744,10 @@ class MainWindow(QMainWindow):
             )
         else:
             self.log_view.append(f"日志：共 {len(args.logs)} 份，按时间自动拼接")
+        if args.raw_signal_config and args.raw_signal_full_only:
+            self.log_view.append("仅全量信号回放：忽略增量更新，两次全量之间保持上次状态")
+        if args.raw_signal_config:
+            self.log_view.append("原始互通报文：使用配置 JSON 解码，无需数据库；时间轴采用日志接收时间")
         if args.filter_station_logs:
             self.log_view.append(f"预筛：按站码 {args.station_code[0]} 提取本场信号日志")
         for index, log_file in enumerate(args.logs, 1):
@@ -1718,6 +1809,7 @@ class MainWindow(QMainWindow):
                 self.route_map.load_signal_events(root / "signal_events.csv")
                 self.route_map.load_track_events(root / "track_events.csv")
                 self.route_map.load_switch_events(root / "switch_events.csv")
+                self.route_map.load_anomalies(root / "anomalies.csv")
                 self.route_map.load_frame_times(root / "frame_times.csv")
                 if prepared and "map_error" in prepared:
                     raise ValueError(prepared["map_error"])
@@ -1731,7 +1823,19 @@ class MainWindow(QMainWindow):
                 )
         self.log_view.append("<span style='color:#087f5b'><b>分析成功。</b></span>")
         self.log_view.append("<pre>" + json.dumps(summary, ensure_ascii=False, indent=2) + "</pre>")
-        self.tabs.setCurrentIndex(self.route_tab_index)
+        if summary.get("raw_signal_summary"):
+            raw = summary["raw_signal_summary"]
+            self.log_view.append(f"原始报文回放：{raw.get('uniqueFrames', 0)} 帧；核验明细见 raw_signal_decode_report.json")
+            self.tabs.setCurrentIndex(self.map_tab_index)
+            times = self.route_map._station_signal_change_times(station_prefix)
+            if times:
+                self.route_map.station_signal_mode = True
+                first_full = raw.get("firstFullLogTime")
+                initial_time = first_full if first_full in times else times[0]
+                self.route_map.station_signal_frame_time = initial_time
+                self.route_map._show_station_signal_frame(initial_time)
+        else:
+            self.tabs.setCurrentIndex(self.route_tab_index)
 
     def _on_failure(self, message: str, detail: str) -> None:
         self.worker = None

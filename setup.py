@@ -63,6 +63,7 @@ setup(
                 "PySide6.QtGui",
                 "signal_route_extractor",
                 "signal_route_map",
+                "raw_signal_decode",
             ],
             "excludes": [
                 "PyQt5",
