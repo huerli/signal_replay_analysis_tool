@@ -1,3 +1,4 @@
+import csv
 import json
 from pathlib import Path
 import struct
@@ -9,7 +10,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tyd_digit_parser import (
     build_result, decode_packet, load_digit, load_messages,
-    packet_change_records, parse_and_write,
+    packet_change_records, parse_and_write, write_full_signal_matrix, DigitPoint,
 )
 
 
@@ -30,6 +31,42 @@ def line(raw, time="2026-10-20 09:32:22.411"):
 
 
 class TydDigitParserTests(unittest.TestCase):
+    def test_digit_export_encodings_and_padded_rows(self):
+        text = (
+            "[开关量]\n总路数=2\n"
+            "1   =QZH1架    ,3   ,17   ,0   ,280   \n"
+            "2=信号-L,4,11,1,1,\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "Digit.ini"
+            for encoding in ("utf-8", "utf-8-sig", "gbk", "gb18030", "utf-16"):
+                with self.subTest(encoding=encoding):
+                    path.write_bytes(text.encode(encoding))
+                    self.assertEqual(load_digit(path), [
+                        DigitPoint(1, "QZH1架", 3, 17, 0, 280),
+                        DigitPoint(2, "信号-L", 4, 11, 1, 1),
+                    ])
+
+
+    def test_full_matrix_uses_file_order_raw_bits_and_independent_times(self):
+        points = [DigitPoint(i + 1, str(i), 100 - i, 1, 1, 1) for i in range(10)]
+        packets = [
+            decode_packet(line(packet(0x80, 10, b"\x01\x02")), 1),
+            decode_packet(line(packet(0x81, 1, struct.pack("<H", 0x8001))), 2),
+            decode_packet(line(packet(0x80, 8, b"\x02")), 3),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "matrix.csv"
+            write_full_signal_matrix(path, points, packets)
+            with path.open(encoding="utf-8-sig", newline="") as handle:
+                rows = list(csv.reader(handle))
+        self.assertEqual(len(rows[0]), 8)
+        self.assertIn("line=1", rows[0][6])
+        self.assertIn("line=3", rows[0][7])
+        self.assertEqual(rows[1][6:], ["1", "0"])
+        self.assertEqual(rows[2][6:], ["0", "1"])
+        self.assertEqual(rows[10][6:], ["1", ""])
+
     def test_digit_mapping_inversion_and_change_decoding(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

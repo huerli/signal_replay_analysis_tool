@@ -38,6 +38,7 @@ try:
         load_history_signal_endpoints, resolve_map_path,
     )
     from signal_route_map import RouteMapPanel, load_station_features, prepare_frame_state_maps
+    from full_signal_table import FullSignalTable
 except ImportError as exc:
     raise SystemExit("找不到分析或地图模块，请将 signal_route_*.py 放在同一目录。") from exc
 
@@ -1250,6 +1251,8 @@ class MainWindow(QMainWindow):
         route_table.rowActivated.connect(self._show_route_map)
         self.element_search.routeActivated.connect(self._activate_route)
         self.result_tables["异常检测"].deviceActivated.connect(self._show_anomaly_device)
+        self.full_signal_table = FullSignalTable()
+        self.result_tab_indices[self.tabs.addTab(self.full_signal_table, "全量信号状态")] = self.full_signal_table
         self.tabs.currentChanged.connect(self._tab_changed)
         self.log_view = QTextBrowser()
         self.log_view.setPlaceholderText("运行信息将在这里显示")
@@ -1791,6 +1794,7 @@ class MainWindow(QMainWindow):
                 table.load_csv(root / filename)
             else:
                 table.defer_csv(root / filename)
+        self.full_signal_table.defer_csv(root / "full_signal_by_time.csv")
         current_table = self.result_tab_indices.get(self.tabs.currentIndex())
         if current_table is not None:
             current_table.load_pending_csv()
@@ -1864,6 +1868,7 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self._save_settings()
+        self.full_signal_table.shutdown()
         event.accept()
 
 

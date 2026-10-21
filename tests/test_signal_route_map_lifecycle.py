@@ -22,6 +22,45 @@ SPEC.loader.exec_module(signal_route_map)
 
 
 class SignalRouteMapLifecycleTest(unittest.TestCase):
+    def test_turnout_occupancy_colors_complete_connected_track_section(self):
+        panel = signal_route_map.RouteMapPanel.__new__(signal_route_map.RouteMapPanel)
+        panel.track_switch_requirements_by_code = {
+            "normal": {"switch": 2}, "reverse": {"switch": 3},
+            "shared": {"switch": 2, "other": 2},
+        }
+        tracks = {"plain": 2, "normal": 0}
+        result = panel._with_switch_section_states(tracks, {"switch": 1, "other": 2})
+        self.assertEqual(result, {"plain": 2, "normal": 0, "reverse": 1, "shared": 1})
+        self.assertEqual(tracks, {"plain": 2, "normal": 0})
+        self.assertEqual(panel._with_switch_section_states(tracks, {}), tracks)
+        self.assertEqual(panel._with_switch_section_states({"normal": 1}, {"switch": 2})["normal"], 1)
+
+    def test_raw_digit_synthetic_yard_resolves_unique_map_names_only(self):
+        features = [
+            signal_route_map.MapFeature("信号机", "1626447030300001", "D1", []),
+            signal_route_map.MapFeature("信号机", "1626447010300002", "D2", []),
+            signal_route_map.MapFeature("信号机", "1626447030300002", "D2", []),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "frames.csv"
+            with path.open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=[
+                    "time", "station_code", "source_kind", "signal_value_map"])
+                writer.writeheader()
+                for time, kind in (("1", "raw_interop"), ("2", "api")):
+                    writer.writerow(dict(time=time, station_code="162644700",
+                        source_kind=kind, signal_value_map=json.dumps({"D1": 3, "D2": 1})))
+            frames, _ = signal_route_map.prepare_frame_state_maps(
+                path, {f.code: f for f in features})
+        raw = frames["1626447"]["1"]["signal_value_map"]
+        self.assertEqual(raw[features[0].code], 3)
+        self.assertEqual(raw["162644700|D2"], 1)
+        self.assertNotIn(features[1].code, raw)
+        self.assertNotIn(features[2].code, raw)
+        # API data still requires the exact yard; it cannot bind to yard 03.
+        self.assertEqual(frames["1626447"]["2"]["signal_value_map"]["162644700|D1"], 3)
+
+
     def test_snapshot_name_resolution_caches_missing_names_and_keeps_yards_separate(self):
         class CountingFeatures(dict):
             scans = 0

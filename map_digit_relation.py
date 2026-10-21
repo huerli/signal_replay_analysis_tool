@@ -23,7 +23,7 @@ ROMAN_COMPAT = {
 SIGNAL_STATE_SUFFIXES = {
     "H", "U", "L", "LL", "LU", "UU", "USU", "A", "B", "HB", "HS", "DS", "BR", "BS", "LS", "US",
 }
-SWITCH_STATE_SUFFIXES = {"L", "U", "DS", "DF"}
+SWITCH_STATE_SUFFIXES = {"L", "U", "DS", "DF", "QH", "QB"}
 
 
 def canonical_name(value: str) -> str:
@@ -58,7 +58,11 @@ def suffix(value: str, base: str) -> str:
 
 def switch_numbers(value: str) -> set[str]:
     """Extract numeric switch identities from grouped names such as 19<21>/25<23>-L."""
-    text = canonical_name(value).split("-", 1)[0]
+    normalized = canonical_name(value)
+    text = normalized.rsplit("-", 1)[0] if normalized.endswith(("-QH", "-QB")) else normalized.split("-", 1)[0]
+    if normalized.endswith(("-QH", "-QB")):
+        text = text.removesuffix("DG")
+    text = text.replace("-", "/")
     text = re.sub(r"\([^)]*\)", "", text)
     if not (
         re.fullmatch(r"\d+(?:[</>]+\d+)*[</>]*", text)
@@ -97,8 +101,34 @@ def load_map_devices(
     return devices
 
 
+def load_switch_aliases(digit_path: str | Path) -> dict[str, str]:
+    """Read the configured physical halves of double-slip turnouts."""
+    path = next((p for p in Path(digit_path).parent.iterdir()
+                 if p.name.lower() == "teee.ini"), None)
+    if path is None:
+        return {}
+    raw = path.read_bytes()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("gb18030")
+    aliases: dict[str, str] = {}
+    active = False
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            active = line == "[交分道岔列表]"
+        elif active and "=" in line:
+            pair = line.split("=", 1)[1].split(";", 1)[0].split(",")
+            if len(pair) == 2 and all(value.strip().isdigit() for value in pair):
+                source, target = (value.strip() for value in pair)
+                aliases[target] = source
+    return aliases
+
+
 def build_relations(
-    devices: list[dict[str, str]], points: list[DigitPoint]
+    devices: list[dict[str, str]], points: list[DigitPoint],
+    switch_aliases: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     relations: list[dict[str, Any]] = []
     for device in devices:
@@ -122,19 +152,28 @@ def build_relations(
                     match_rule = "signal_base_exact"
                     primary = relation_suffix in SIGNAL_STATE_SUFFIXES
             elif map_type == "switch" and normalized.isdigit():
-                if normalized in switch_numbers(point.name):
+                position_source = (switch_aliases or {}).get(normalized, normalized)
+                position_point = re.sub(r"<[^>]*>", "", point.name) if switch_aliases else point.name
+                is_occupancy = digit_norm.endswith(("-QH", "-QB"))
+                match_name = normalized if is_occupancy else position_source
+                match_point = point.name if is_occupancy else position_point
+                if match_name in switch_numbers(match_point):
                     matched = True
                     relation_family = "switch"
-                    relation_suffix = suffix(point.name, name_base(point.name))
-                    match_rule = "switch_number_exact"
+                    relation_suffix = (digit_norm.rsplit("-", 1)[-1] if digit_norm.endswith(("-QH", "-QB"))
+                                       else suffix(point.name, name_base(point.name)))
+                    match_rule = ("switch_configured_alias" if not is_occupancy and position_source != normalized
+                                  else "switch_number_exact")
                     primary = relation_suffix in SWITCH_STATE_SUFFIXES
             elif map_type == "track":
-                if name_base(point.name) == base:
+                # Hyphens inside a section name (51-57DG) are part of its
+                # identity; only strip the suffix after the complete name.
+                if digit_norm == normalized or digit_norm.startswith(normalized + "-") or digit_norm.startswith(normalized + "("):
                     matched = True
                     relation_family = "track"
-                    relation_suffix = suffix(point.name, base)
+                    relation_suffix = suffix(point.name, normalized)
                     match_rule = "track_base_exact"
-                    primary = relation_suffix in {"H", "B"}
+                    primary = relation_suffix in {"H", "B", "QH", "QB"}
 
             if not matched:
                 continue
@@ -242,7 +281,7 @@ def generate(
 ) -> dict[str, Any]:
     devices = load_map_devices(map_path, station_prefix)
     points = load_digit(digit_path)
-    relations, summaries = build_relations(devices, points)
+    relations, summaries = build_relations(devices, points, load_switch_aliases(digit_path))
     output = Path(output_dir)
     write_csv(
         output / "map_digit_relations.csv",

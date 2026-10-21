@@ -8,6 +8,7 @@ Integrity numbers are sequence counters, not checksums. Sequence gaps are record
 from __future__ import annotations
 
 import argparse
+import csv
 from collections import Counter
 from collections.abc import Iterable
 from datetime import datetime
@@ -221,6 +222,73 @@ def raw_state_map_value(device: dict, state: dict) -> int:
     if state.get("quality") != "known" or code is None:
         return -1 if device["kind"] in ("signal", "switch") else 4
     return int(code)
+
+
+def load_snapshot_digit_points(config_path: str | Path, devices: list[dict]) -> list[dict]:
+    """Use full Digit metadata only when its ordered names agree with this map."""
+    path = Path(config_path)
+    config = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not config.get("mappingOnly"):
+        return []
+    candidates = []
+    if isinstance(config.get("digitPoints"), list):
+        candidates.append(config["digitPoints"])
+    for candidate in (path.parent / "digit_points.csv", path.parent.parent / "digit_points.csv"):
+        if candidate.is_file():
+            with candidate.open(encoding="utf-8-sig", newline="") as handle:
+                candidates.append(list(csv.DictReader(handle)))
+    refs = [ref for device in devices for ref in device.get("refs", []) if not ref["isLogic"]]
+    for rows in candidates:
+        if not rows or not refs:
+            continue
+        if all(0 <= ref["adNum"] < len(rows)
+               and rows[ref["adNum"]].get("name") == ref["name"] for ref in refs):
+            return rows
+    return []
+
+
+def export_full_signal_matrix(data: dict, path: str | Path) -> None:
+    """Export every declared full-packet bit, retaining known JSON leaf names."""
+    frames = sorted(
+        (frame for frame in data["frames"] if frame["kind"] == "full"),
+        key=lambda frame: (frame["logTime"] or frame["time"], frame["logLine"]),
+    )
+    labels = [frame["logTime"] or frame["time"] for frame in frames]
+    counts = Counter(labels)
+    labels = [
+        f"{label} [frame={index + 1}]" if counts[label] > 1 else label
+        for index, label in enumerate(labels)
+    ]
+    refs_by_bit: dict[int, list[dict]] = {}
+    for device in data["devices"]:
+        for ref in device.get("refs", []):
+            if not ref["isLogic"]:
+                refs_by_bit.setdefault(ref["adNum"], []).append(ref)
+    payloads = [bytes.fromhex(frame["fullHex"]) for frame in frames]
+    digit_points = data.get("digitPoints", [])
+    output = Path(path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["index", "name", "ad", "point_type", "inverted", "unit", *labels])
+        for bit in range(max((frame["count"] for frame in frames), default=0)):
+            refs = refs_by_bit.get(bit, [])
+            names = list(dict.fromkeys(ref["name"] for ref in refs))
+            inversions = {ref["invertBit"] for ref in refs}
+            values = [
+                (payload[bit // 8] >> (bit % 8)) & 1
+                if bit < min(frame["count"], len(payload) * 8) else ""
+                for frame, payload in zip(frames, payloads)
+            ]
+            # JSON references identify packet bits, not original Digit AD values.
+            if bit < len(digit_points):
+                point = digit_points[bit]
+                metadata = [point.get(key, "") for key in
+                            ("index", "name", "ad", "point_type", "inverted", "unit")]
+            else:
+                metadata = [bit + 1, ";".join(names), bit, "",
+                            next(iter(inversions)) if len(inversions) == 1 else "", ""]
+            writer.writerow([*metadata, *values])
 
 
 def build_data(log_paths: str | Path | Iterable[str | Path], config_path: str | Path, *, full_only: bool = False) -> dict:
@@ -516,6 +584,7 @@ def build_data(log_paths: str | Path | Iterable[str | Path], config_path: str | 
                    firstFullTime=next((frame["time"] for frame in frames if frame["kind"] == "full"), None),
                    firstFullLogTime=next((frame["logTime"] for frame in frames if frame["kind"] == "full"), None))
     return {"station": station, "devices": devices, "logic": list(logic.values()), "frames": frames,
+            "digitPoints": load_snapshot_digit_points(config_path, devices),
             "summary": summary, "issues": issues, "discarded": discarded, "change_events": change_events,
             "method": "CL01互通17/80全量与17/81增量；零基码位，字节内低位在前；编号不连续仅记录、不清空累计状态；信号/道岔按配置首个命中，区段红光优先白光；完整性编号不是CRC。"}
 

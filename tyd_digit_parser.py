@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 
 LOCAL_ZONE = ZoneInfo("Asia/Shanghai")
 DIGIT_RE = re.compile(
-    r"^\s*(\d+)=(.+?),\s*(-?\d+),\s*(-?\d+),\s*(-?\d+),\s*(-?\d+),\s*$"
+    r"^\s*(\d+)\s*=(.+?),\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*,?\s*$"
 )
 HEX_RE = re.compile(
     r"whole_pack_hex:\s*((?:[0-9a-fA-F]{2}(?:\s+|$))+)"
@@ -68,10 +68,17 @@ class Packet:
 
 
 def load_digit(path: str | Path) -> list[DigitPoint]:
+    raw = Path(path).read_bytes()
+    # Existing CSM exports use GBK; GB18030 also covers GBK/GB2312.
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = raw.decode("utf-16")
+    else:
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = raw.decode("gb18030")
     points: list[DigitPoint] = []
-    for line_number, line in enumerate(
-        Path(path).read_text(encoding="utf-8-sig").splitlines(), 1
-    ):
+    for line in text.splitlines():
         match = DIGIT_RE.match(line)
         if not match:
             continue
@@ -462,6 +469,7 @@ def parse_and_write(
         [asdict(point) for point in points],
         ["index", "name", "ad", "point_type", "inverted", "unit"],
     )
+    write_full_signal_matrix(output / "full_signal_by_time.csv", points, packets)
     write_csv(
         output / "messages.csv",
         result["messages"],
@@ -501,6 +509,35 @@ def parse_and_write(
         encoding="utf-8",
     )
     return result["report"]
+
+
+def write_full_signal_matrix(
+    path: Path, points: list[DigitPoint], packets: list[Packet]
+) -> None:
+    """Export Digit rows against full-packet log times, without replaying changes."""
+    full_packets = sorted(
+        (packet for packet in packets if packet.kind == "full"),
+        key=lambda packet: (packet.log_time or packet.packet_time, packet.line),
+    )
+    times = [packet.log_time or packet.packet_time for packet in full_packets]
+    counts = Counter(times)
+    headers = [
+        f"{time} [line={packet.line}]" if counts[time] > 1 else time
+        for time, packet in zip(times, full_packets)
+    ]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["index", "name", "ad", "point_type", "inverted", "unit", *headers])
+        for position, point in enumerate(points):
+            values = [
+                (packet.payload[position // 8] >> (position % 8)) & 1
+                if position < min(packet.declared_count, packet.available_payload_bytes * 8)
+                else ""
+                for packet in full_packets
+            ]
+            writer.writerow([point.index, point.name, point.ad, point.point_type,
+                             point.inverted, point.unit, *values])
 
 
 def main() -> int:

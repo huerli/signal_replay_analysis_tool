@@ -106,3 +106,11 @@ python -m unittest discover -s tests -p "test_signal_*.py" -v
 Digit 信号回放按后缀解释：`-H` 红灯(1)、`-L/-LL` 绿灯(2)、`-B` 白灯(3)、`-A` 蓝灯(4)。Digit INI 和标记为 `mappingOnly` 的映射 JSON 使用此规则，其他后缀不作为这四种灯色输入；无有效灯位时显示未知。事件原始灯色值采用相同编码。
 
 信号回放补充支持黄灯、双黄、黄闪黄、红闪/调车蓝闪、白闪、绿闪、黄闪、绿黄及红白；组合灯色分色显示，闪光灯位按显示动画呈现（不代表日志携带闪光相位）。所有已映射灯位均为0时继续显示未知，不自动推断红灯或蓝灯。
+
+`tyd_digit_parser.py` 额外输出 `full_signal_by_time.csv`：前六列与 `digit_points.csv` 相同，后续各列为按日志时间排序的全量包，单元格为按 Digit 文件顺序映射的原始 0/1 值（不应用 inverted，不累计变化包）。列名使用日志时间，缺少时使用报文时间；同一时间的包用日志行号区分。截断或超出包声明范围的位留空；仅输出 Digit 已定义的点位。
+
+分析结果的“全量信号状态”页签展示上述时间矩阵，可打开已有 CSV。搜索针对 Digit 配置六列，支持模糊包含和完全匹配；大文件在后台读取、搜索，表格分页展示，横向滚动查看各时间列。
+
+解析原始日志时，Digit INI 与 JSON 配置路径均自动生成 `full_signal_by_time.csv`，并由“全量信号状态”页签加载。JSON 模式输出全量包声明的所有码位；`ad` 列表示零基报文位号，已知名称来自直接码位引用，未知名称、Digit 类型和 unit 留空，不据此推测原始 Digit 配置。要保留完整 Digit 元数据，请使用 Digit INI 配置重新分析。
+
+地图回放 JSON 可能只保留部分灯位。为保证逐位表能搜索完整 Digit 点名，导出 JSON 时会嵌入完整 `digitPoints`（可用 `export_digit_code_map.py --digit-points digit_points.csv` 指定）；旧 mappingOnly JSON 会尝试读取同目录或上一级的 `digit_points.csv`，所有直接引用的码位与名称一致才采用。分析时优先使用完整 Digit 元数据，未映射至地图的 Digit 点也可搜索。

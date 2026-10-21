@@ -1852,6 +1852,18 @@ def raw_discarded_message_rows(raw: dict[str, Any]) -> list[dict[str, Any]]:
     )
 
 
+def _digit_switch_occupancy(related: list[dict[str, Any]], states: dict[int, int]) -> int:
+    values = {}
+    for suffix in ("QH", "QB"):
+        bits = [states.get(int(row["digit_bit_position"])) for row in related
+                if row["relation_suffix"] == suffix and not row.get("qualifier")]
+        if not bits or any(bit is None for bit in bits) or len(set(bits)) != 1:
+            return -1
+        values[suffix] = bits[0]
+    return {(0, 0): 0, (1, 0): 1, (0, 1): 2}.get(
+        (values["QH"], values["QB"]), -1)
+
+
 def _digit_replay_value(
     map_type: str, related: list[dict[str, Any]], states: dict[int, int]
 ) -> int:
@@ -1875,6 +1887,9 @@ def _digit_replay_value(
             return 3
         return -1
     if map_type == "track":
+        if any(row["relation_suffix"] in {"QH", "QB"} and not row.get("qualifier")
+               for row in related):
+            return _digit_switch_occupancy(related, states)
         aspects = active.intersection({"H", "B"})
         if aspects == {"H"}:
             return 1
@@ -1925,10 +1940,10 @@ def export_raw_replay_events(output_dir, frames, devices):
 
 def _analyze_digit_raw(args: argparse.Namespace) -> dict[str, Any]:
     """Replay a CL01 search export using a Digit INI and the loaded map."""
-    from map_digit_relation import build_relations, load_map_devices
+    from map_digit_relation import build_relations, load_map_devices, load_switch_aliases
     from tyd_digit_parser import (
         build_result, load_digit, load_messages, packet_change_records,
-        packet_full_bits,
+        packet_full_bits, write_full_signal_matrix,
     )
 
     output_dir = Path(args.output_dir)
@@ -1945,10 +1960,28 @@ def _analyze_digit_raw(args: argparse.Namespace) -> dict[str, Any]:
     if len(log_paths) > 1:
         raise ValueError("Digit INI 模式当前只支持一份搜索结果或原始日志")
     points = load_digit(digit_path)
+    from digit_switch_config import load_switch_config, configured_occupancy
+    switch_config = load_switch_config(digit_path, points)
     packets, invalid = load_messages(log_paths[0])
     tyd_result = build_result(points, packets, invalid)
+    write_full_signal_matrix(output_dir / "full_signal_by_time.csv", points, packets)
     devices = load_map_devices(args.map, args.station_code[0])
-    relations, _ = build_relations(devices, points)
+    # Original Digit exports are stored under their station/yard directory.
+    # Use an exact normalized directory name to retain yard identity when the
+    # seven-digit map contains several yards with repeated device names.
+    from map_digit_relation import canonical_name
+    directory_names = {canonical_name(part) for part in digit_path.resolve().parts[:-1]}
+    with sqlite3.connect(f"{Path(args.map).resolve().as_uri()}?mode=ro", uri=True) as conn:
+        yard_matches = [(str(code), str(name)) for code, name in conn.execute(
+            "SELECT code,name FROM t_station WHERE code LIKE ?",
+            (args.station_code[0][:7] + "%",),
+        ) if canonical_name(name) in directory_names]
+    replay_station = args.station_code[0] + "00"
+    replay_name = args.station_code[0]
+    if len(yard_matches) == 1:
+        replay_station, replay_name = yard_matches[0]
+        devices = [device for device in devices if device["map_code"].startswith(replay_station)]
+    relations, _ = build_relations(devices, points, load_switch_aliases(digit_path))
     primary_by_device: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for relation in relations:
         if not relation["is_primary"]:
@@ -1976,19 +2009,25 @@ def _analyze_digit_raw(args: argparse.Namespace) -> dict[str, Any]:
             "switch": {},
             "track": {},
         }
+        switch_occupancy = {}
         for (map_type, _, name), related in primary_by_device.items():
             type_maps[map_type][name] = _digit_replay_value(
                 map_type, related, states
             )
+            if map_type == "switch":
+                switch_occupancy[name] = (configured_occupancy(switch_config, name, states)
+                                          if switch_config is not None
+                                          else _digit_switch_occupancy(related, states))
         packet_rows = {
             "signal_value_map": json.dumps(type_maps["signal"], ensure_ascii=False),
             "switch_value_map": json.dumps(type_maps["switch"], ensure_ascii=False),
             "rail_value_map": json.dumps(type_maps["track"], ensure_ascii=False),
+            "switch_occupy_map": json.dumps(switch_occupancy, ensure_ascii=False),
         }
         frame_rows.append({
             "time": packet.log_time,
-            "station_code": args.station_code[0] + "00",
-            "station_name": "太原东",
+            "station_code": replay_station,
+            "station_name": replay_name,
             "source_kind": "raw_interop",
             **packet_rows,
         })
@@ -1998,7 +2037,7 @@ def _analyze_digit_raw(args: argparse.Namespace) -> dict[str, Any]:
         frame_rows,
         [
             "time", "station_code", "station_name", "source_kind",
-            "signal_value_map", "switch_value_map", "rail_value_map",
+            "signal_value_map", "switch_value_map", "rail_value_map", "switch_occupy_map",
         ],
     )
     write_csv(
@@ -2039,8 +2078,8 @@ def _analyze_digit_raw(args: argparse.Namespace) -> dict[str, Any]:
             "mappingMode": "Digit file order to packet bit position",
         },
         "stations": {
-            args.station_code[0] + "00": {
-                "station_name": "太原东",
+            replay_station: {
+                "station_name": replay_name,
                 "first_time": packets[0].log_time if packets else "",
                 "last_time": packets[-1].log_time if packets else "",
                 "frames": len(packets),
@@ -2074,11 +2113,12 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
     if raw_config:
         if Path(raw_config).suffix.lower() == ".ini":
             return _analyze_digit_raw(args)
-        from raw_signal_decode import build_data, raw_state_map_value
+        from raw_signal_decode import build_data, raw_state_map_value, export_full_signal_matrix
         raw_logs = getattr(args, "logs", None) or getattr(args, "log", "")
         raw = build_data(raw_logs, raw_config, full_only=getattr(args, "raw_signal_full_only", False))
         output_dir = Path(args.output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
+        export_full_signal_matrix(raw, output_dir / "full_signal_by_time.csv")
         station = raw["station"]; prefix = station["code"][:7]
         rows = []
         by_kind = {"signal": "signal_value_map", "switch": "switch_value_map", "track": "track_value_map"}

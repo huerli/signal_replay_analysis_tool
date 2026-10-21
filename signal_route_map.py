@@ -283,7 +283,7 @@ def prepare_frame_state_maps(
     state_path = Path(path)
     if not state_path.exists():
         return frame_state_maps_by_station, no_white_band_station_codes
-    raw_rows: list[tuple[str, str, dict[str, dict[str, int]]]] = []
+    raw_rows: list[tuple[str, str, dict[str, dict[str, int]], bool]] = []
     with state_path.open("r", encoding="utf-8-sig", newline="") as fh:
         for row in csv.DictReader(fh):
             station = str(row.get("station_code", "")).strip()
@@ -305,7 +305,7 @@ def prepare_frame_state_maps(
                     str(name): int(raw_value) for name, raw_value in value.items()
                     if str(raw_value).lstrip("-").isdigit()
                 }
-            raw_rows.append((time_text, station, parsed))
+            raw_rows.append((time_text, station, parsed, row.get("source_kind") == "raw_interop"))
 
     feature_types = {
         "signal_value_map": "信号机",
@@ -319,12 +319,18 @@ def prepare_frame_state_maps(
             (code[:9], feature.feature_type, feature.name), []
         ).append(code)
 
+    raw_codes_by_name: dict[tuple[str, str, str], list[str]] = {}
+    for code, feature in feature_by_code.items():
+        raw_codes_by_name.setdefault(
+            (code[:7], feature.feature_type, feature.name), []
+        ).append(code)
+
     # A whole map can contain several yards sharing the same seven-digit station
     # prefix.  Each API record is a yard snapshot.  Carry the latest snapshot of
     # every yard forward and merge records at the same timestamp instead of letting
     # the final CSV row overwrite all earlier yards.
     composite_by_prefix: dict[str, dict[str, dict[str, int]]] = {}
-    for time_text, station, parsed in sorted(raw_rows, key=lambda item: (item[0], item[1])):
+    for time_text, station, parsed, raw_interop in sorted(raw_rows, key=lambda item: (item[0], item[1])):
         prefix = station[:7]
         composite = composite_by_prefix.setdefault(
             prefix, {key: {} for key in feature_types}
@@ -339,6 +345,13 @@ def prepare_frame_state_maps(
                 current.pop(identity, None)
             for name, value in parsed.get(key, {}).items():
                 codes = codes_by_station_type_name.get((station, feature_type, name), [])
+                # Digit replay historically writes a synthetic station ending in 00.
+                # Resolve only unambiguous names within that station; API yard
+                # snapshots and repeated names retain their exact yard identity.
+                if not codes and raw_interop and station.endswith("00"):
+                    candidates = raw_codes_by_name.get((prefix, feature_type, name), [])
+                    if len(candidates) == 1:
+                        codes = candidates
                 if codes:
                     for code in codes:
                         current[code] = value
@@ -1378,6 +1391,23 @@ class RouteMapPanel(QWidget):
             return 0
         return raw_state
 
+    def _with_switch_section_states(
+        self, track_states: dict[str, int], occupancy: dict[str, int],
+    ) -> dict[str, int]:
+        """Apply turnout section occupancy to the complete track circuit geometry."""
+        result = dict(track_states)
+        for code, requirements in self.track_switch_requirements_by_code.items():
+            if result.get(code) in (0, 1, 2, 4):
+                continue
+            states = [occupancy[switch] for switch in requirements if switch in occupancy]
+            # Occupancy wins over a clear/locked reading from another turnout
+            # in the same section. Missing turnout data must not clear a track.
+            if 1 in states:
+                result[code] = 1
+            elif 2 in states and result.get(code) != 1:
+                result[code] = 2
+        return result
+
     def _render_station_track_states(self, time_text: str) -> None:
         track_styles = {
             1: ("#ff0000", 4.0, "占用（红光带）"),
@@ -1395,6 +1425,10 @@ class RouteMapPanel(QWidget):
             switch_states = self._snapshot_states_by_code(
                 self.station_code, maps.get("switch_value_map", {}), "道岔"
             )
+            occupancy = self._snapshot_states_by_code(
+                self.station_code, maps.get("switch_occupy_map", {}), "道岔"
+            )
+            track_states = self._with_switch_section_states(track_states, occupancy)
         else:
             track_states = {
                 code: self._track_state_at(code, time_text)[0]
@@ -1463,6 +1497,29 @@ class RouteMapPanel(QWidget):
                 for code in self.switch_events_by_code
                 if code.startswith(self.station_code[:7])
             }
+        occupancy = self._snapshot_states_by_code(
+            self.station_code, maps.get("switch_occupy_map", {}), "道岔"
+        ) if has_raw_snapshot else {}
+        if has_raw_snapshot:
+            # Section names are authoritative. Numeric ranges in names such as
+            # 15-39DG do not enumerate their member turnouts (e.g. turnout 37).
+            section_states = self._snapshot_states_by_code(
+                self.station_code, maps.get("rail_value_map", {}), "轨道电路"
+            )
+            section_occupancy: dict[str, int] = {}
+            for track_code, requirements in self.track_switch_requirements_by_code.items():
+                track_state = section_states.get(track_code)
+                if track_state not in (0, 1, 2) or not self._track_branch_is_active(
+                    track_code, time_text, switch_states
+                ):
+                    continue
+                for switch_code in requirements:
+                    previous = section_occupancy.get(switch_code)
+                    if previous != 1 and (track_state != 0 or previous is None):
+                        section_occupancy[switch_code] = track_state
+            for switch_code, track_state in section_occupancy.items():
+                if occupancy.get(switch_code, -1) == -1:
+                    occupancy[switch_code] = track_state
         for code, state in switch_states.items():
             if not code.startswith(self.station_code[:7]):
                 continue
@@ -1479,6 +1536,15 @@ class RouteMapPanel(QWidget):
             if state not in valid_states:
                 continue
             item = self._add_switch_position(feature, state, source)
+            occupy_state = occupancy.get(code)
+            occupancy_names = {0: "空闲/无白光带", 1: "占用（红光带）",
+                               2: "锁闭且空闲（白光带）", -1: "占用/锁闭未知"}
+            if occupy_state in occupancy_names:
+                item.setToolTip(item.toolTip() + "\n" + occupancy_names[occupy_state])
+            if occupy_state in (1, 2) and state in (2, 3):
+                pen = item.pen()
+                pen.setColor(QColor("#ff0000" if occupy_state == 1 else "#ffffff"))
+                item.setPen(pen)
             label = getattr(self, "switch_labels_by_code", {}).get(code)
             if label is not None:
                 label.setBrush(QColor({

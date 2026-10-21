@@ -10,6 +10,8 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from raw_signal_decode import (
     build_data, decode_packet, map_device, parse_config, raw_state_map_value,
+    export_full_signal_matrix,
+    load_snapshot_digit_points,
 )
 from signal_route_extractor import raw_anomaly_rows, raw_discarded_message_rows, export_raw_replay_events
 
@@ -34,6 +36,50 @@ def config():
 
 
 class RawDecodeTests(unittest.TestCase):
+    def test_full_digit_metadata_restores_non_replay_points_and_rejects_wrong_map(self):
+        points = [dict(index=i + 1, name=name, ad=i, point_type=44, inverted=0, unit=1)
+                  for i, name in enumerate(['D1-A', 'D1-DJ', 'D1-设备报警'])]
+        devices = [{'refs': [dict(name='D1-A', adNum=0, isLogic=0, invertBit=0)]}]
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / 'map.json'
+            config_path.write_text(json.dumps(dict(mappingOnly=True, digitPoints=points)))
+            loaded = load_snapshot_digit_points(config_path, devices)
+            self.assertEqual(len(loaded), 3)
+            data = dict(devices=devices, digitPoints=loaded, frames=[dict(
+                kind='full', logTime='T', time='T', logLine=1, count=3, fullHex='05')])
+            path = Path(directory) / 'matrix.csv'
+            export_full_signal_matrix(data, path)
+            with path.open(encoding='utf-8-sig') as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual([r['name'] for r in rows], [p['name'] for p in points])
+            self.assertEqual([r['T'] for r in rows], ['1', '0', '1'])
+            devices[0]['refs'][0]['name'] = 'wrong-station'
+            self.assertEqual(load_snapshot_digit_points(config_path, devices), [])
+
+    def test_json_full_matrix_keeps_unmapped_bits_and_ignores_change_frames(self):
+        data = {
+            'devices': [{'refs': [{'name': 'A', 'isLogic': 0, 'adNum': 0, 'invertBit': 1}]}],
+            'frames': [
+                {'kind': 'full', 'logTime': 'T', 'time': 'T', 'logLine': 1,
+                 'count': 9, 'fullHex': '0101'},
+                {'kind': 'change', 'logTime': 'T', 'time': 'T', 'logLine': 2},
+                {'kind': 'full', 'logTime': 'T', 'time': 'T', 'logLine': 3,
+                 'count': 8, 'fullHex': '02'},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'full_signal_by_time.csv'
+            export_full_signal_matrix(data, path)
+            with path.open(encoding='utf-8-sig', newline='') as handle:
+                rows = list(csv.reader(handle))
+        self.assertEqual(len(rows), 10)
+        self.assertEqual(len(rows[0]), 8)
+        self.assertNotEqual(rows[0][6], rows[0][7])
+        self.assertEqual(rows[1][1], 'A')
+        self.assertEqual(rows[1][6:], ['1', '0'])
+        self.assertEqual(rows[2][1], '')
+        self.assertEqual(rows[9][6:], ['1', ''])
+
     def test_unknown_state_uses_explicit_map_sentinels(self):
         signal = {'kind': 'signal'}
         switch = {'kind': 'switch'}
@@ -311,3 +357,46 @@ class RawDecodeTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class DigitSwitchOccupancyTests(unittest.TestCase):
+    def test_complete_turnout_section_name_decodes_its_own_occupancy(self):
+        from map_digit_relation import build_relations, canonical_name
+        from tyd_digit_parser import DigitPoint
+        from signal_route_extractor import _digit_replay_value
+        for name in ("51-57DG", "15-39DG"):
+            devices = [dict(map_type="track", map_code="track", map_name=name,
+                            map_norm=canonical_name(name))]
+            points = [DigitPoint(i + 1, point_name, i, 0, 1, 271)
+                      for i, point_name in enumerate((name + "-QH", name + "-QB", "51-QH"))]
+            rows, _ = build_relations(devices, points)
+            self.assertEqual([r["relation_suffix"] for r in rows], ["QH", "QB"])
+            self.assertTrue(all(r["is_primary"] for r in rows))
+            for bits, expected in (({0: 1, 1: 0}, 1), ({0: 0, 1: 1}, 2),
+                                   ({0: 0, 1: 0}, 0), ({0: 1, 1: 1}, -1), ({0: 0}, -1)):
+                self.assertEqual(_digit_replay_value("track", rows, bits), expected)
+
+    def test_grouped_occupancy_and_unknown_bits(self):
+        from map_digit_relation import build_relations, canonical_name
+        from tyd_digit_parser import DigitPoint
+        from signal_route_extractor import _digit_switch_occupancy
+        devices = [dict(map_type="switch", map_code=str(n), map_name=str(n),
+                        map_norm=canonical_name(str(n))) for n in (21, 25, 2)]
+        points = [DigitPoint(1, "21-25-QH", 0, 0, 1, 271),
+                  DigitPoint(2, "21-25-QB", 1, 0, 1, 271)]
+        relations, _ = build_relations(devices, points)
+        self.assertEqual({r["map_name"] for r in relations}, {"21", "25"})
+        rows = [r for r in relations if r["map_name"] == "21"]
+        for bits, expected in (({0: 1, 1: 0}, 1), ({0: 0, 1: 1}, 2),
+                               ({0: 0, 1: 0}, 0), ({0: 1, 1: 1}, -1),
+                               ({0: 0}, -1)):
+            self.assertEqual(_digit_switch_occupancy(rows, bits), expected)
+
+    def test_dg_occupancy_names_preserve_numeric_boundaries(self):
+        from map_digit_relation import switch_numbers
+        for name, expected in (("1DG-QB", {"1"}),
+                               ("71-79DG-QH", {"71", "79"}),
+                               ("73<71>DG-QB", {"73", "71"}),
+                               ("1/3-L", {"1", "3"}),
+                               ("1G-QB", set())):
+            self.assertEqual(switch_numbers(name), expected)

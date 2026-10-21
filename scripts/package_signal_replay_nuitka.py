@@ -52,6 +52,7 @@ LOCAL_MODULES = (
     "signal_route_extractor",
     "signal_route_map",
     "raw_signal_decode",
+    "full_signal_table",
 )
 
 # 信号进路分析器运行时会用 __file__ 所在目录查找窗口图标；extractor 也会在

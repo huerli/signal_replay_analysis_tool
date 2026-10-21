@@ -7,12 +7,29 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from map_digit_relation import (
-    build_relations, canonical_name, load_map_devices, switch_numbers,
+    build_relations, canonical_name, load_map_devices, switch_numbers, load_switch_aliases,
 )
 from tyd_digit_parser import load_digit
 
 
 class MapDigitRelationTests(unittest.TestCase):
+    def test_double_slip_positions_follow_configured_half(self):
+        from tyd_digit_parser import DigitPoint
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "teee.ini").write_text(
+                "[交分道岔列表]\n1=73,77\n2=75,71\n", encoding="gb18030")
+            aliases = load_switch_aliases(root / "Digit.ini")
+        self.assertEqual(aliases, {"77": "73", "71": "75"})
+        devices = [dict(map_type="switch", map_code=n, map_name=n, map_norm=n)
+                   for n in ("71", "73", "75", "77")]
+        names = ("69/73<71>-L", "69/73<71>-U", "75<77>-L", "75<77>-U")
+        points = [DigitPoint(i + 1, name, i, 0, 1, 271) for i, name in enumerate(names)]
+        rows, _ = build_relations(devices, points, aliases)
+        for name, expected in (("73", {0, 1}), ("77", {0, 1}),
+                               ("75", {2, 3}), ("71", {2, 3})):
+            self.assertEqual({r["digit_bit_position"] for r in rows if r["map_name"] == name}, expected)
+
     def test_name_normalization_and_switch_boundaries(self):
         self.assertEqual(canonical_name("SⅠ"), "SI")
         self.assertEqual(switch_numbers("1/3-L"), {"1", "3"})

@@ -101,6 +101,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--relations", required=True)
     parser.add_argument("--output", required=True)
+    parser.add_argument("--digit-points", help="完整 digit_points.csv，嵌入 JSON 供逐位搜索使用")
     args = parser.parse_args()
     grouped = load_primary_relations(args.relations)
     code_map = build_code_map(grouped)
@@ -121,6 +122,14 @@ def main() -> int:
         "codeMapData": json.dumps(code_map, ensure_ascii=False, separators=(",", ":")),
     }
     output = Path(args.output)
+    candidates = ([Path(args.digit_points)] if args.digit_points else
+                  [Path(args.relations).parent / "digit_points.csv",
+                   Path(args.relations).parent.parent / "digit_points.csv"])
+    for candidate in candidates:
+        if candidate.is_file():
+            with candidate.open(encoding="utf-8-sig", newline="") as handle:
+                envelope["digitPoints"] = list(csv.DictReader(handle))
+            break
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(
         json.dumps(envelope, ensure_ascii=False, indent=2), encoding="utf-8"
