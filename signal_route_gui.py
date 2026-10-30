@@ -21,9 +21,9 @@ try:
     from PySide6.QtCore import QDateTime, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal
     from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontDatabase, QIcon, QStandardItem, QStandardItemModel
     from PySide6.QtWidgets import (
-        QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDateTimeEdit, QFileDialog, QFormLayout, QFrame,
+        QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QComboBox, QCompleter, QDateTimeEdit, QFileDialog, QFormLayout, QFrame,
         QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-        QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea,
+        QMainWindow, QMessageBox, QProgressBar, QPushButton, QRadioButton, QScrollArea,
         QSizePolicy, QSpinBox, QSplitter, QStackedWidget, QStyle, QTableView, QTabWidget,
         QTextBrowser, QToolButton, QVBoxLayout, QWidget,
     )
@@ -49,6 +49,29 @@ ORG_NAME = "TEEE"
 WINDOWS_APP_USER_MODEL_ID = "TEEE.SignalRouteAnalyzer"
 STATION_LOOKUP_API = "http://teeechina.xicp.net:10007/gis/v2/railway/fuzzySearchByName"
 SIDE_PANEL_WIDTH = 430
+
+SIGNAL_SOURCE_OPTIONS = {
+    "signal_api": (
+        "信号回放接口 · 设备 / 进路回放",
+        "支持信号、道岔、区段回放和进路分析。\n选择局点与时间范围，无需本地日志或码位配置。",
+    ),
+    "yd": (
+        "信号服务日志 · 设备 / 进路回放",
+        "支持信号、道岔、区段回放和进路分析。\n读取 replayYDSignal 日志，需要数据库码位或离线码位缓存。",
+    ),
+    "tdcs": (
+        "TDCS 日志 · 设备 / 进路回放",
+        "支持信号、道岔、区段回放和进路分析。\n读取 update cache 状态日志，需要数据库码位或离线码位缓存。",
+    ),
+    "whole_pack_hex": (
+        "互通完整报文 · 全量 / 变化回放",
+        "支持信号、道岔、区段回放、码位矩阵及变化包明细；暂不生成进路分析。\n使用 whole_pack_hex 全量和变化包，需要站场 JSON 或 Digit INI。",
+    ),
+    "record": (
+        "Record 全量日志 · 快照回放",
+        "支持全量时刻的信号、道岔、区段回放及码位矩阵；暂不生成进路分析。\n需要站场 JSON 或 Digit INI，快照之间保持上一时刻状态。",
+    ),
+}
 
 
 def application_icon_path() -> Path:
@@ -217,6 +240,17 @@ FIELD_TITLES = {
     "raw_old_value": "原始前值", "raw_new_value": "原始后值",
     "old_value": "原值", "new_value": "新值", "old_state": "原状态", "new_state": "新状态",
     "category": "异常类别", "detail": "异常详情",
+    "map_type": "要素类型", "map_code": "地图编码", "map_name": "要素名称",
+    "relation_count": "映射总数", "primary_count": "主状态数",
+    "primary_digit_names": "程序主映射名称", "primary_bit_positions": "程序主码位",
+    "primary_digit_addresses": "Digit AD地址", "condll_references": "CONDLL引用及地址",
+    "condll_source_line": "CONDLL来源行", "severity": "级别", "point": "相关码位",
+    "device_name": "码位/设备名称",
+    "end_time": "监测区间结束时间",
+    "condll_names": "CONDLL物理引用", "condll_logic_names": "CONDLL逻辑引用",
+    "condll_ref_count": "CONDLL引用数", "mapping_status": "核对状态",
+    "mapping_note": "核对说明", "map_function_type": "信号功能类型",
+    "map_attach": "信号附属属性",
     "source_file": "来源文件", "source_line": "来源行", "sequence": "完整性编号",
     "source_ip": "来源IP", "source_port": "来源端口",
     "whole_pack_hex": "被丢弃原始报文", "kept_source": "采用消息来源",
@@ -230,6 +264,7 @@ TABLE_FILES = {
     "信号事件": "signal_events.csv",
     "道岔事件": "switch_events.csv",
     "轨道事件": "track_events.csv",
+    "要素映射": "element_mapping.csv",
     "异常检测": "anomalies.csv",
     "丢弃消息": "discarded_messages.csv",
     "变化包状态": "change_events.csv",
@@ -357,6 +392,11 @@ class ResultTable(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 8, 0, 0)
         layout.setSpacing(8)
+        if name == "要素映射":
+            hint = QLabel("Digit模式：对照地图、Digit与同目录CONDLL。物理引用核对名称和AD；逻辑引用单独标记。点击要素名称定位，选中行查看完整引用（码位从0起）。")
+            hint.setWordWrap(True)
+            hint.setObjectName("muted")
+            layout.addWidget(hint)
         toolbar = QHBoxLayout()
         self.search = QLineEdit()
         self.search.setPlaceholderText("搜索当前表格…")
@@ -365,8 +405,14 @@ class ResultTable(QWidget):
         toolbar.addWidget(self.search, 1)
         self.kind_filter = QComboBox()
         self.kind_filter.addItems(["全部判定", "实际走行进路", "候选进路", "未解析"])
+        if name == "要素映射":
+            self.kind_filter.clear()
+            self.kind_filter.addItems(["全部状态", "需核对", "一致", "物理引用覆盖（有补充）", "未核验"])
+        elif name == "异常检测":
+            self.kind_filter.clear()
+            self.kind_filter.addItem("全部类别")
         self.kind_filter.currentTextChanged.connect(self.apply_filter)
-        self.kind_filter.setVisible(name == "进路分析")
+        self.kind_filter.setVisible(name in {"进路分析", "要素映射", "异常检测"})
         toolbar.addWidget(self.kind_filter)
         self.count_label = QLabel("0 条")
         self.count_label.setObjectName("muted")
@@ -377,7 +423,7 @@ class ResultTable(QWidget):
         toolbar.addWidget(self.load_more_button)
         self.copy_button = QPushButton("复制整条记录")
         self.copy_button.setEnabled(False)
-        self.copy_button.setVisible(name == "进路分析")
+        self.copy_button.setVisible(name in {"进路分析", "要素映射", "异常检测"})
         self.copy_button.clicked.connect(self.copy_current_row)
         toolbar.addWidget(self.copy_button)
         layout.addLayout(toolbar)
@@ -399,9 +445,9 @@ class ResultTable(QWidget):
         splitter.addWidget(self.table)
         self.detail = QTextBrowser()
         self.detail.setPlaceholderText("选择一行查看完整内容")
-        self.detail.setMaximumHeight(170)
+        self.detail.setMaximumHeight(280 if name in {"要素映射", "异常检测"} else 170)
         splitter.addWidget(self.detail)
-        splitter.setSizes([560, 130])
+        splitter.setSizes([500, 230] if name in {"要素映射", "异常检测"} else [560, 130])
         layout.addWidget(splitter, 1)
 
     def load_csv(self, path: Path) -> None:
@@ -412,6 +458,11 @@ class ResultTable(QWidget):
                 reader = csv.DictReader(fh)
                 self.headers = reader.fieldnames or []
                 self.rows = list(reader)
+        if self.name == "异常检测":
+            self.kind_filter.blockSignals(True)
+            self.kind_filter.clear()
+            self.kind_filter.addItems(["全部类别"] + sorted({row.get("category", "") for row in self.rows} - {""}))
+            self.kind_filter.blockSignals(False)
         self.apply_filter()
 
     def defer_csv(self, path: Path) -> None:
@@ -438,6 +489,15 @@ class ResultTable(QWidget):
                 continue
             if self.name == "进路分析" and kind != "全部判定" and row.get("route_kind") != kind:
                 continue
+            if self.name == "要素映射" and kind != "全部状态":
+                status = row.get("mapping_status", "")
+                if kind == "需核对":
+                    if status in {"一致", "物理引用覆盖（有补充）", "未核验"}:
+                        continue
+                elif status != kind:
+                    continue
+            if self.name == "异常检测" and kind != "全部类别" and row.get("category") != kind:
+                continue
             selected.append(index)
         self.proxy_rows = selected
         self.loaded_count = 0
@@ -450,6 +510,15 @@ class ResultTable(QWidget):
             [field for field in ROUTE_TABLE_FIELDS if field in self.headers]
             if self.name == "进路分析" else list(self.headers)
         )
+        if self.name == "要素映射":
+            self.table_headers = [field for field in (
+                "element_type", "element_name", "mapping_status", "primary_count",
+                "primary_digit_names", "primary_bit_positions", "mapping_note",
+            ) if field in self.headers]
+        elif self.name == "异常检测":
+            self.table_headers = [field for field in self.headers
+                                  if field not in {"object_code", "element_type", "station_code"}
+                                  and any(row.get(field) for row in self.rows)]
         titles = dict(FIELD_TITLES)
         if self.name == "信号事件":
             titles.update(old_value="转换前值", new_value="转换后值",
@@ -482,6 +551,13 @@ class ResultTable(QWidget):
                     if fallback_field:
                         value = row.get(fallback_field, "")
                 item = QStandardItem(str(value))
+                if field in {"detail", "mapping_note"}:
+                    item.setText(str(value).splitlines()[0] if value else "")
+                    item.setToolTip(str(value))
+                if field == "element_type":
+                    item.setText({"signal": "信号机", "switch": "道岔", "track": "轨道区段"}.get(value, value))
+                elif field == "severity":
+                    item.setText({"warning": "警告", "info": "提示", "error": "错误"}.get(value, value))
                 item.setEditable(False)
                 item.setData(source_index, Qt.ItemDataRole.UserRole)
                 if field in {
@@ -498,7 +574,10 @@ class ResultTable(QWidget):
                     color = {"实际走行进路": "#087f5b", "候选进路": "#b26a00", "未解析": "#b42318"}.get(row.get(field, ""))
                     if color:
                         item.setForeground(QColor(color))
-                if self.name == "异常检测" and field == "object_name" and value:
+                if field == "mapping_status":
+                    item.setForeground(QColor({"一致": "#087f5b", "物理引用覆盖（有补充）": "#168aad", "未核验": "#64748b"}.get(value, "#b26a00")))
+                if ((self.name == "异常检测" and field == "object_name")
+                        or (self.name == "要素映射" and field == "element_name")) and value:
                     item.setForeground(QColor("#087f80"))
                     link_font = item.font()
                     link_font.setUnderline(True)
@@ -533,13 +612,23 @@ class ResultTable(QWidget):
     def _adjust_columns(self) -> None:
         header = self.table.horizontalHeader()
         for col, field in enumerate(self.table_headers):
-            if field == "complete_signal_chain":
+            if self.name == "异常检测" and field == "point":
+                header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+                self.table.setColumnWidth(col, 170)
+            elif self.name == "要素映射" and field in {"primary_digit_names", "primary_bit_positions", "mapping_note"}:
+                header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+                self.table.setColumnWidth(col, 280 if field != "primary_bit_positions" else 190)
+            elif field == "complete_signal_chain":
                 header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
                 self.table.setColumnWidth(col, 280)
             elif field == "occupied_sequence":
                 header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
                 self.table.setColumnWidth(col, 230)
-            elif field in {"notes", "detail", "track_circuits", "required_switches"}:
+            elif field in {
+                "notes", "detail", "track_circuits", "required_switches",
+                "primary_digit_names", "primary_bit_positions", "condll_names",
+                "condll_logic_names", "mapping_note",
+            }:
                 header.setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
             else:
                 header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
@@ -558,13 +647,20 @@ class ResultTable(QWidget):
         self.copy_button.setEnabled(True)
         self.rowSelected.emit(row)
         parts = []
-        for field in self.headers:
+        detail_fields = list(self.headers)
+        if self.name in {"要素映射", "异常检测"}:
+            first_fields = (["mapping_status", "mapping_note", "condll_references",
+                             "primary_digit_names", "primary_bit_positions", "primary_digit_addresses"]
+                            if self.name == "要素映射" else ["detail", "category", "object_name", "point"])
+            detail_fields = [field for field in first_fields if field in self.headers] + [
+                field for field in self.headers if field not in first_fields]
+        for field in detail_fields:
             value = row.get(field, "")
             if value:
                 parts.append(
                     f"<tr><td style='color:#64748b;padding:4px 12px 4px 0;white-space:nowrap'>"
                     f"{html.escape(FIELD_TITLES.get(field, field))}</td>"
-                    f"<td style='padding:4px 0'>{html.escape(str(value))}</td></tr>"
+                    f"<td style='padding:4px 0'>{html.escape(str(value)).replace(chr(10), '<br>')}</td></tr>"
                 )
         self.detail.setHtml("<table cellspacing='0'>" + "".join(parts) + "</table>")
 
@@ -591,14 +687,14 @@ class ResultTable(QWidget):
 
     def _activate_device_cell(self, index: Any) -> None:
         if (
-            self.name != "异常检测"
+            self.name not in {"异常检测", "要素映射"}
             or not index.isValid()
             or index.column() >= len(self.table_headers)
-            or self.table_headers[index.column()] != "object_name"
+            or self.table_headers[index.column()] != ("element_name" if self.name == "要素映射" else "object_name")
         ):
             return
         row = _resolve_row(self.rows, self.model, index.row())
-        if row is not None and str(row.get("object_name", "")).strip():
+        if row is not None and str(row.get("element_name", row.get("object_name", ""))).strip():
             self.deviceActivated.emit(row)
 
     def select_route(self, route_id: str) -> bool:
@@ -826,12 +922,16 @@ class StationLookupWorker(QThread):
 
     def run(self) -> None:
         try:
+            if self.isInterruptionRequested():
+                return
             query = urlencode({
                 "t": int(time.time() * 1000),
                 "bureauCode": "",
             })
             with urlopen(f"{STATION_LOOKUP_API}?{query}", timeout=12) as response:
                 payload = json.loads(response.read().decode("utf-8"))
+            if self.isInterruptionRequested():
+                return
             if not payload.get("success"):
                 raise ValueError(payload.get("errmsg") or "站场查询接口返回失败")
 
@@ -910,6 +1010,9 @@ class MainWindow(QMainWindow):
         self.settings = QSettings(ORG_NAME, "SignalRouteAnalyzer")
         self.worker: AnalysisWorker | None = None
         self.station_lookup_worker: StationLookupWorker | None = None
+        self._station_lookup_query = ""
+        self._station_lookup_closing = False
+        self._station_lookup_pending = False
         self.current_output = ""
         self.current_map_file = ""
         self.results_fullscreen = False
@@ -921,6 +1024,7 @@ class MainWindow(QMainWindow):
         self.resize(1460, 900)
         self.setStyleSheet(APP_STYLE)
         self._build_ui()
+        self.map_path.edit.textChanged.connect(self._raw_config_changed)
         self._restore_settings()
 
     def _build_ui(self) -> None:
@@ -1008,16 +1112,33 @@ class MainWindow(QMainWindow):
         self.side_toggle_button.clicked.connect(self._toggle_side_panel)
         title_row.addWidget(self.side_toggle_button)
         layout.addLayout(title_row)
-        hint = QLabel("可选择多份日志，程序按帧时间自动拼接后再分析。")
-        hint.setObjectName("sectionHint")
-        layout.addWidget(hint)
+        source_group = QGroupBox("信号来源（单选）")
+        source_layout = QVBoxLayout(source_group)
+        source_layout.setSpacing(8)
+        self.signal_source_group = QButtonGroup(self)
+        self.signal_source_group.setExclusive(True)
+        self.signal_source_buttons = {}
+        for key, (label, capability) in SIGNAL_SOURCE_OPTIONS.items():
+            button = QRadioButton(label)
+            button.setToolTip(capability)
+            self.signal_source_group.addButton(button)
+            self.signal_source_buttons[key] = button
+            source_layout.addWidget(button)
+        self.signal_source_buttons["signal_api"].setChecked(True)
+        self.source_capability = QLabel()
+        self.source_capability.setWordWrap(True)
+        self.source_capability.setStyleSheet(
+            "color:#244e65;background:#edf7f7;border-radius:6px;padding:8px;font-weight:400;"
+        )
+        source_layout.addWidget(self.source_capability)
+        layout.addWidget(source_group)
 
         form = QFormLayout()
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
         form.setVerticalSpacing(9)
-        self.log_path = PathRow("信号/TDCS/whole_pack_hex 原始日志", "log")
+        self.log_path = PathRow("选择当前来源的日志", "log")
         self.map_path = PathRow("包含 <7位站码>.map 的文件夹", "map_dir")
         self.output_path = PathRow("结果输出目录", "dir")
         self.station_code = QLineEdit()
@@ -1028,10 +1149,17 @@ class MainWindow(QMainWindow):
         self.station_keyword.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.station_keyword.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.station_keyword.setMinimumContentsLength(18)
-        self.station_keyword.lineEdit().setPlaceholderText("输入名称/编码后回车查询")
+        self.station_keyword.lineEdit().setPlaceholderText("输入名称/编码自动搜索")
+        self.station_keyword.completer().setCompletionMode(QCompleter.CompletionMode.UnfilteredPopupCompletion)
+        self.station_lookup_timer = QTimer(self)
+        self.station_lookup_timer.setSingleShot(True)
+        self.station_lookup_timer.setInterval(300)
+        self.station_lookup_timer.timeout.connect(self.lookup_station)
+        self.station_keyword.lineEdit().textEdited.connect(self._queue_station_lookup)
         self.station_keyword.lineEdit().returnPressed.connect(self.lookup_station)
-        self.station_keyword.currentIndexChanged.connect(self._apply_station_lookup)
-        form.addRow("信号/TDCS日志（可多选）", self.log_path)
+        self.station_keyword.activated.connect(self._apply_station_lookup)
+        self.log_path_label = QLabel("日志文件（可多选）")
+        form.addRow(self.log_path_label, self.log_path)
         form.addRow("地图文件夹", self.map_path)
         form.addRow("站场名称/编码", self.station_keyword)
         form.addRow("7位站码", self.station_code)
@@ -1049,9 +1177,6 @@ class MainWindow(QMainWindow):
         self.cache_path = PathRow("code_map_cache.json", "json")
         layout.addWidget(self.cache_path)
 
-        self.raw_signal_check = QCheckBox("导入互通原始报文（whole_pack_hex）")
-        self.raw_signal_check.toggled.connect(self._toggle_raw_signal)
-        layout.addWidget(self.raw_signal_check)
         self.raw_signal_full_only_check = QCheckBox("仅全量信号回放")
         self.raw_signal_full_only_check.setToolTip("仅使用全量包更新信号、道岔和区段；两次全量之间保持上次状态。需重新分析生效。")
         layout.addWidget(self.raw_signal_full_only_check)
@@ -1059,10 +1184,6 @@ class MainWindow(QMainWindow):
         self.raw_signal_config_path.edit.textChanged.connect(self._raw_config_changed)
         layout.addWidget(self.raw_signal_config_path)
 
-        self.signal_api_check = QCheckBox("从信号回放接口获取数据（无需日志和码位）")
-        self.signal_api_check.setChecked(True)
-        self.signal_api_check.toggled.connect(self._toggle_signal_api)
-        layout.addWidget(self.signal_api_check)
         self.signal_api_group = QGroupBox("信号回放接口")
         api_form = QFormLayout(self.signal_api_group)
         api_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
@@ -1184,9 +1305,10 @@ class MainWindow(QMainWindow):
         self.stage_label.setWordWrap(True)
         footer_layout.addWidget(self.stage_label)
         outer_layout.addWidget(footer)
-        self._toggle_source(False)
-        self._toggle_signal_api(self.signal_api_check.isChecked())
-        self._toggle_raw_signal(self.raw_signal_check.isChecked())
+        self.signal_source_group.buttonToggled.connect(
+            lambda _button, checked: self._signal_source_changed() if checked else None
+        )
+        self._signal_source_changed()
         return outer
 
     def _build_content(self) -> QWidget:
@@ -1251,6 +1373,7 @@ class MainWindow(QMainWindow):
         route_table.rowActivated.connect(self._show_route_map)
         self.element_search.routeActivated.connect(self._activate_route)
         self.result_tables["异常检测"].deviceActivated.connect(self._show_anomaly_device)
+        self.result_tables["要素映射"].deviceActivated.connect(self._show_anomaly_device)
         self.full_signal_table = FullSignalTable()
         self.result_tab_indices[self.tabs.addTab(self.full_signal_table, "全量信号状态")] = self.full_signal_table
         self.tabs.currentChanged.connect(self._tab_changed)
@@ -1273,14 +1396,14 @@ class MainWindow(QMainWindow):
 
     def _show_anomaly_device(self, row: dict[str, str]) -> None:
         category = str(row.get("category", ""))
-        feature_type = (
+        feature_type = {"signal": "信号机", "switch": "道岔", "track": "轨道电路"}.get(row.get("element_type")) or (
             "信号机" if "信号" in category
             else "道岔" if "道岔" in category
             else "轨道电路" if "轨道" in category
             else ""
         )
-        code = str(row.get("object_code", ""))
-        name = str(row.get("object_name", ""))
+        code = str(row.get("element_code", row.get("object_code", "")))
+        name = str(row.get("element_name", row.get("object_name", "")))
         station_code = str(row.get("station_code", ""))
         # 先显示地图页，让图形视口完成布局；随后定位才能使用正确的可视尺寸。
         self.tabs.setCurrentIndex(self.map_tab_index)
@@ -1302,13 +1425,24 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, action)
 
     def _raw_config_changed(self, _text: str = "") -> None:
-        if not self.raw_signal_check.isChecked():
+        if self._selected_signal_source() not in ("whole_pack_hex", "record"):
             return
         config_path = self.raw_signal_config_path.edit.text().strip()
         try:
             if Path(config_path).suffix.lower() == ".ini":
                 from tyd_digit_parser import load_digit
                 load_digit(config_path)
+                from map_digit_relation import find_digit_stations
+                stations = find_digit_stations(config_path, self.map_path.edit.text().strip())
+                if len(stations) == 1:
+                    station = stations[0]
+                    self.station_lookup_timer.stop()
+                    self._station_lookup_pending = False
+                    self._station_lookup_query = ""
+                    self._set_station_candidates(stations, station["name"])
+                    self.station_keyword.setCurrentIndex(0)
+                    self.station_code.setText(station["station_code"])
+                    self.stage_label.setText("已按Digit配置匹配站场：" + station["name"])
                 return
             from raw_signal_decode import parse_config
             station, _, _ = parse_config(config_path)
@@ -1316,42 +1450,42 @@ class MainWindow(QMainWindow):
             return
         self.station_code.setText(station["code"][:7])
 
-    def _toggle_raw_signal(self, enabled: bool) -> None:
-        if not hasattr(self, "signal_api_check"):
-            return
-        if enabled:
-            self.signal_api_check.setChecked(False)
-            self._raw_config_changed()
-        self.raw_signal_config_path.setVisible(enabled)
-        self.raw_signal_full_only_check.setVisible(enabled)
-        self.offline_check.setEnabled(not enabled and not self.signal_api_check.isChecked())
-        self.station_filter_check.setEnabled(not enabled)
+    def _selected_signal_source(self) -> str:
+        return next(
+            key for key, button in self.signal_source_buttons.items()
+            if button.isChecked()
+        )
+
+    def _signal_source_changed(self) -> None:
+        source = self._selected_signal_source()
+        api = source == "signal_api"
+        raw = source in ("whole_pack_hex", "record")
+        local_states = source in ("yd", "tdcs")
+        self.source_capability.setText(SIGNAL_SOURCE_OPTIONS[source][1])
+        self.signal_api_group.setVisible(api)
+        self.log_path.setVisible(not api)
+        self.log_path_label.setVisible(not api)
+        self.log_path.setEnabled(not api)
+        self.log_path.edit.setPlaceholderText({
+            "yd": "replayYDSignal 日志；可多选并按时间拼接",
+            "tdcs": "update cache 状态日志；可多选并按时间拼接",
+            "whole_pack_hex": "whole_pack_hex 完整报文日志",
+            "record": "收到监测互联互通全量数据包的 Record 日志",
+        }.get(source, ""))
+        self.raw_signal_config_path.setVisible(raw)
+        self.raw_signal_full_only_check.setVisible(source == "whole_pack_hex")
+        self.station_filter_check.setVisible(local_states)
+        self.station_filter_check.setEnabled(local_states)
+        self.offline_check.setVisible(local_states)
+        self.offline_check.setEnabled(local_states)
         self._toggle_source(self.offline_check.isChecked())
+        if raw:
+            self._raw_config_changed()
 
     def _toggle_source(self, offline: bool) -> None:
-        if getattr(self, "raw_signal_check", None) and self.raw_signal_check.isChecked():
-            self.cache_path.setVisible(False)
-            self.db_group.setVisible(False)
-            return
-        if getattr(self, "signal_api_check", None) and self.signal_api_check.isChecked():
-            self.cache_path.setVisible(False)
-            self.db_group.setVisible(False)
-            return
-        self.cache_path.setVisible(offline)
-        self.db_group.setVisible(not offline)
-
-    def _toggle_signal_api(self, enabled: bool) -> None:
-        if enabled and hasattr(self, "raw_signal_check"):
-            self.raw_signal_check.setChecked(False)
-        self.signal_api_group.setVisible(enabled)
-        self.log_path.setEnabled(not enabled)
-        self.offline_check.setEnabled(not enabled and not self.raw_signal_check.isChecked())
-        self.cache_path.setEnabled(not enabled)
-        self.db_group.setEnabled(not enabled)
-        if enabled:
-            self._toggle_source(False)
-        else:
-            self._toggle_source(self.offline_check.isChecked())
+        local_states = self._selected_signal_source() in ("yd", "tdcs")
+        self.cache_path.setVisible(local_states and offline)
+        self.db_group.setVisible(local_states and not offline)
 
     def _apply_signal_endpoint(self, index: int) -> None:
         option = self.signal_api_endpoint.itemData(index)
@@ -1452,47 +1586,98 @@ class MainWindow(QMainWindow):
             return
         super().keyPressEvent(event)
 
+    def _queue_station_lookup(self, text: str) -> None:
+        self.station_lookup_timer.stop()
+        index = self.station_keyword.findText(text)
+        if index >= 0:
+            self._apply_station_lookup(index)
+            return
+        self._station_lookup_pending = bool(text.strip())
+        # Remove candidates for the previous keyword without changing the edit.
+        self.station_keyword.completer().popup().hide()
+        self._set_station_candidates([], text)
+        self.station_keyword.lineEdit().setPlaceholderText("输入名称/编码自动搜索")
+        self.station_keyword.setToolTip("")
+        if text.strip():
+            self.station_lookup_timer.start()
+
     def lookup_station(self) -> None:
-        """从 GIS 接口查询站场，并将候选项显示在输入框下拉列表中。"""
+        """Debounce typing and query in the background without locking the edit."""
+        self.station_lookup_timer.stop()
+        current_text = self.station_keyword.currentText().strip()
+        if not current_text or self._station_lookup_closing:
+            return
+        index = self.station_keyword.findText(current_text)
+        if index >= 0:
+            self._apply_station_lookup(index)
+            return
         if self.station_lookup_worker is not None:
+            # Its finished handler will start the latest keyword if necessary.
+            return
+        self._station_lookup_pending = False
+        self._station_lookup_query = current_text
+        worker = StationLookupWorker(current_text, self)
+        self.station_lookup_worker = worker
+        worker.succeeded.connect(self._on_station_lookup_success)
+        worker.failed.connect(self._on_station_lookup_failure)
+        worker.finished.connect(self._finish_station_lookup)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _finish_station_lookup(self) -> None:
+        self.station_lookup_worker = None
+        if self._station_lookup_closing:
+            self.close()
             return
         current_text = self.station_keyword.currentText().strip()
-        self.station_keyword.setEnabled(False)
-        self.station_keyword.lineEdit().setPlaceholderText("正在查询站场…")
-        self.station_lookup_worker = StationLookupWorker(current_text, self)
-        self.station_lookup_worker.succeeded.connect(self._on_station_lookup_success)
-        self.station_lookup_worker.failed.connect(self._on_station_lookup_failure)
-        self.station_lookup_worker.finished.connect(self.station_lookup_worker.deleteLater)
-        self.station_lookup_worker.start()
+        if (self._station_lookup_pending and current_text
+                and current_text.casefold() != self._station_lookup_query.casefold()
+                and not self.station_lookup_timer.isActive()):
+            self.lookup_station()
 
-    def _on_station_lookup_success(self, stations: object, notice: str) -> None:
-        self.station_lookup_worker = None
-        self.station_keyword.setEnabled(True)
-        self.station_keyword.lineEdit().setPlaceholderText("输入名称/编码后回车查询")
-        self.station_keyword.blockSignals(True)
+    def _set_station_candidates(self, stations: object, text: str) -> None:
+        editor = self.station_keyword.lineEdit()
+        cursor = editor.cursorPosition()
+        blocked = self.station_keyword.blockSignals(True)
         self.station_keyword.clear()
         for station in stations:
             name = station["name"] or "未命名站场"
             display = f"{name}（{station['code']}，站码 {station['station_code']}）"
             self.station_keyword.addItem(display, station["station_code"])
         self.station_keyword.setCurrentIndex(-1)
-        self.station_keyword.blockSignals(False)
+        self.station_keyword.setEditText(text)
+        editor.setCursorPosition(min(cursor, len(text)))
+        self.station_keyword.blockSignals(blocked)
+
+    def _on_station_lookup_success(self, stations: object, notice: str) -> None:
+        text = self.station_keyword.currentText()
+        if self._station_lookup_closing or text.strip().casefold() != self._station_lookup_query.casefold():
+            return
+        self._set_station_candidates(stations, text)
         if stations:
-            self.station_keyword.showPopup()
+            self.station_keyword.setToolTip("")
+            # A completer popup keeps keyboard input in the editable field.
+            if self.station_keyword.lineEdit().hasFocus():
+                completer = self.station_keyword.completer()
+                completer.setCompletionPrefix(text)
+                completer.complete()
         else:
-            self.station_keyword.lineEdit().setPlaceholderText("未找到匹配站场，请重新输入")
-        self.station_keyword.setFocus()
+            self.station_keyword.setToolTip("未找到匹配站场，请继续输入名称或编码")
         if notice:
             self.stage_label.setText(notice)
+        elif self.stage_label.text().startswith("站场查询失败"):
+            self.stage_label.setText(f"找到 {len(stations)} 个匹配站场")
 
     def _on_station_lookup_failure(self, message: str) -> None:
-        self.station_lookup_worker = None
-        self.station_keyword.setEnabled(True)
-        self.station_keyword.lineEdit().setPlaceholderText("输入名称/编码后回车查询")
-        self.station_keyword.setFocus()
-        QMessageBox.warning(self, "站场查询失败", message)
+        if (self._station_lookup_closing or self.station_keyword.currentText().strip().casefold()
+                != self._station_lookup_query.casefold()):
+            return
+        self.station_keyword.setToolTip("站场查询失败：" + message)
+        self.stage_label.setText("站场查询失败，请继续输入或按回车重试：" + message)
 
     def _apply_station_lookup(self, index: int) -> None:
+        self.station_lookup_timer.stop()
+        self._station_lookup_pending = False
         if index < 0:
             return
         station_code = self.station_keyword.itemData(index)
@@ -1520,13 +1705,20 @@ class MainWindow(QMainWindow):
         self.station_filter_check.setChecked(
             self.settings.value("filter_station_logs", True, type=bool)
         )
-        self.signal_api_check.setChecked(
-            self.settings.value("use_signal_api", True, type=bool)
-        )
+        self.offline_check.setChecked(self.settings.value("use_offline_code_map", False, type=bool))
+        self.cache_path.edit.setText(self.settings.value("cache_path", ""))
         self.raw_signal_config_path.edit.setText(self.settings.value("raw_signal_config", ""))
         self.raw_signal_full_only_check.setChecked(self.settings.value("raw_signal_full_only", False, type=bool))
-        self.raw_signal_check.setChecked(self.settings.value("use_raw_signal", False, type=bool))
-        self._toggle_raw_signal(self.raw_signal_check.isChecked())
+        source = str(self.settings.value("signal_source", ""))
+        if source not in self.signal_source_buttons:
+            if self.settings.value("use_raw_signal", False, type=bool):
+                source = "whole_pack_hex"
+            elif self.settings.value("use_signal_api", True, type=bool):
+                source = "signal_api"
+            else:
+                source = "yd"
+        self.signal_source_buttons[source].setChecked(True)
+        self._signal_source_changed()
         self.pg_host.setText(self.settings.value("pg_host", "10.0.1.187"))
         self.pg_port.setText(self.settings.value("pg_port", "5432"))
         self.pg_db.setText(self.settings.value("pg_db", "teee_signal_dc"))
@@ -1602,9 +1794,13 @@ class MainWindow(QMainWindow):
             "signal_api_range_minutes", self.signal_api_range_minutes.value()
         )
         self.settings.setValue("filter_station_logs", self.station_filter_check.isChecked())
-        self.settings.setValue("use_signal_api", self.signal_api_check.isChecked())
+        source = self._selected_signal_source()
+        self.settings.setValue("signal_source", source)
+        self.settings.setValue("use_signal_api", source == "signal_api")
+        self.settings.setValue("use_offline_code_map", self.offline_check.isChecked())
+        self.settings.setValue("cache_path", self.cache_path.edit.text().strip())
         self.settings.setValue("raw_signal_full_only", self.raw_signal_full_only_check.isChecked())
-        self.settings.setValue("use_raw_signal", self.raw_signal_check.isChecked())
+        self.settings.setValue("use_raw_signal", source in ("whole_pack_hex", "record"))
         self.settings.setValue("raw_signal_config", self.raw_signal_config_path.edit.text().strip())
         geometry = (
             self._results_previous_geometry
@@ -1623,8 +1819,9 @@ class MainWindow(QMainWindow):
             raise ValueError(f"{label}必须是大于 0 的数字") from exc
 
     def _validate(self) -> Namespace:
-        api_mode = self.signal_api_check.isChecked()
-        raw_mode = self.raw_signal_check.isChecked()
+        source = self._selected_signal_source()
+        api_mode = source == "signal_api"
+        raw_mode = source in ("whole_pack_hex", "record")
         log_values = [
             item.strip() for line in self.log_path.edit.text().splitlines()
             for item in line.split(";") if item.strip()
@@ -1650,6 +1847,8 @@ class MainWindow(QMainWindow):
                 if Path(raw_config or "").suffix.lower() == ".ini":
                     from tyd_digit_parser import load_digit
                     load_digit(raw_config or "")
+                    if len(log_paths) > 1:
+                        raise ValueError("Digit INI 模式一次只能选择一份日志")
                     raw_station = None
                 else:
                     from raw_signal_decode import parse_config
@@ -1664,7 +1863,7 @@ class MainWindow(QMainWindow):
         if len(station) != 7 or not station.isdigit():
             raise ValueError("请输入7位数字站码，例如 0923483")
         map_file = resolve_map_path(map_dir, station)
-        offline = self.offline_check.isChecked()
+        offline = source in ("yd", "tdcs") and self.offline_check.isChecked()
         signal_api_option = self.signal_api_endpoint.currentData() if api_mode else {}
         signal_api_url = signal_api_option.get("url", "") if signal_api_option else ""
         signal_api_start_ts = signal_api_end_ts = None
@@ -1691,9 +1890,10 @@ class MainWindow(QMainWindow):
         return Namespace(
             log=first_log, logs=[str(path) for path in log_paths],
             map=str(map_file), station_code=[station], output_dir=output,
-            encoding="utf-8", filter_station_logs=self.station_filter_check.isChecked() and not raw_mode,
+            encoding="utf-8", signal_source=source,
+            filter_station_logs=self.station_filter_check.isChecked() and source in ("yd", "tdcs"),
             raw_signal_config=raw_config,
-            raw_signal_full_only=raw_mode and self.raw_signal_full_only_check.isChecked(),
+            raw_signal_full_only=source == "record" or (raw_mode and self.raw_signal_full_only_check.isChecked()),
             code_map_json=cache, pg_host=self.pg_host.text().strip(),
             pg_port=5432 if (api_mode or raw_mode or offline) else int(self._number(self.pg_port, "端口", int)), pg_db=self.pg_db.text().strip(),
             pg_user=self.pg_user.text().strip(), pg_password=self.pg_password.text(),
@@ -1731,6 +1931,7 @@ class MainWindow(QMainWindow):
         self.stage_label.setText("正在启动分析任务…")
         self.log_view.clear()
         self.log_view.append("<b>任务已启动</b>")
+        self.log_view.append(f"信号来源：{SIGNAL_SOURCE_OPTIONS[args.signal_source][0]}")
         if args.signal_api_url:
             start_text = datetime.fromtimestamp(args.signal_api_start_ts).strftime(
                 "%Y-%m-%d %H:%M:%S"
@@ -1747,10 +1948,12 @@ class MainWindow(QMainWindow):
             )
         else:
             self.log_view.append(f"日志：共 {len(args.logs)} 份，按时间自动拼接")
-        if args.raw_signal_config and args.raw_signal_full_only:
+        if args.signal_source == "record":
+            self.log_view.append("Record 全量快照回放：快照之间保持上一时刻状态")
+        elif args.raw_signal_config and args.raw_signal_full_only:
             self.log_view.append("仅全量信号回放：忽略增量更新，两次全量之间保持上次状态")
         if args.raw_signal_config:
-            self.log_view.append("原始互通报文：使用配置 JSON 解码，无需数据库；时间轴采用日志接收时间")
+            self.log_view.append("互通报文 / Record 全量日志：使用站场 JSON 或 Digit INI 解码，无需数据库；时间轴采用日志接收时间")
         if args.filter_station_logs:
             self.log_view.append(f"预筛：按站码 {args.station_code[0]} 提取本场信号日志")
         for index, log_file in enumerate(args.logs, 1):
@@ -1865,6 +2068,13 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self, "任务正在运行", "分析线程尚未结束，请等待任务完成后再关闭窗口。"
             )
+            event.ignore()
+            return
+        self.station_lookup_timer.stop()
+        if self.station_lookup_worker is not None:
+            self._station_lookup_closing = True
+            self.station_lookup_worker.requestInterruption()
+            self.hide()
             event.ignore()
             return
         self._save_settings()

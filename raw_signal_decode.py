@@ -18,11 +18,23 @@ import re
 import struct
 from zoneinfo import ZoneInfo
 
+from interop_record import decode_record_log, is_record_log
+
 SIGNAL_SUFFIX_CODES = {
     "H": 1, "L": 2, "LL": 2, "B": 3, "A": 4, "U": 5, "UU": 6,
     "USU": 7, "HS": 8, "BR": 8, "BS": 9, "LS": 10, "US": 11,
     "LU": 12, "HB": 13,
 }
+
+
+def digit_signal_aspect_code(suffix: str, function_type=0, attach=0) -> int | None:
+    """A standalone shunting signal's closed H indication is a blue lamp."""
+    code = SIGNAL_SUFFIX_CODES.get(suffix)
+    if code == 1 and str(function_type) == "5" and str(attach) != "1":
+        return 4
+    return code
+
+
 SIGNAL_ASPECT_LABELS = {
     -1: "未知/数据不完整", 1: "红灯·关闭", 2: "绿灯·开放", 3: "白灯·开放",
     4: "蓝灯·关闭", 5: "黄灯", 6: "双黄", 7: "黄闪黄", 8: "红闪/调车蓝闪",
@@ -77,6 +89,7 @@ def decode_packet(raw: bytes, *, allow_full_padding: bool = False) -> dict:
         for (word,) in struct.iter_unpack("<H", payload):
             changes.append((word & 0x7FFF, word >> 15))
     return {"kind": kind, "count": count, "epoch": epoch,
+            "declaredCount": count, "countSource": "protocol", "sourceFormat": "whole_pack_hex",
             "sequence": struct.unpack_from("<I", raw, len(raw) - 5)[0],
             "sourceCode": raw[4:7].decode("ascii"),
             "targetCode": raw[1:4].decode("ascii"),
@@ -98,6 +111,7 @@ def parse_config(path: str | Path) -> tuple[dict, list[dict], dict[int, dict]]:
     table = config["codeMapData"]
     if isinstance(table, str):
         table = json.loads(table)
+    signal_metadata = table.get("signalMetadata") or {}
     logic = {int(item["logicIndex"]): item for item in table.get("logicList", [])}
     for item in logic.values():
         if int(item["operaType"]) not in (0, 1, 2, 3):
@@ -110,8 +124,11 @@ def parse_config(path: str | Path) -> tuple[dict, list[dict], dict[int, dict]]:
             if kind != "track":
                 device["refs"] = [_ref(text, light=True) for text in cells[2:]]
                 if kind == "signal" and config.get("mappingOnly"):
+                    metadata = signal_metadata.get(device["name"], {})
                     device["refs"] = [
-                        {**ref, "code": SIGNAL_SUFFIX_CODES[ref["name"].rsplit("-", 1)[-1]]}
+                        {**ref, "code": digit_signal_aspect_code(
+                            ref["name"].rsplit("-", 1)[-1],
+                            metadata.get("functionType", 0), metadata.get("attach", 0))}
                         for ref in device["refs"]
                         if ref["name"].rsplit("-", 1)[-1] in SIGNAL_SUFFIX_CODES
                     ]
@@ -291,8 +308,10 @@ def export_full_signal_matrix(data: dict, path: str | Path) -> None:
             writer.writerow([*metadata, *values])
 
 
-def build_data(log_paths: str | Path | Iterable[str | Path], config_path: str | Path, *, full_only: bool = False) -> dict:
+def build_data(log_paths: str | Path | Iterable[str | Path], config_path: str | Path, *, full_only: bool = False, source_format: str = "auto") -> dict:
     """Decode one or more raw logs and merge them in report-time order."""
+    if source_format not in ("auto", "whole_pack_hex", "record"):
+        raise ValueError(f"不支持的原始信号来源: {source_format}")
     station, devices, logic = parse_config(config_path)
     if isinstance(log_paths, (str, Path)):
         sources = [Path(log_paths)]
@@ -310,7 +329,10 @@ def build_data(log_paths: str | Path | Iterable[str | Path], config_path: str | 
         with source_path.open("r", encoding="utf-8-sig", errors="replace") as source:
             for source_line, line in enumerate(source, 1):
                 sequential_line += 1
-                if "whole_pack_hex:" not in line:
+                is_record = is_record_log(line)
+                if "whole_pack_hex:" not in line and not is_record:
+                    continue
+                if source_format != "auto" and source_format != ("record" if is_record else "whole_pack_hex"):
                     continue
                 counts["rawRecords"] += 1
                 log_time_match = re.search(
@@ -322,8 +344,8 @@ def build_data(log_paths: str | Path | Iterable[str | Path], config_path: str | 
                 )
                 source_ip = endpoint_match.group(1) if endpoint_match else ""
                 source_port = endpoint_match.group(2) if endpoint_match else ""
-                match = re.search(r"whole_pack_hex:\s*((?:[0-9a-fA-F]{2}(?:\s+|$))+)", line)
-                if not match:
+                match = re.search(r"whole_pack_hex:\s*((?:[0-9a-fA-F]{2}(?:\s+|$))+)", line) if not is_record else None
+                if not match and not is_record:
                     raw_text = line.split("whole_pack_hex:", 1)[1].strip()
                     issues.append({
                         "line": sequential_line, "file": str(source_path),
@@ -347,11 +369,40 @@ def build_data(log_paths: str | Path | Iterable[str | Path], config_path: str | 
                     })
                     counts["invalidRecords"] += 1
                     continue
-                raw_text = " ".join(match.group(1).split()).upper()
-                raw = bytes.fromhex(raw_text)
-                if raw in seen:
+                raw_text = line.rsplit("hex:", 1)[-1].strip() if is_record else " ".join(match.group(1).split()).upper()
+                try:
+                    if is_record:
+                        packet = decode_record_log(line)
+                        raw = packet["payload"]
+                        raw_text = raw.hex(" ").upper()
+                    else:
+                        raw = bytes.fromhex(raw_text)
+                        packet = decode_packet(raw, allow_full_padding=True)
+                    if packet["sourceCode"] != station["sourceCode"]:
+                        raise ValueError(
+                            f"源站{packet['sourceCode']}不符合配置{station['sourceCode']}"
+                        )
+                except (ValueError, UnicodeDecodeError, struct.error) as error:
+                    issues.append({
+                        "line": sequential_line, "file": str(source_path),
+                        "sourceLine": source_line, "type": "invalid",
+                        "logTime": log_time, "sourceIp": source_ip,
+                        "sourcePort": source_port, "message": str(error),
+                    })
+                    discarded.append({
+                        "type": "invalid", "logTime": log_time,
+                        "file": str(source_path), "sourceLine": source_line,
+                        "sourceIp": source_ip, "sourcePort": source_port,
+                        "wholeHex": raw_text, "keptWholeHex": "",
+                        "keptFile": "", "keptSourceLine": "", "reason": str(error),
+                    })
+                    counts["invalidRecords"] += 1
+                    continue
+                # Equal bitmaps at later times are legitimate full snapshots.
+                identity = ("record", packet["sourceCode"], packet["epoch"], log_time, raw) if is_record else raw
+                if identity in seen:
                     counts["duplicateRecords"] += 1
-                    kept = seen[raw]
+                    kept = seen[identity]
                     discarded.append({
                         "type": "exactDuplicate",
                         "logTime": log_time,
@@ -369,41 +420,13 @@ def build_data(log_paths: str | Path | Iterable[str | Path], config_path: str | 
                         "reason": "与先前收到的报文逐字节完全相同",
                     })
                     continue
-                seen[raw] = {
+                seen[identity] = {
                     "file": str(source_path),
                     "sourceLine": source_line,
                     "sourceIp": source_ip,
                     "sourcePort": source_port,
                     "wholeHex": raw_text,
                 }
-                try:
-                    packet = decode_packet(raw, allow_full_padding=True)
-                    if packet["sourceCode"] != station["sourceCode"]:
-                        raise ValueError(
-                            f"源站{packet['sourceCode']}不符合配置{station['sourceCode']}"
-                        )
-                except (ValueError, UnicodeDecodeError, struct.error) as error:
-                    issues.append({
-                        "line": sequential_line, "file": str(source_path),
-                        "sourceLine": source_line, "type": "invalid",
-                        "logTime": log_time, "sourceIp": source_ip,
-                        "sourcePort": source_port, "message": str(error),
-                    })
-                    discarded.append({
-                        "type": "invalid",
-                        "logTime": log_time,
-                        "file": str(source_path),
-                        "sourceLine": source_line,
-                        "sourceIp": source_ip,
-                        "sourcePort": source_port,
-                        "wholeHex": raw_text,
-                        "keptWholeHex": "",
-                        "keptFile": "",
-                        "keptSourceLine": "",
-                        "reason": str(error),
-                    })
-                    counts["invalidRecords"] += 1
-                    continue
                 packet.update(
                     logLine=sequential_line,
                     sourceIndex=source_index,
@@ -412,15 +435,17 @@ def build_data(log_paths: str | Path | Iterable[str | Path], config_path: str | 
                     sourceIp=source_ip,
                     sourcePort=source_port,
                 )
-                seen[raw].update({
+                seen[identity].update({
                     "sequence": packet["sequence"],
                     "kind": packet["kind"],
                     "count": packet["count"],
                     "epoch": packet["epoch"],
                 })
                 packet["wholeHex"] = raw_text
-                packet["logTime"] = log_time
+                packet["logTime"] = log_time or datetime.fromtimestamp(packet["epoch"], LOCAL_ZONE).strftime("%Y-%m-%d %H:%M:%S")
                 packets.append(packet)
+    if source_format != "auto" and not packets:
+        raise ValueError(f"日志中未发现所选信号来源 {source_format} 的有效报文，请检查来源选择和日志内容")
     # One receiver logs the original 1196-bit frame; the other sometimes logs
     # an extended 1240-bit copy with one extra zero byte. Collapse ONLY when
     # time, integrity number, header and every bit of the shorter frame agree.
@@ -429,6 +454,8 @@ def build_data(log_paths: str | Path | Iterable[str | Path], config_path: str | 
     groups = {}
     for packet in packets:
         key = (packet["sourceCode"], packet["targetCode"], packet["kind"], packet["epoch"], packet["sequence"])
+        if packet["sourceFormat"] == "record":
+            key += (packet["logLine"],)
         groups.setdefault(key, []).append(packet)
     packets = []
     for group in groups.values():
@@ -504,7 +531,8 @@ def build_data(log_paths: str | Path | Iterable[str | Path], config_path: str | 
     for packet in packets:
         sequence, kind = packet["sequence"], packet["kind"]
         gap, missing = False, 0
-        if previous is not None and sequence != previous + 1:
+        continuous_sequence = previous is not None and sequence is not None and sequence == previous + 1
+        if previous is not None and sequence is not None and sequence != previous + 1:
             gap = True
             if sequence > previous + 1:
                 missing = sequence - previous - 1
@@ -525,8 +553,10 @@ def build_data(log_paths: str | Path | Iterable[str | Path], config_path: str | 
             counts["skippedChangeFrames"] += 1
             continue
         if kind == "full":
+            if packet["sourceFormat"] == "record":
+                counts["recordFrames"] += 1
             new_bits = {point: (packet["payload"][point // 8] >> (point % 8)) & 1 for point in range(packet["count"])}
-            if baseline and not gap and not full_only:
+            if baseline and continuous_sequence and not full_only:
                 mismatches = [point for point, value in bits.items() if point in new_bits and new_bits[point] != value]
                 if mismatches:
                     counts["fullMismatchEvents"] += 1
@@ -559,6 +589,7 @@ def build_data(log_paths: str | Path | Iterable[str | Path], config_path: str | 
         frame = {key: packet[key] for key in (
             "epoch", "sequence", "kind", "count", "logLine", "logTime",
             "sourceIp", "sourcePort",
+            "sourceFormat", "countSource", "declaredCount",
         )}
         frame.update(time=datetime.fromtimestamp(packet["epoch"], LOCAL_ZONE).strftime("%Y-%m-%d %H:%M:%S"),
                      states=states, changed=changed, gap=gap, missingPackets=missing,
@@ -575,6 +606,8 @@ def build_data(log_paths: str | Path | Iterable[str | Path], config_path: str | 
                 "deviceTransitions"):
         summary.setdefault(key, 0)
     summary["discardedMessages"] = len(discarded)
+    summary["recordFrames"] = counts["recordFrames"]
+    summary["recordCountNote"] = "Record路数按字节容量计算，末字节可能包含填充位；原始声明路数与完整性编号未知"
     summary.update(fullOnly=full_only, skippedChangeFrames=counts["skippedChangeFrames"], uniqueFrames=len(frames), deviceCounts=dict(Counter(device["kind"] for device in devices)),
                    pointCount=total_points, logicCount=len(logic), timezone="Asia/Shanghai",
                    inputFiles=[str(path) for path in sources],
@@ -586,7 +619,7 @@ def build_data(log_paths: str | Path | Iterable[str | Path], config_path: str | 
     return {"station": station, "devices": devices, "logic": list(logic.values()), "frames": frames,
             "digitPoints": load_snapshot_digit_points(config_path, devices),
             "summary": summary, "issues": issues, "discarded": discarded, "change_events": change_events,
-            "method": "CL01互通17/80全量与17/81增量；零基码位，字节内低位在前；编号不连续仅记录、不清空累计状态；信号/道岔按配置首个命中，区段红光优先白光；完整性编号不是CRC。"}
+            "method": "CL01互通17/80全量、17/81增量及Record全量位图；零基码位，字节内低位在前；Record按字节容量解码，实际声明路数与完整性编号未知，不做编号连续性核验；编号不连续仅记录、不清空累计状态；信号/道岔按配置首个命中，区段红光优先白光；完整性编号不是CRC。"}
 
 
 def main() -> None:

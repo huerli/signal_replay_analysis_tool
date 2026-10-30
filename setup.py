@@ -64,6 +64,7 @@ setup(
                 "signal_route_extractor",
                 "signal_route_map",
                 "raw_signal_decode",
+                "interop_record",
                 "full_signal_table",
             ],
             "excludes": [

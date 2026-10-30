@@ -360,6 +360,19 @@ if __name__ == '__main__':
 
 
 class DigitSwitchOccupancyTests(unittest.TestCase):
+    def test_digit_track_states_distinguish_clear_occupied_and_missing_bits(self):
+        from signal_route_extractor import _digit_replay_value
+        related = [dict(relation_suffix=suffix, digit_bit_position=i, qualifier="")
+                   for i, suffix in enumerate(("H", "B"))]
+        for bits, expected in (({0: 0, 1: 0}, 0), ({0: 1, 1: 0}, 1),
+                               ({0: 0, 1: 1}, 2), ({0: 1, 1: 1}, 1),
+                               ({0: 0}, -1), ({1: 1}, -1), ({}, -1)):
+            with self.subTest(bits=bits):
+                self.assertEqual(_digit_replay_value("track", related, bits), expected)
+        # One missing indication is insufficient to establish a clear section.
+        self.assertEqual(_digit_replay_value("track", related[:1], {0: 0}), -1)
+        self.assertEqual(_digit_replay_value("track", [], {}), -1)
+
     def test_complete_turnout_section_name_decodes_its_own_occupancy(self):
         from map_digit_relation import build_relations, canonical_name
         from tyd_digit_parser import DigitPoint
@@ -373,7 +386,7 @@ class DigitSwitchOccupancyTests(unittest.TestCase):
             self.assertEqual([r["relation_suffix"] for r in rows], ["QH", "QB"])
             self.assertTrue(all(r["is_primary"] for r in rows))
             for bits, expected in (({0: 1, 1: 0}, 1), ({0: 0, 1: 1}, 2),
-                                   ({0: 0, 1: 0}, 0), ({0: 1, 1: 1}, -1), ({0: 0}, -1)):
+                                   ({0: 0, 1: 0}, 0), ({0: 1, 1: 1}, 1), ({0: 0}, -1)):
                 self.assertEqual(_digit_replay_value("track", rows, bits), expected)
 
     def test_grouped_occupancy_and_unknown_bits(self):
@@ -388,7 +401,7 @@ class DigitSwitchOccupancyTests(unittest.TestCase):
         self.assertEqual({r["map_name"] for r in relations}, {"21", "25"})
         rows = [r for r in relations if r["map_name"] == "21"]
         for bits, expected in (({0: 1, 1: 0}, 1), ({0: 0, 1: 1}, 2),
-                               ({0: 0, 1: 0}, 0), ({0: 1, 1: 1}, -1),
+                               ({0: 0, 1: 0}, 0), ({0: 1, 1: 1}, 1),
                                ({0: 0}, -1)):
             self.assertEqual(_digit_switch_occupancy(rows, bits), expected)
 

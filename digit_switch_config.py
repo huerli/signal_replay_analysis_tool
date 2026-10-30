@@ -3,8 +3,12 @@ from pathlib import Path
 
 
 def load_switch_config(digit_path, points):
-    candidates = [p for p in Path(digit_path).parent.iterdir()
-                  if p.name.lower() == 'condll.ini']
+    path = Path(digit_path)
+    stem = path.stem
+    prefix = stem[:-5] if stem.lower().endswith('digit') else stem
+    siblings = {p.name.casefold(): p for p in path.parent.iterdir() if p.is_file()}
+    candidates = [siblings[name.casefold()] for name in (prefix + 'CONDLL.ini', 'CONDLL.ini')
+                  if name.casefold() in siblings]
     if not candidates:
         return None
     raw = candidates[0].read_bytes()
@@ -92,4 +96,4 @@ def configured_occupancy(config, name, states):
         pair = evaluate(first), evaluate(second)
     except (KeyError, ValueError, TypeError):
         return -1
-    return {(0, 0): 0, (1, 0): 1, (0, 1): 2}.get(pair, -1)
+    return {(0, 0): 0, (1, 0): 1, (0, 1): 2, (1, 1): 1}.get(pair, -1)

@@ -25,8 +25,8 @@ from PySide6.QtWidgets import (
 
 from raw_signal_decode import SIGNAL_ASPECT_LABELS, SIGNAL_ASPECT_COLORS
 
-SIGNAL_MAX_SCALE = 0.30
-SIGNAL_FIT_SCALE = 0.12
+SIGNAL_MAX_SCALE = 0.42
+SIGNAL_FIT_SCALE = 0.25
 MAP_BASE_COLOR = "#5578b6"
 TRACK_BASE_COLOR = "#85a0d9"
 DEFAULT_MAP_TEXT_SIZE = 8.0
@@ -69,7 +69,7 @@ def detail_labels_visible(zoom_percent: float, threshold_percent: float) -> bool
 
 
 def signal_icon_scale(zoom_percent: float) -> float:
-    """Grow more slowly than track spacing and cap the 66x64 signal canvas."""
+    """Keep lamps readable at station fit (9 px), capped at about 15 px."""
     return min(SIGNAL_MAX_SCALE, SIGNAL_FIT_SCALE * math.sqrt(max(0.0, zoom_percent) / 100.0))
 
 

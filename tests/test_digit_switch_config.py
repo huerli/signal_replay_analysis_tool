@@ -24,8 +24,26 @@ class SwitchConfigTests(unittest.TestCase):
         for name in ('75', '77'):
             self.assertEqual(configured_occupancy(config, name, {0: 1, 1: 0}), 1)
             self.assertEqual(configured_occupancy(config, name, {0: 0, 1: 1}), 2)
+            self.assertEqual(configured_occupancy(config, name, {0: 1, 1: 1}), 1)
+            self.assertEqual(configured_occupancy(config, name, {0: 0, 1: 0}), 0)
             self.assertEqual(configured_occupancy(config, name, {0: 0}), -1)
         self.assertEqual(configured_occupancy(config, '7', {0: 1, 1: 0}), -1)
+
+    def test_station_named_condll_matches_selected_digit_before_generic_file(self):
+        points = [DigitPoint(1, 'red', 10, 0, 1, 271),
+                  DigitPoint(2, 'white', 20, 0, 1, 271)]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / '榆社西Digit.ini'
+            (root / '榆社西CONDLL.ini').write_text(
+                '[道岔]\n1=0,5,5-L;0;0,5-U;0;1,red;0;10,white;0;20\n', encoding='utf-8')
+            (root / 'CONDLL.ini').write_text('[道岔]\n', encoding='utf-8')
+            (root / '其他站CONDLL.ini').write_text('[道岔]\n', encoding='utf-8')
+            config = load_switch_config(path, points)
+            self.assertEqual(configured_occupancy(config, '5', {0: 1, 1: 1}), 1)
+            (root / '榆社西CONDLL.ini').unlink()
+            (root / 'CONDLL.ini').unlink()
+            self.assertIsNone(load_switch_config(path, points))
 
     def test_logic_and_inversion_without_exported_copy(self):
         switches = {'1': ('1-L', ['red', '1', '0'], ['white', '0', '2'])}

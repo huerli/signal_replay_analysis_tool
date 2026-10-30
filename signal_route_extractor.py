@@ -679,7 +679,7 @@ def normalize_log_paths(args: argparse.Namespace) -> list[Path]:
 
 
 def filter_log_paths_for_station(log_paths: list[Path], encoding: str, station_prefix: str,
-                                 output_dir: Path) -> tuple[list[Path], dict[str, int]]:
+                                 output_dir: Path, signal_source: str = "auto") -> tuple[list[Path], dict[str, int]]:
     """Create compact, parseable logs containing only one 7-digit station group."""
     filtered_dir = output_dir / ".station_filtered_logs"
     filtered_dir.mkdir(parents=True, exist_ok=True)
@@ -692,7 +692,8 @@ def filter_log_paths_for_station(log_paths: list[Path], encoding: str, station_p
         with source_path.open("r", encoding=encoding, errors="replace") as source, \
                 target_path.open("w", encoding=encoding, newline="") as target:
             for line in source:
-                match = STATION_RE.search(line) or TDCS_STATION_RE.search(line)
+                match = next((match for pattern in _station_patterns(signal_source)
+                              if (match := pattern.search(line))), None)
                 if match and match.group(1).startswith(station_prefix):
                     target.write(line)
                     matched += 1
@@ -701,20 +702,25 @@ def filter_log_paths_for_station(log_paths: list[Path], encoding: str, station_p
     return filtered_paths, counts
 
 
+def _station_patterns(signal_source: str):
+    return tuple(pattern for source, pattern in (("yd", STATION_RE), ("tdcs", TDCS_STATION_RE))
+                 if signal_source in ("auto", source))
+
+
 def discover_station_codes(log_paths: Iterable[Path], encoding: str,
-                           station_prefix: str = "") -> list[str]:
+                           station_prefix: str = "", signal_source: str = "auto") -> list[str]:
     result: set[str] = set()
     for log_path in log_paths:
         with log_path.open("r", encoding=encoding, errors="replace") as fh:
             for line in fh:
-                for pattern in (STATION_RE, TDCS_STATION_RE):
+                for pattern in _station_patterns(signal_source):
                     match = pattern.search(line)
                     if match and (not station_prefix or match.group(1).startswith(station_prefix)):
                         result.add(match.group(1))
     return sorted(result)
 
 
-def iter_log_records(log_paths: list[Path], encoding: str):
+def iter_log_records(log_paths: list[Path], encoding: str, signal_source: str = "auto"):
     """Return all parseable records in timestamp order.
 
     原始轮转文件通常按时间有序，但经 ``extract_station_signal_logs.sh`` 拼接后的
@@ -726,13 +732,13 @@ def iter_log_records(log_paths: list[Path], encoding: str):
     def append_records(path: Path, source_index: int) -> None:
         with path.open("r", encoding=encoding, errors="replace") as fh:
             for line_number, line in enumerate(fh, 1):
-                match = LOG_RE.search(line)
+                match = LOG_RE.search(line) if signal_source in ("auto", "yd") else None
                 if match:
                     merged_records.append(
                         (parse_time(match.group("time")), source_index, line_number, line, "yd", match)
                     )
                     continue
-                match = TDCS_CACHE_RE.search(line)
+                match = TDCS_CACHE_RE.search(line) if signal_source in ("auto", "tdcs") else None
                 if match:
                     merged_records.append(
                         (parse_time(match.group("time")), source_index, line_number, line, "tdcs", match)
@@ -1860,7 +1866,7 @@ def _digit_switch_occupancy(related: list[dict[str, Any]], states: dict[int, int
         if not bits or any(bit is None for bit in bits) or len(set(bits)) != 1:
             return -1
         values[suffix] = bits[0]
-    return {(0, 0): 0, (1, 0): 1, (0, 1): 2}.get(
+    return {(0, 0): 0, (1, 0): 1, (0, 1): 2, (1, 1): 1}.get(
         (values["QH"], values["QB"]), -1)
 
 
@@ -1874,10 +1880,11 @@ def _digit_replay_value(
         and states.get(int(row["digit_bit_position"])) == 1
     }
     if map_type == "signal":
-        from raw_signal_decode import SIGNAL_SUFFIX_CODES
-        colors = SIGNAL_SUFFIX_CODES
-        colored = active.intersection(colors)
-        codes = {colors[suffix] for suffix in colored}
+        from raw_signal_decode import digit_signal_aspect_code
+        metadata = related[0] if related else {}
+        codes = {digit_signal_aspect_code(suffix, metadata.get("map_function_type", 0),
+                                         metadata.get("map_attach", 0)) for suffix in active}
+        codes.discard(None)
         return next(iter(codes)) if len(codes) == 1 else -1
     if map_type == "switch":
         positions = active.intersection({"L", "U"})
@@ -1885,17 +1892,26 @@ def _digit_replay_value(
             return 2
         if positions == {"U"}:
             return 3
+        position_refs = [row for row in related if row["relation_suffix"] in {"L", "U"}
+                         and not row.get("qualifier")]
+        if ({row["relation_suffix"] for row in position_refs} == {"L", "U"}
+                and all(states.get(int(row["digit_bit_position"])) == 0 for row in position_refs)):
+            return 4  # Complete position data: neither indication is active.
         return -1
     if map_type == "track":
         if any(row["relation_suffix"] in {"QH", "QB"} and not row.get("qualifier")
                for row in related):
             return _digit_switch_occupancy(related, states)
-        aspects = active.intersection({"H", "B"})
-        if aspects == {"H"}:
-            return 1
-        if aspects == {"B"}:
-            return 2
-        return -1
+        aspects = {}
+        for suffix in ("H", "B"):
+            values = [states.get(int(row["digit_bit_position"])) for row in related
+                      if row["relation_suffix"] == suffix and not row.get("qualifier")]
+            if not values or any(value is None for value in values):
+                return -1
+            aspects[suffix] = any(values)
+        # Match configured JSON track decoding: occupied overrides a white
+        # indication, while two known zero indications mean a normal section.
+        return 1 if aspects["H"] else 2 if aspects["B"] else 0
     return -1
 
 
@@ -1938,9 +1954,82 @@ def export_raw_replay_events(output_dir, frames, devices):
     return {f"{kind}_events": len(rows) for kind, rows in events.items()}
 
 
+class DigitReplayAudit:
+    """Summarize observed color problems without inventing a replacement state."""
+
+    def __init__(self, station_code: str, track_timeout: float = 600):
+        self.station_code = station_code
+        self.track_timeout = track_timeout
+        self.active: dict[tuple[str, str], dict[str, Any]] = {}
+        self.issues: list[dict[str, Any]] = []
+
+    def observe(self, time_text, kind, code, name, related, bits, value):
+        from raw_signal_decode import digit_signal_aspect_code
+        if kind not in {"signal", "track"}:
+            return
+        refs = [row for row in related if not row.get("qualifier")]
+        reason = ""
+        if kind == "signal":
+            refs = [row for row in refs if digit_signal_aspect_code(
+                row["relation_suffix"], row.get("map_function_type", 0), row.get("map_attach", 0)) is not None]
+            readings = [bits.get(int(row["digit_bit_position"])) for row in refs]
+            if readings and all(reading == 0 for reading in readings):
+                reason = "信号灯色码位全部为0"
+            elif readings and all(reading is not None for reading in readings) and value == -1:
+                reason = "信号灯色码位冲突"
+        else:
+            refs = [row for row in refs if row["relation_suffix"] in {"H", "QH"}]
+            if value == 1:
+                reason = "区段持续红光带"
+        key = kind, name
+        previous = self.active.get(key)
+        if previous and previous["category"] != reason:
+            self._close(key, time_text, ended=True)
+        if not reason:
+            return
+        if key not in self.active:
+            evidence = "、".join(
+                f"{row['digit_name']}[位{row['digit_bit_position']}]={bits.get(int(row['digit_bit_position']))}"
+                for row in refs)
+            self.active[key] = dict(time=time_text, last=time_text, frames=0, category=reason,
+                                    kind=kind, code=code, name=name, evidence=evidence)
+        self.active[key]["frames"] += 1
+        self.active[key]["last"] = time_text
+
+    def _close(self, key, end, ended=False):
+        item = self.active.pop(key)
+        duration = max(0, (datetime.fromisoformat(end) - datetime.fromisoformat(item["time"])).total_seconds())
+        if item["kind"] == "track" and duration <= self.track_timeout:
+            return
+        if item["category"] == "信号灯色码位全部为0":
+            description = f"{item['name']}：所有已映射灯色码位均为0，日志没有给出有效灯色，地图显示未知。"
+        elif item["kind"] == "signal":
+            description = f"{item['name']}：日志同时给出不同灯色，地图显示未知。"
+        else:
+            description = (f"{item['name']}：日志中的红光码位持续有效，地图据此显示红光带。"
+                           f"已超过轨道占用提示阈值{self.track_timeout:g}秒。")
+        detail = (description + f"\n时间范围：{item['time']} 至 {end}，持续{duration:.3f}秒，"
+                  f"共{item['frames']}帧；" + ("该段监测记录结束。" if ended else "截至日志末尾仍持续。")
+                  + "\n码位证据：" + item["evidence"]
+                  + "\n请核对采集数据与现场表示；本条记录不直接判定设备故障。")
+        self.issues.append(dict(time=item["time"], end_time=end, severity="warning",
+                                category=item["category"], point=item["evidence"],
+                                device_name=item["name"], object_name=item["name"],
+                                object_code=item["code"], element_type=item["kind"],
+                                station_code=self.station_code, detail=detail))
+
+    def finish(self):
+        for key in list(self.active):
+            self._close(key, self.active[key]["last"])
+        return self.issues
+
+
 def _analyze_digit_raw(args: argparse.Namespace) -> dict[str, Any]:
     """Replay a CL01 search export using a Digit INI and the loaded map."""
-    from map_digit_relation import build_relations, load_map_devices, load_switch_aliases
+    from map_digit_relation import (
+        ELEMENT_MAPPING_FIELDS, build_element_mapping, build_relations, load_map_devices,
+        find_digit_stations, load_switch_aliases,
+    )
     from tyd_digit_parser import (
         build_result, load_digit, load_messages, packet_change_records,
         packet_full_bits, write_full_signal_matrix,
@@ -1960,11 +2049,6 @@ def _analyze_digit_raw(args: argparse.Namespace) -> dict[str, Any]:
     if len(log_paths) > 1:
         raise ValueError("Digit INI 模式当前只支持一份搜索结果或原始日志")
     points = load_digit(digit_path)
-    from digit_switch_config import load_switch_config, configured_occupancy
-    switch_config = load_switch_config(digit_path, points)
-    packets, invalid = load_messages(log_paths[0])
-    tyd_result = build_result(points, packets, invalid)
-    write_full_signal_matrix(output_dir / "full_signal_by_time.csv", points, packets)
     devices = load_map_devices(args.map, args.station_code[0])
     # Original Digit exports are stored under their station/yard directory.
     # Use an exact normalized directory name to retain yard identity when the
@@ -1972,16 +2056,44 @@ def _analyze_digit_raw(args: argparse.Namespace) -> dict[str, Any]:
     from map_digit_relation import canonical_name
     directory_names = {canonical_name(part) for part in digit_path.resolve().parts[:-1]}
     with sqlite3.connect(f"{Path(args.map).resolve().as_uri()}?mode=ro", uri=True) as conn:
-        yard_matches = [(str(code), str(name)) for code, name in conn.execute(
+        map_stations = [(str(code), str(name)) for code, name in conn.execute(
             "SELECT code,name FROM t_station WHERE code LIKE ?",
             (args.station_code[0][:7] + "%",),
-        ) if canonical_name(name) in directory_names]
+        )]
+        yard_matches = [(code, name) for code, name in map_stations
+                        if canonical_name(name) in directory_names]
+    expected_name = re.sub(r"digit$", "", digit_path.stem, flags=re.IGNORECASE)
+    if (expected_name and canonical_name(expected_name) == canonical_name(digit_path.parent.name)
+            and canonical_name(expected_name) not in {canonical_name(name) for _, name in map_stations}):
+        raise ValueError(f"Digit配置属于{expected_name}，与所选地图/站码{args.station_code[0]}不匹配，请重新选择站场")
+    if not yard_matches:
+        yard_matches = [(station["code"], station["name"])
+                        for station in find_digit_stations(digit_path, args.map)
+                        if station["station_code"] == args.station_code[0][:7]]
     replay_station = args.station_code[0] + "00"
     replay_name = args.station_code[0]
     if len(yard_matches) == 1:
         replay_station, replay_name = yard_matches[0]
         devices = [device for device in devices if device["map_code"].startswith(replay_station)]
-    relations, _ = build_relations(devices, points, load_switch_aliases(digit_path))
+    relations, relation_summaries = build_relations(
+        devices, points, load_switch_aliases(digit_path)
+    )
+    mapping_rows, mapping_issues, mapping_report = build_element_mapping(
+        devices, relations, relation_summaries, digit_path,
+    )
+    source_code = mapping_report.get("source_station", "")
+    expected_source = source_code if re.fullmatch(r"[A-Za-z0-9]+", source_code) else None
+    packets, invalid = load_messages(
+        log_paths[0], expected_source_code=expected_source,
+        source_format=getattr(args, "signal_source", "auto"),
+    )
+    if not packets:
+        raise ValueError("日志中没有符合Digit配置源站的有效报文，请检查日志与站场配置")
+    tyd_result = build_result(points, packets, invalid)
+    tyd_result["report"]["station"].update(name=replay_name, map_station_code=replay_station)
+    write_full_signal_matrix(output_dir / "full_signal_by_time.csv", points, packets)
+    for issue in mapping_issues:
+        issue["station_code"] = replay_station
     primary_by_device: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for relation in relations:
         if not relation["is_primary"]:
@@ -1993,10 +2105,11 @@ def _analyze_digit_raw(args: argparse.Namespace) -> dict[str, Any]:
 
     states: dict[int, int] = {}
     frame_rows: list[dict[str, Any]] = []
+    replay_audit = DigitReplayAudit(replay_station, getattr(args, "track_occupied_timeout", 600))
     for packet in packets:
         if getattr(args, "raw_signal_full_only", False) and packet.kind != "full":
             continue
-        if getattr(args, "raw_signal_full_only", False):
+        if packet.kind == "full":
             states.clear()
         updates = (
             list(packet_full_bits(packet)) if packet.kind == "full"
@@ -2010,14 +2123,17 @@ def _analyze_digit_raw(args: argparse.Namespace) -> dict[str, Any]:
             "track": {},
         }
         switch_occupancy = {}
-        for (map_type, _, name), related in primary_by_device.items():
+        audited: set[tuple[str, str]] = set()
+        for (map_type, code, name), related in primary_by_device.items():
             type_maps[map_type][name] = _digit_replay_value(
                 map_type, related, states
             )
+            if (map_type, name) not in audited:
+                replay_audit.observe(packet.log_time, map_type, code, name, related,
+                                     states, type_maps[map_type][name])
+                audited.add((map_type, name))
             if map_type == "switch":
-                switch_occupancy[name] = (configured_occupancy(switch_config, name, states)
-                                          if switch_config is not None
-                                          else _digit_switch_occupancy(related, states))
+                switch_occupancy[name] = _digit_switch_occupancy(related, states)
         packet_rows = {
             "signal_value_map": json.dumps(type_maps["signal"], ensure_ascii=False),
             "switch_value_map": json.dumps(type_maps["switch"], ensure_ascii=False),
@@ -2032,6 +2148,7 @@ def _analyze_digit_raw(args: argparse.Namespace) -> dict[str, Any]:
             **packet_rows,
         })
 
+    state_issues = replay_audit.finish()
     write_csv(
         output_dir / "frame_state_maps.csv",
         frame_rows,
@@ -2042,8 +2159,14 @@ def _analyze_digit_raw(args: argparse.Namespace) -> dict[str, Any]:
     )
     write_csv(
         output_dir / "anomalies.csv",
-        tyd_result["report"]["anomalies"],
-        ["time", "severity", "category", "point", "device_name", "detail"],
+        [*tyd_result["report"]["anomalies"], *mapping_issues, *state_issues],
+        ["time", "severity", "category", "point", "device_name", "detail",
+         "station_code", "object_code", "object_name", "element_type", "end_time"],
+    )
+    write_csv(
+        output_dir / "element_mapping.csv",
+        mapping_rows,
+        ELEMENT_MAPPING_FIELDS,
     )
     write_csv(
         output_dir / "change_events.csv",
@@ -2062,6 +2185,10 @@ def _analyze_digit_raw(args: argparse.Namespace) -> dict[str, Any]:
     event_counts = export_raw_replay_events(output_dir, frame_rows, devices)
     (output_dir / "raw_signal_decode_report.json").write_text(
         json.dumps(tyd_result["report"], ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    (output_dir / "mapping_report.json").write_text(
+        json.dumps(mapping_report, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
     report = {
@@ -2095,7 +2222,11 @@ def _analyze_digit_raw(args: argparse.Namespace) -> dict[str, Any]:
             **event_counts,
             "routes": 0,
             "route_elements": 0,
-            "anomalies": len(tyd_result["report"]["anomalies"]),
+            "anomalies": len(tyd_result["report"]["anomalies"]) + len(mapping_issues) + len(state_issues),
+            "state_issues": len(state_issues),
+            "mapping_devices": mapping_report["devices"],
+            "mapping_relations": mapping_report["relations"],
+            "mapping_issues": mapping_report["issues"],
             "duplicate_input_frames": 0,
         },
     }
@@ -2106,16 +2237,26 @@ def _analyze_digit_raw(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def analyze(args: argparse.Namespace) -> dict[str, Any]:
+    signal_source = getattr(args, "signal_source", "auto")
+    signal_api_url = str(getattr(args, "signal_api_url", "") or "").strip()
+    if signal_source not in ("auto", "signal_api", "yd", "tdcs", "whole_pack_hex", "record"):
+        raise ValueError(f"不支持的信号来源: {signal_source}")
+    if signal_source == "signal_api" and not signal_api_url:
+        raise ValueError("信号回放接口模式必须提供接口地址")
     # Direct CL01/TDCS whole_pack_hex replay mode.  Keep this path independent
     # from PostgreSQL and the legacy route inference pipeline; the map panel can
     # consume the exported frame_state_maps.csv directly.
     raw_config = str(getattr(args, "raw_signal_config", "") or "").strip()
+    if signal_api_url or signal_source in ("yd", "tdcs"):
+        raw_config = ""
+    elif signal_source in ("whole_pack_hex", "record") and not raw_config:
+        raise ValueError("所选原始信号来源必须提供站场配置 JSON 或 Digit INI")
     if raw_config:
         if Path(raw_config).suffix.lower() == ".ini":
             return _analyze_digit_raw(args)
         from raw_signal_decode import build_data, raw_state_map_value, export_full_signal_matrix
         raw_logs = getattr(args, "logs", None) or getattr(args, "log", "")
-        raw = build_data(raw_logs, raw_config, full_only=getattr(args, "raw_signal_full_only", False))
+        raw = build_data(raw_logs, raw_config, full_only=getattr(args, "raw_signal_full_only", False), source_format=signal_source)
         output_dir = Path(args.output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
         export_full_signal_matrix(raw, output_dir / "full_signal_by_time.csv")
@@ -2152,9 +2293,20 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                 "kept_whole_pack_hex", "reason",
             ],
         )
-        from map_digit_relation import load_map_devices
+        from map_digit_relation import ELEMENT_MAPPING_FIELDS, load_map_devices
         event_counts = export_raw_replay_events(
             output_dir, rows, load_map_devices(args.map, prefix)
+        )
+        write_csv(
+            output_dir / "element_mapping.csv",
+            [],
+            ELEMENT_MAPPING_FIELDS,
+        )
+        (output_dir / "mapping_report.json").write_text(
+            json.dumps({"devices": 0, "relations": 0, "issues": 0,
+                        "note": "JSON码位配置没有关联的Digit/CONDLL文件"},
+                       ensure_ascii=False, indent=2),
+            encoding="utf-8",
         )
         for filename in ("route_events.csv", "route_element_index.csv"):
             (output_dir / filename).write_text("", encoding="utf-8")
@@ -2180,7 +2332,9 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                                   "duplicate_input_frames": raw["summary"].get("duplicateRecords", 0)}})
         (output_dir / "summary.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         return report
-    signal_api_url = str(getattr(args, "signal_api_url", "") or "").strip()
+    # API responses are converted to TDCS logs regardless of the local selector.
+    if signal_api_url:
+        signal_source = "tdcs"
     # 在线回放会在下方把接口快照转换成临时日志，因此只在本地模式
     # 校验日志路径。这样也不会让界面里残留的失效路径阻止接口请求。
     log_paths = [] if signal_api_url else normalize_log_paths(args)
@@ -2216,18 +2370,23 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
         station_prefix = station_prefixes[0]
         if getattr(args, "filter_station_logs", False):
             log_paths, filtered_log_counts = filter_log_paths_for_station(
-                log_paths, args.encoding, station_prefix, output_dir
+                log_paths, args.encoding, station_prefix, output_dir, signal_source
             )
         else:
             filtered_log_counts = {}
-        station_codes = discover_station_codes(log_paths, args.encoding, station_prefix)
+        station_codes = discover_station_codes(log_paths, args.encoding, station_prefix, signal_source)
     else:
         station_prefix = ""
         filtered_log_counts = {}
-        station_codes = requested_codes or discover_station_codes(log_paths, args.encoding)
+        if signal_source != "auto":
+            discovered_codes = discover_station_codes(log_paths, args.encoding, signal_source=signal_source)
+            station_codes = [code for code in discovered_codes if not requested_codes or code in requested_codes]
+        else:
+            station_codes = requested_codes or discover_station_codes(log_paths, args.encoding)
     if not station_codes:
         detail = f"（7位站码 {station_prefix}）" if station_prefix else ""
-        raise ValueError("日志中未发现匹配的 replayYDSignal 或 TDCS 状态快照" + detail)
+        source_detail = f"（所选信号来源 {signal_source}）" if signal_source != "auto" else ""
+        raise ValueError("日志中未发现匹配的 replayYDSignal 或 TDCS 状态快照" + detail + source_detail)
     if direct_history_code_maps is not None:
         code_maps = direct_history_code_maps
         code_map_source = "信号回放接口快照键值（未加载码位表）"
@@ -2300,7 +2459,7 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
     seen_input_frames: set[tuple[datetime, str, str]] = set()
     duplicate_input_frames = 0
 
-    for timestamp, source_index, line_number, line, source_kind, match in iter_log_records(log_paths, args.encoding):
+    for timestamp, source_index, line_number, line, source_kind, match in iter_log_records(log_paths, args.encoding, signal_source):
             if match.group("station") not in code_maps:
                 continue
             station = match.group("station")
@@ -2491,6 +2650,9 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                                               "object_name": name, "detail": str(value)})
             previous[station] = current
             previous_raw_signals[station] = list(raw_aa)
+
+    if signal_source != "auto" and not sum(frame_count.values()):
+        raise ValueError(f"日志中未发现所选信号来源 {signal_source} 的有效状态快照，请检查来源选择和日志内容")
 
     for (station, name), attempt in pending_signal.items():
         duration = (last_time[station] - attempt["open"]).total_seconds()
@@ -3555,6 +3717,9 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                "element_type", "element_code", "element_name", "role", "required_state", "evidence_time"])
     write_csv(output_dir / "anomalies.csv", anomalies, ["time", "station_code", "category", "object_name", "detail"])
     (output_dir / "mapping_report.json").write_text(json.dumps(mapping_report, ensure_ascii=False, indent=2), encoding="utf-8")
+    # A reused output directory must not show a previous station's Digit audit.
+    from map_digit_relation import ELEMENT_MAPPING_FIELDS
+    write_csv(output_dir / "element_mapping.csv", [], ELEMENT_MAPPING_FIELDS)
     # 可作为 --code-map-json 的离线输入；不包含连接信息或密码。
     code_map_cache = {station: {str(k): v for k, v in data.items()} for station, data in code_maps.items()}
     (output_dir / "code_map_cache.json").write_text(
@@ -3611,13 +3776,15 @@ def build_parser() -> argparse.ArgumentParser:
                         help="推荐输入一个7位站码并分析整站；仍兼容重复输入9位场码")
     parser.add_argument("--output-dir", default="signal_route_output", help="输出目录")
     parser.add_argument("--encoding", default="utf-8", help="日志编码，默认 utf-8")
+    parser.add_argument("--signal-source", choices=("auto", "yd", "tdcs", "whole_pack_hex", "record"), default="auto",
+                        help="仅解析所选信号来源，默认 auto 兼容自动识别；接口模式使用接口快照")
     parser.add_argument("--filter-station-logs", action="store_true",
                         help="按7位站码预筛选日志后再分析，筛选文件写入输出目录")
     parser.add_argument("--code-map-json", help="离线码位 JSON；提供后不连接 PostgreSQL")
     parser.add_argument("--raw-signal-full-only", action="store_true",
                         help="原始报文回放仅使用全量包，两次全量之间保持上次状态")
     parser.add_argument("--raw-signal-config",
-                        help="CL01 whole_pack_hex 模式的站场配置 JSON（含 codeMapData）")
+                        help="互通 whole_pack_hex / Record 全量模式的站场配置 JSON（含 codeMapData）或 Digit INI")
     parser.add_argument("--pg-host", default="10.0.1.187")
     parser.add_argument("--pg-port", type=int, default=5432)
     parser.add_argument("--pg-db", default="teee_signal_dc")
@@ -3644,7 +3811,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = build_parser().parse_args()
     try:
-        if args.raw_signal_config and not args.log:
+        if args.raw_signal_config and not args.log and not args.signal_api_url:
             raise ValueError("原始报文模式必须提供 --log")
         if not args.signal_api_url and not args.log:
             raise ValueError("请提供 --log，或使用 --signal-api-url 接口模式")

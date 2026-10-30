@@ -394,12 +394,11 @@ class SignalRouteMapLifecycleTest(unittest.TestCase):
 
     def test_signal_icons_grow_slower_than_map_and_stop_before_obscuring_tracks(self):
         scale = signal_route_map.signal_icon_scale
-        self.assertAlmostEqual(scale(100), 0.12)
-        self.assertAlmostEqual(scale(400), 0.24)
-        self.assertLess(scale(400) / scale(100), 4)
-        self.assertAlmostEqual(scale(1111), 0.30)
-        self.assertEqual(scale(10000), scale(1111))
-        self.assertLessEqual(36 * scale(1111), 11)  # Lamp diameter in screen pixels.
+        self.assertGreaterEqual(36 * scale(100), 9)  # Readable lamp at whole-station fit.
+        self.assertGreater(scale(200), scale(100))
+        self.assertLess(scale(200) / scale(100), 2)
+        self.assertEqual(scale(10000), scale(400))
+        self.assertLessEqual(36 * scale(400), 16)  # Keep the lamp clear of nearby rails.
 
     def test_switch_indicator_shrinks_in_whole_station_view(self):
         self.assertEqual(

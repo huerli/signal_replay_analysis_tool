@@ -14,6 +14,8 @@ import re
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo
 
+from interop_record import decode_record_log, is_record_log
+
 
 LOCAL_ZONE = ZoneInfo("Asia/Shanghai")
 DIGIT_RE = re.compile(
@@ -58,6 +60,10 @@ class Packet:
     available_records: int
     raw_hex: str
     payload: bytes
+    source_format: str = "whole_pack_hex"
+    count_source: str = "protocol"
+    source_code: str = ""
+    protocol_declared_count: int | None = None
 
     @property
     def packet_seconds_offset(self) -> float | None:
@@ -101,6 +107,25 @@ def load_digit(path: str | Path) -> list[DigitPoint]:
 
 
 def decode_packet(line: str, line_number: int) -> Packet:
+    if is_record_log(line):
+        record = decode_record_log(line)
+        log_time = TIME_RE.search(line)
+        log_id = LOG_ID_RE.match(line)
+        payload = record["payload"]
+        packet_time = datetime.fromtimestamp(record["epoch"], LOCAL_ZONE).strftime("%Y-%m-%d %H:%M:%S")
+        return Packet(
+            line=line_number, log_id=int(log_id.group(1)) if log_id else 0,
+            log_time=log_time.group(0) if log_time else packet_time,
+            packet_epoch=record["epoch"], packet_time=packet_time,
+            source_ip="", source_port="", report_time=None,
+            kind="full", declared_count=record["count"],
+            expected_bytes=len(payload), received_bytes=len(payload),
+            complete=True, sequence=None,
+            available_payload_bytes=len(payload), available_records=0,
+            raw_hex=payload.hex(" ").upper(), payload=payload,
+            source_format="record", count_source="record_bytes",
+            source_code=record["sourceCode"], protocol_declared_count=None,
+        )
     hex_match = HEX_RE.search(line)
     if not hex_match:
         raise ValueError("未找到完整的十六进制报文")
@@ -158,19 +183,29 @@ def decode_packet(line: str, line_number: int) -> Packet:
         available_records=available_records,
         raw_hex=raw_hex,
         payload=payload,
+        source_code=raw[4:7].decode("ascii"),
+        protocol_declared_count=declared_count,
     )
 
 
-def load_messages(log_path: str | Path) -> tuple[list[Packet], list[dict[str, Any]]]:
+def load_messages(log_path: str | Path, *, expected_source_code: str | None = None, source_format: str = "auto") -> tuple[list[Packet], list[dict[str, Any]]]:
+    if source_format not in ("auto", "whole_pack_hex", "record"):
+        raise ValueError(f"不支持的原始信号来源: {source_format}")
     packets: list[Packet] = []
     invalid: list[dict[str, Any]] = []
     for line_number, line in enumerate(
         Path(log_path).read_text(encoding="utf-8-sig").splitlines(), 1
     ):
-        if "whole_pack_hex:" not in line:
+        is_record = is_record_log(line)
+        if "whole_pack_hex:" not in line and not is_record:
+            continue
+        if source_format != "auto" and source_format != ("record" if is_record else "whole_pack_hex"):
             continue
         try:
-            packets.append(decode_packet(line, line_number))
+            packet = decode_packet(line, line_number)
+            if expected_source_code and packet.source_code != expected_source_code:
+                raise ValueError(f"源站{packet.source_code}不符合配置{expected_source_code}")
+            packets.append(packet)
         except (ValueError, IndexError) as error:
             invalid.append({
                 "line": line_number,
@@ -178,6 +213,9 @@ def load_messages(log_path: str | Path) -> tuple[list[Packet], list[dict[str, An
                 "detail": str(error),
                 "raw_line": line,
             })
+    if source_format != "auto" and not packets:
+        raise ValueError(f"日志中未发现所选信号来源 {source_format} 的有效报文，请检查来源选择和日志内容")
+    packets.sort(key=lambda packet: (packet.log_time or packet.packet_time, packet.line))
     return packets, invalid
 
 
@@ -222,12 +260,13 @@ def build_result(
     previous_sequence: int | None = None
     previous_sequence_time = ""
     duplicate_packets = 0
-    previous_raw: str | None = None
+    previous_identity = None
 
     for packet in packets:
-        if packet.raw_hex == previous_raw:
+        identity = (packet.source_format, packet.source_code, packet.packet_epoch, packet.log_time, packet.raw_hex) if packet.source_format == "record" else packet.raw_hex
+        if identity == previous_identity:
             duplicate_packets += 1
-        previous_raw = packet.raw_hex
+        previous_identity = identity
         if not packet.complete:
             category = (
                 "全量报文导出截断"
@@ -246,6 +285,7 @@ def build_result(
             })
 
         if packet.kind == "full":
+            latest_states.clear()
             for bit_position, raw_value in packet_full_bits(packet):
                 mapped = point_by_position.get(bit_position)
                 logical_value = raw_value ^ (mapped.inverted if mapped else 0)
@@ -352,7 +392,13 @@ def build_result(
         (packet.declared_count for packet in packets if packet.kind == "full"),
         default=0,
     )
-    if full_count > len(points):
+    record_padding = (
+        0 < full_count - len(points) < 8
+        and all(packet.source_format == "record" for packet in packets)
+        and all(((packet.payload[position // 8] >> (position % 8)) & 1) == 0
+                for packet in packets for position in range(len(points), packet.declared_count))
+    )
+    if full_count > len(points) and not record_padding:
         anomalies.append({
             "time": "",
             "severity": "info",
@@ -393,18 +439,20 @@ def build_result(
     )
     type_counts = Counter(str(point.point_type) for point in points)
     unit_counts = Counter(str(point.unit) for point in points)
+    source_codes = {packet.source_code for packet in packets if packet.source_code}
     report = {
-        "protocol": "CL01 17H/80H full, 17H/81H change; LSB-first bits",
+        "protocol": "CL01 17H/80H full, 17H/81H change, Record-only full bitmap; LSB-first bits",
         "station": {
-            "letter_code": "TYD",
-            "name": "太原东",
-            "map_station_code": "162645600",
+            "letter_code": next(iter(source_codes)) if len(source_codes) == 1 else "",
+            "name": "",
+            "map_station_code": "",
         },
         "digit": {
             "points": len(points),
             "ad_min": min(point.ad for point in points),
             "ad_max": max(point.ad for point in points),
             "mapping_mode": "file_order_to_packet_bit_position",
+            "record_zero_tail_bits": full_count - len(points) if record_padding else 0,
             "type_counts": dict(sorted(type_counts.items(), key=lambda x: int(x[0]))),
             "unit_counts": dict(sorted(unit_counts.items(), key=lambda x: int(x[0]))),
             "inverted_points": sum(point.inverted != 0 for point in points),
@@ -419,7 +467,10 @@ def build_result(
             "truncated_change": kinds["change"] - complete_kinds["change"],
             "invalid": len(invalid_messages),
             "duplicate_consecutive": duplicate_packets,
-            "declared_full_points": full_count,
+            "declared_full_points": max((packet.declared_count for packet in packets if packet.kind == "full" and packet.count_source == "protocol"), default=None),
+            "available_full_points": full_count,
+            "record_full": sum(packet.source_format == "record" for packet in packets),
+            "record_count_note": "Record路数按字节容量计算，末字节可能包含填充位；原始声明路数与完整性编号未知",
             "first_log_time": packets[0].log_time if packets else "",
             "last_log_time": packets[-1].log_time if packets else "",
         },

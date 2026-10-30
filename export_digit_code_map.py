@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from raw_signal_decode import SIGNAL_SUFFIX_CODES
+from raw_signal_decode import digit_signal_aspect_code
 
 import argparse
 import csv
@@ -33,13 +33,23 @@ def build_code_map(
     light_list: list[str] = []
     switch_list: list[str] = []
     railway_list: list[str] = []
+    signal_metadata: dict[str, dict[str, int]] = {}
 
     for (map_type, name), rows in sorted(grouped.items()):
         if map_type == "signal":
             refs = []
             seen = set()
+            if rows and any("map_function_type" in row or "map_attach" in row for row in rows):
+                signal_metadata[name] = {
+                    "functionType": int(rows[0].get("map_function_type") or 0),
+                    "attach": int(rows[0].get("map_attach") or 0),
+                }
             for row in rows:
-                point_type = SIGNAL_SUFFIX_CODES.get(row.get("relation_suffix", ""))
+                point_type = digit_signal_aspect_code(
+                    row.get("relation_suffix", ""),
+                    int(row.get("map_function_type") or 0),
+                    int(row.get("map_attach") or 0),
+                )
                 if point_type is None:
                     continue
                 identity = (row["digit_name"], row["digit_bit_position"])
@@ -70,8 +80,8 @@ def build_code_map(
             if refs:
                 switch_list.append(",".join([name, "4", *refs]))
         elif map_type == "track":
-            red = [row for row in rows if row.get("relation_suffix") == "H"]
-            white = [row for row in rows if row.get("relation_suffix") == "B"]
+            red = [row for row in rows if row.get("relation_suffix") in {"H", "QH"}]
+            white = [row for row in rows if row.get("relation_suffix") in {"B", "QB"}]
             unique_red = list({
                 (row["digit_name"], row["digit_bit_position"]): row for row in red
             }.values())
@@ -89,6 +99,7 @@ def build_code_map(
                 ]))
     return {
         "lightList": light_list,
+        "signalMetadata": signal_metadata,
         "switchList": switch_list,
         "addSwitch": [],
         "railwayList": railway_list,
@@ -116,7 +127,7 @@ def main() -> int:
         "inputType": 3,
         "mappingOnly": True,
         "mappingNote": (
-            "按Digit文件顺序映射；信号H=红、L/LL=绿、B=白、A=蓝；ref格式为名称;状态值;是否逻辑;位号；"
+            "按Digit文件顺序映射；信号H按signalMetadata区分列车红灯/独立调车蓝灯，L/LL=绿、B=白、A=蓝；ref格式为名称;状态值;是否逻辑;位号；"
             "logicList为空，不代表完整联锁配置"
         ),
         "codeMapData": json.dumps(code_map, ensure_ascii=False, separators=(",", ":")),
