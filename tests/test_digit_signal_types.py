@@ -13,6 +13,27 @@ from signal_route_extractor import _digit_replay_value, analyze
 
 
 class DigitSignalTypeTests(unittest.TestCase):
+    def test_export_signal_reference_values_are_platform_states_not_aspect_numbers(self):
+        from export_digit_code_map import build_code_map
+        expected = {"H": 1, "L": 2, "U": 2, "B": 3, "A": 4,
+                    "UU": 2, "USU": 2, "HS": 5, "BR": 5, "BS": 3,
+                    "LS": 2, "US": 2, "LU": 2, "HB": 2}
+        rows = [dict(digit_name="SD-" + suffix, relation_suffix=suffix,
+                     digit_bit_position=i) for i, suffix in enumerate(expected)]
+        entry = build_code_map({("signal", "SD"): rows})["lightList"][0]
+        values = {r.split(";")[0][3:]: int(r.split(";")[1]) for r in entry.split(",")[2:]}
+        self.assertEqual(values, expected)
+
+    def test_export_signal_references_follow_reversed_lamp_order(self):
+        from export_digit_code_map import build_code_map
+        suffixes = ["H", "L", "U", "B", "A", "LL", "UU", "USU",
+                    "HS", "BR", "BS", "LS", "US", "LU", "HB"]
+        rows = [dict(digit_name="S-" + suffix, relation_suffix=suffix,
+                     digit_bit_position=i) for i, suffix in enumerate(reversed(suffixes))]
+        entry = build_code_map({("signal", "S"): rows})["lightList"][0]
+        self.assertEqual([ref.split(";", 1)[0] for ref in entry.split(",")[2:]],
+                         ["S-" + suffix for suffix in reversed(suffixes)])
+
     def test_complete_zero_switch_indications_are_four_open_not_missing(self):
         related = [dict(relation_suffix=suffix, qualifier='', digit_bit_position=i)
                    for i, suffix in enumerate(('L', 'U'))]
@@ -75,7 +96,8 @@ class DigitSignalTypeTests(unittest.TestCase):
             output = root / 'out'
             analyze(Namespace(raw_signal_config=str(digit), logs=[str(log)],
                               signal_source='record', raw_signal_full_only=False,
-                              map=str(map_path), station_code=['1626238'], output_dir=str(output)))
+                              map=str(map_path), station_code=['1626238'], output_dir=str(output),
+                              mapcode_dir=str(root / 'mapcode')))
             with (output / 'frame_state_maps.csv').open(encoding='utf-8-sig') as f:
                 frames = list(csv.DictReader(f))
             self.assertEqual([json.loads(r['signal_value_map']) for r in frames],
@@ -83,6 +105,20 @@ class DigitSignalTypeTests(unittest.TestCase):
             report = json.loads((output / 'raw_signal_decode_report.json').read_text())
             self.assertEqual(report['station'], dict(
                 letter_code='XZX', name='忻州西', map_station_code='162623800'))
+            code_map_path = root / 'mapcode/code1626238.json'
+            self.assertTrue(code_map_path.is_file())
+            envelope = json.loads(code_map_path.read_text(encoding='utf-8'))
+            self.assertEqual(envelope['stationName'], '忻州西')
+            self.assertEqual(envelope['stationCode'], '162623800')
+            self.assertIsInstance(envelope['codeMapData'], str)
+            code_map = json.loads(envelope['codeMapData'])
+            self.assertEqual(list(code_map), [
+                'lightList', 'switchList', 'addSwitch', 'railwayList',
+                'logicList', 'srcSpecialDict',
+            ])
+            self.assertNotIn('signalMetadata', code_map)
+            mapping_report = json.loads((output / 'mapping_report.json').read_text())
+            self.assertEqual(mapping_report['code_map_file'], str(code_map_path.resolve()))
 
 
 if __name__ == '__main__':

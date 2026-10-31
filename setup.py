@@ -66,6 +66,9 @@ setup(
                 "raw_signal_decode",
                 "interop_record",
                 "full_signal_table",
+                "map_digit_relation",
+                "tyd_digit_parser",
+                "export_digit_code_map",
             ],
             "excludes": [
                 "PyQt5",

@@ -54,6 +54,9 @@ LOCAL_MODULES = (
     "raw_signal_decode",
     "interop_record",
     "full_signal_table",
+    "map_digit_relation",
+    "tyd_digit_parser",
+    "export_digit_code_map",
 )
 
 # 信号进路分析器运行时会用 __file__ 所在目录查找窗口图标；extractor 也会在

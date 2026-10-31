@@ -74,6 +74,39 @@ SIGNAL_SOURCE_OPTIONS = {
 }
 
 
+SIGNAL_SOURCE_OPTIONS["log_replay"] = (
+    "日志回放 · TDCS / 互通报文 / Record",
+    "选择日志后自动识别格式。TDCS 支持设备及进路分析；互通报文、Record 支持设备回放和码位矩阵。",
+)
+
+
+def detect_replay_log_source(paths) -> str:
+    """Inspect a bounded prefix of each log; never guess from a filename."""
+    formats = set()
+    for path in paths:
+        try:
+            with Path(path).open("rb") as handle:
+                prefix = handle.read(4 * 1024 * 1024)
+            try:
+                text = prefix.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                text = prefix.decode("gb18030", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            if line.lstrip().startswith("搜索内容"):
+                continue
+            if "whole_pack_hex:" in line:
+                formats.add("whole_pack_hex")
+            if "收到监测互联互通全量数据包:" in line:
+                formats.add("record")
+            if "update cache." in line and "staCode:" in line:
+                formats.add("tdcs")
+    if len(formats) > 1:
+        raise ValueError("所选日志包含多种格式，请按 TDCS、互通报文、Record 分批回放")
+    return next(iter(formats), "log_replay")
+
+
 def application_icon_path() -> Path:
     """返回开发环境或 cx_Freeze 构建目录中的应用图标。"""
     base_dir = (
@@ -1119,12 +1152,19 @@ class MainWindow(QMainWindow):
         self.signal_source_group.setExclusive(True)
         self.signal_source_buttons = {}
         for key, (label, capability) in SIGNAL_SOURCE_OPTIONS.items():
+            if key in ("tdcs", "whole_pack_hex", "record"):
+                continue
             button = QRadioButton(label)
             button.setToolTip(capability)
             self.signal_source_group.addButton(button)
             self.signal_source_buttons[key] = button
             source_layout.addWidget(button)
         self.signal_source_buttons["signal_api"].setChecked(True)
+        self.log_format = QComboBox()
+        for label, key in (("自动识别日志格式", "auto"), ("TDCS 状态日志", "tdcs"),
+                           ("互通完整报文", "whole_pack_hex"), ("Record 全量日志", "record")):
+            self.log_format.addItem(label, key)
+        source_layout.addWidget(self.log_format)
         self.source_capability = QLabel()
         self.source_capability.setWordWrap(True)
         self.source_capability.setStyleSheet(
@@ -1255,7 +1295,13 @@ class MainWindow(QMainWindow):
         self.advanced = QGroupBox("高级参数")
         self.advanced.setCheckable(True)
         self.advanced.setChecked(False)
-        advanced_form = QFormLayout(self.advanced)
+        advanced_layout = QVBoxLayout(self.advanced)
+        self.advanced_content = QWidget()
+        advanced_layout.addWidget(self.advanced_content)
+        advanced_form = QFormLayout(self.advanced_content)
+        advanced_form.setContentsMargins(0, 0, 0, 0)
+        self.advanced.toggled.connect(self.advanced_content.setVisible)
+        self.advanced_content.setVisible(False)
         advanced_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.route_window = QLineEdit("300")
         self.max_depth = QLineEdit("128")
@@ -1308,6 +1354,8 @@ class MainWindow(QMainWindow):
         self.signal_source_group.buttonToggled.connect(
             lambda _button, checked: self._signal_source_changed() if checked else None
         )
+        self.log_format.currentIndexChanged.connect(lambda _: self._signal_source_changed())
+        self.log_path.edit.textChanged.connect(lambda _: self._signal_source_changed())
         self._signal_source_changed()
         return outer
 
@@ -1425,7 +1473,11 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, action)
 
     def _raw_config_changed(self, _text: str = "") -> None:
-        if self._selected_signal_source() not in ("whole_pack_hex", "record"):
+        try:
+            source = self._selected_signal_source()
+        except ValueError:
+            return
+        if source not in ("whole_pack_hex", "record"):
             return
         config_path = self.raw_signal_config_path.edit.text().strip()
         try:
@@ -1451,17 +1503,31 @@ class MainWindow(QMainWindow):
         self.station_code.setText(station["code"][:7])
 
     def _selected_signal_source(self) -> str:
-        return next(
-            key for key, button in self.signal_source_buttons.items()
-            if button.isChecked()
-        )
+        source = next(key for key, button in self.signal_source_buttons.items() if button.isChecked())
+        if source != "log_replay":
+            return source
+        selected_format = self.log_format.currentData()
+        if selected_format != "auto":
+            return selected_format
+        paths = [item.strip() for line in self.log_path.edit.text().splitlines()
+                 for item in line.split(";") if item.strip()]
+        return detect_replay_log_source(paths)
 
     def _signal_source_changed(self) -> None:
-        source = self._selected_signal_source()
+        try:
+            source = self._selected_signal_source()
+            detection_error = ""
+        except ValueError as exc:
+            source, detection_error = "log_replay", str(exc)
+        combined = self.signal_source_buttons["log_replay"].isChecked()
+        self.log_format.setVisible(combined)
         api = source == "signal_api"
         raw = source in ("whole_pack_hex", "record")
         local_states = source in ("yd", "tdcs")
-        self.source_capability.setText(SIGNAL_SOURCE_OPTIONS[source][1])
+        self.source_capability.setText(detection_error or (
+            ("已识别：" + SIGNAL_SOURCE_OPTIONS[source][0] + "\n")
+            if combined and source != "log_replay" else ""
+        ) + ("" if detection_error else SIGNAL_SOURCE_OPTIONS[source][1]))
         self.signal_api_group.setVisible(api)
         self.log_path.setVisible(not api)
         self.log_path_label.setVisible(not api)
@@ -1471,7 +1537,7 @@ class MainWindow(QMainWindow):
             "tdcs": "update cache 状态日志；可多选并按时间拼接",
             "whole_pack_hex": "whole_pack_hex 完整报文日志",
             "record": "收到监测互联互通全量数据包的 Record 日志",
-        }.get(source, ""))
+        }.get(source, "选择 TDCS、whole_pack_hex 或 Record 日志；自动识别格式"))
         self.raw_signal_config_path.setVisible(raw)
         self.raw_signal_full_only_check.setVisible(source == "whole_pack_hex")
         self.station_filter_check.setVisible(local_states)
@@ -1483,7 +1549,10 @@ class MainWindow(QMainWindow):
             self._raw_config_changed()
 
     def _toggle_source(self, offline: bool) -> None:
-        local_states = self._selected_signal_source() in ("yd", "tdcs")
+        try:
+            local_states = self._selected_signal_source() in ("yd", "tdcs")
+        except ValueError:
+            local_states = False
         self.cache_path.setVisible(local_states and offline)
         self.db_group.setVisible(local_states and not offline)
 
@@ -1710,13 +1779,20 @@ class MainWindow(QMainWindow):
         self.raw_signal_config_path.edit.setText(self.settings.value("raw_signal_config", ""))
         self.raw_signal_full_only_check.setChecked(self.settings.value("raw_signal_full_only", False, type=bool))
         source = str(self.settings.value("signal_source", ""))
+        if source in ("tdcs", "whole_pack_hex", "record"):
+            log_format = source
+            source = "log_replay"
+        else:
+            log_format = str(self.settings.value("log_format", "auto"))
         if source not in self.signal_source_buttons:
             if self.settings.value("use_raw_signal", False, type=bool):
-                source = "whole_pack_hex"
+                source, log_format = "log_replay", "whole_pack_hex"
             elif self.settings.value("use_signal_api", True, type=bool):
                 source = "signal_api"
             else:
                 source = "yd"
+        index = self.log_format.findData(log_format)
+        self.log_format.setCurrentIndex(max(0, index))
         self.signal_source_buttons[source].setChecked(True)
         self._signal_source_changed()
         self.pg_host.setText(self.settings.value("pg_host", "10.0.1.187"))
@@ -1794,7 +1870,8 @@ class MainWindow(QMainWindow):
             "signal_api_range_minutes", self.signal_api_range_minutes.value()
         )
         self.settings.setValue("filter_station_logs", self.station_filter_check.isChecked())
-        source = self._selected_signal_source()
+        source = next(key for key, button in self.signal_source_buttons.items() if button.isChecked())
+        self.settings.setValue("log_format", self.log_format.currentData())
         self.settings.setValue("signal_source", source)
         self.settings.setValue("use_signal_api", source == "signal_api")
         self.settings.setValue("use_offline_code_map", self.offline_check.isChecked())
@@ -1837,6 +1914,8 @@ class MainWindow(QMainWindow):
         invalid_logs = [str(path) for path in log_paths if not path.is_file()]
         if invalid_logs:
             raise ValueError("以下信号日志无效：" + "；".join(invalid_logs))
+        if source == "log_replay":
+            raise ValueError("未识别到日志格式，请检查日志内容或在日志格式中选择 TDCS、互通报文、Record")
         if not map_dir.is_dir():
             raise ValueError("请选择有效的地图文件夹")
         if not output:

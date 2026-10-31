@@ -65,6 +65,7 @@ class SourceSelectionTests(unittest.TestCase):
         return extractor.build_parser().parse_args([
             "--map", str(self.root / "station.map"), "--log", str(log or self.log),
             "--station-code", station, "--output-dir", str(self.root / source),
+            "--mapcode-dir", str(self.root / "mapcode"),
             "--code-map-json", "unused.json", "--signal-source", source,
         ])
 

@@ -1541,10 +1541,8 @@ class RouteMapPanel(QWidget):
                                2: "锁闭且空闲（白光带）", -1: "占用/锁闭未知"}
             if occupy_state in occupancy_names:
                 item.setToolTip(item.toolTip() + "\n" + occupancy_names[occupy_state])
-            if occupy_state in (1, 2) and state in (2, 3):
-                pen = item.pen()
-                pen.setColor(QColor("#ff0000" if occupy_state == 1 else "#ffffff"))
-                item.setPen(pen)
+            # Occupancy colors belong to the track light band underneath.
+            # Keep the turnout's own position color visible above that band.
             label = getattr(self, "switch_labels_by_code", {}).get(code)
             if label is not None:
                 label.setBrush(QColor({

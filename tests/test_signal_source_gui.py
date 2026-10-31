@@ -45,7 +45,11 @@ class SignalSourceGuiTests(unittest.TestCase):
         return window
 
     def select(self, window, source):
-        window.signal_source_buttons[source].click()
+        if source in ("tdcs", "whole_pack_hex", "record"):
+            window.log_format.setCurrentIndex(window.log_format.findData(source))
+            window.signal_source_buttons["log_replay"].click()
+        else:
+            window.signal_source_buttons[source].click()
         self.app.processEvents()
         self.assertEqual(window._selected_signal_source(), source)
 
@@ -63,11 +67,58 @@ class SignalSourceGuiTests(unittest.TestCase):
         window.pg_password.setText("test-password")
         return self.root / "1626447.map"
 
+    def test_merged_entry_detects_each_format_and_shows_matching_inputs(self):
+        window = self.window()
+        log = self.root / "replay.log"
+        window.log_format.setCurrentIndex(0)
+        window.signal_source_buttons["log_replay"].click()
+        for source, line in (("tdcs", "2026 update cache. staCode: 162645600, signals:{}"),
+                             ("whole_pack_hex", "2026 whole_pack_hex: 8f 00"),
+                             ("record", "2026 收到监测互联互通全量数据包:TYD,time:1,hex:01")):
+            log.write_text(line, encoding="utf-8")
+            window.log_path.edit.setText("")
+            window.log_path.edit.setText(str(log))
+            self.app.processEvents()
+            self.assertEqual(window._selected_signal_source(), source)
+            self.assertEqual(window.raw_signal_config_path.isHidden(), source == "tdcs")
+            self.assertEqual(window.offline_check.isHidden(), source != "tdcs")
+            self.assertEqual(window.raw_signal_full_only_check.isHidden(), source != "whole_pack_hex")
+
+    def test_auto_detection_setting_survives_restart(self):
+        path = self.root / "auto.ini"
+        window = self.window(path=path)
+        log = self.root / "auto.log"
+        log.write_text("whole_pack_hex: 8f 00", encoding="utf-8")
+        window.log_path.edit.setText(str(log))
+        window.signal_source_buttons["log_replay"].click()
+        self.assertEqual(window._selected_signal_source(), "whole_pack_hex")
+        window._save_settings()
+        window.settings.sync()
+        restored = self.window(path=path)
+        self.assertTrue(restored.signal_source_buttons["log_replay"].isChecked())
+        self.assertEqual(restored.log_format.currentData(), "auto")
+        self.assertEqual(restored._selected_signal_source(), "whole_pack_hex")
+
+    def test_unrecognized_logs_require_explicit_format(self):
+        window = self.window()
+        self.configure(window)
+        window.signal_source_buttons["log_replay"].click()
+        with self.assertRaisesRegex(ValueError, "未识别"):
+            window._validate()
+        self.assertTrue(window.raw_signal_config_path.isHidden())
+        self.assertTrue(window.db_group.isHidden())
+
+    def test_mixed_formats_are_rejected_instead_of_silently_dropped(self):
+        log = self.root / "mixed.log"
+        log.write_text("whole_pack_hex: 8f 00\nupdate cache. staCode: 162645600", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "多种格式"):
+            gui.detect_replay_log_source([log])
+
     def test_default_and_repeated_click_keep_exactly_one_source_selected(self):
         window = self.window()
         self.assertEqual(window._selected_signal_source(), "signal_api")
         self.assertEqual(set(window.signal_source_buttons),
-                         {"signal_api", "yd", "tdcs", "whole_pack_hex", "record"})
+                         {"signal_api", "yd", "log_replay"})
         for source in window.signal_source_buttons:
             with self.subTest(source=source):
                 self.select(window, source)
@@ -135,7 +186,8 @@ class SignalSourceGuiTests(unittest.TestCase):
                 self.select(window, source)
                 window._save_settings()
                 window.settings.sync()
-                self.assertEqual(window.settings.value("signal_source"), source)
+                self.assertEqual(window.settings.value("signal_source"),
+                                 "log_replay" if source in ("tdcs", "whole_pack_hex", "record") else source)
                 self.assertEqual(self.window(path=path)._selected_signal_source(), source)
 
     def test_legacy_settings_migrate_and_explicit_source_takes_priority(self):

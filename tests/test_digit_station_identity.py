@@ -31,7 +31,8 @@ class DigitStationIdentityTests(unittest.TestCase):
         self.args = argparse.Namespace(raw_signal_config=str(self.digit), logs=[str(self.log)],
                                        signal_source="record", raw_signal_full_only=False,
                                        map=str(self.map), station_code=["1626435"],
-                                       output_dir=str(self.root / "out"))
+                                       output_dir=str(self.root / "out"),
+                                       mapcode_dir=str(self.root / "mapcode"))
 
     def test_other_station_full_snapshot_cannot_overwrite_state(self):
         self.log.write_text(

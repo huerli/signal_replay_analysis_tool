@@ -231,6 +231,36 @@ class SignalRouteMapLifecycleTest(unittest.TestCase):
         self.assertEqual(features["绝缘节"][0].category, 2)
         self.assertEqual(features["标签"], [])
 
+    def test_track_occupancy_does_not_recolor_switch_position(self):
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication([])
+        panel = signal_route_map.RouteMapPanel.__new__(signal_route_map.RouteMapPanel)
+        panel.scene = signal_route_map.QGraphicsScene()
+        panel.station_code = "169922400"
+        panel._current_zoom_percent = lambda: 100.0
+        panel.station_signal_frame_time = "now"
+        panel.current_frame_time = "now"
+        code = "169922400-switch"
+        switch = signal_route_map.MapFeature("道岔", code, "1", [[(0.0, 0.0)]])
+        panel.feature_by_code = {code: switch}
+        panel.switch_leg_vectors_by_code = {code: [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0)]}
+        panel.track_switch_requirements_by_code = {}
+        panel.frame_state_maps_by_station = {"1699224": {"now": {}}}
+        panel._snapshot_states_by_code = lambda station, values, kind: values
+        for state, color in ((2, "#99ff33"), (3, "#ffa500")):
+            for occupancy in (1, 2):
+                with self.subTest(state=state, occupancy=occupancy):
+                    panel._frame_state_maps_at = lambda *args: {
+                        "switch_value_map": {code: state}, "switch_occupy_map": {code: occupancy}}
+                    panel.station_state_items = []
+                    panel._render_station_switch_states("now")
+                    item = panel.station_state_items[0]
+                    self.assertEqual(item.pen().color().name(), color)
+                    self.assertGreater(item.zValue(), 12)
+                    self.assertIn("红光带" if occupancy == 1 else "白光带", item.toolTip())
+                    panel.scene.clear()
+        app.processEvents()
+
     def test_native_switch_rendering_selects_actual_common_and_active_legs(self):
         from PySide6.QtWidgets import QApplication
         app = QApplication.instance() or QApplication([])

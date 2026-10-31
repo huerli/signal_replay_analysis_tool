@@ -246,6 +246,7 @@ class DigitRecordLogTests(unittest.TestCase):
             report = analyze(argparse.Namespace(
                 raw_signal_config=str(digit), logs=[str(log)], station_code=["1626456"],
                 raw_signal_full_only=False, map=str(map_path), output_dir=str(output),
+                mapcode_dir=str(root / "mapcode"),
             ))
             with (output / "frame_state_maps.csv").open(encoding="utf-8-sig", newline="") as handle:
                 frames = list(csv.DictReader(handle))

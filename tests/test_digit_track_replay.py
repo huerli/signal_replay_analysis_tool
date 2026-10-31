@@ -37,7 +37,7 @@ class DigitTrackReplayTests(unittest.TestCase):
             analyze(Namespace(
                 raw_signal_config=str(digit), logs=[str(log)], signal_source=source,
                 raw_signal_full_only=False, map=str(map_path), station_code=['1626435'],
-                output_dir=str(output),
+                output_dir=str(output), mapcode_dir=str(root / 'mapcode'),
             ))
             with (output / 'frame_state_maps.csv').open(encoding='utf-8-sig') as f:
                 frames = list(csv.DictReader(f))

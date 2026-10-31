@@ -2028,7 +2028,7 @@ def _analyze_digit_raw(args: argparse.Namespace) -> dict[str, Any]:
     """Replay a CL01 search export using a Digit INI and the loaded map."""
     from map_digit_relation import (
         ELEMENT_MAPPING_FIELDS, build_element_mapping, build_relations, load_map_devices,
-        find_digit_stations, load_switch_aliases,
+        find_digit_stations, load_switch_aliases, order_map_devices,
     )
     from tyd_digit_parser import (
         build_result, load_digit, load_messages, packet_change_records,
@@ -2075,12 +2075,23 @@ def _analyze_digit_raw(args: argparse.Namespace) -> dict[str, Any]:
     if len(yard_matches) == 1:
         replay_station, replay_name = yard_matches[0]
         devices = [device for device in devices if device["map_code"].startswith(replay_station)]
+    devices = order_map_devices(devices, digit_path)
     relations, relation_summaries = build_relations(
         devices, points, load_switch_aliases(digit_path)
     )
     mapping_rows, mapping_issues, mapping_report = build_element_mapping(
         devices, relations, relation_summaries, digit_path,
     )
+    from export_digit_code_map import group_relations, write_code_map
+    code_map_output = write_code_map(
+        group_relations(relations),
+        args.station_code[0][:7],
+        getattr(args, "mapcode_dir", "mapcode"),
+        station_name=replay_name,
+        full_station_code=replay_station,
+        source_station_code=mapping_report.get("source_station", ""),
+    )
+    mapping_report["code_map_file"] = str(code_map_output.resolve())
     source_code = mapping_report.get("source_station", "")
     expected_source = source_code if re.fullmatch(r"[A-Za-z0-9]+", source_code) else None
     packets, invalid = load_messages(
@@ -3775,6 +3786,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--station-code", action="append",
                         help="推荐输入一个7位站码并分析整站；仍兼容重复输入9位场码")
     parser.add_argument("--output-dir", default="signal_route_output", help="输出目录")
+    parser.add_argument(
+        "--mapcode-dir",
+        default="mapcode",
+        help="Digit要素映射输出的 code<7位站码>.json 目录，默认 ./mapcode",
+    )
     parser.add_argument("--encoding", default="utf-8", help="日志编码，默认 utf-8")
     parser.add_argument("--signal-source", choices=("auto", "yd", "tdcs", "whole_pack_hex", "record"), default="auto",
                         help="仅解析所选信号来源，默认 auto 兼容自动识别；接口模式使用接口快照")

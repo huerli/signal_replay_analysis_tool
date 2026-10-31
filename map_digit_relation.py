@@ -164,6 +164,106 @@ def load_switch_aliases(digit_path: str | Path) -> dict[str, str]:
     return aliases
 
 
+def _find_condll_path(digit_path: str | Path) -> Path | None:
+    digit_file = Path(digit_path)
+    digit_prefix = (
+        digit_file.stem[:-5]
+        if digit_file.stem.casefold().endswith("digit")
+        else digit_file.stem
+    )
+    exact = next(
+        (candidate for candidate in digit_file.parent.iterdir()
+         if candidate.is_file()
+         and candidate.stem.casefold() == (digit_prefix + "condll").casefold()
+         and candidate.name.casefold().endswith("condll.ini")),
+        None,
+    )
+    if exact is not None:
+        return exact
+    return next(
+        (candidate for candidate in digit_file.parent.iterdir()
+         if candidate.is_file() and candidate.name.casefold() == "condll.ini"),
+        None,
+    )
+
+
+def _read_ordered_names(path: Path, section_name: str) -> list[str]:
+    raw = path.read_bytes()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("gb18030")
+    names: list[str] = []
+    active = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line.startswith("[") and line.endswith("]"):
+            active = line == section_name
+            continue
+        if not active or "=" not in line:
+            continue
+        value = line.split("=", 1)[1].split(",", 1)[0].strip()
+        if value and canonical_name(value) not in {canonical_name(name) for name in names}:
+            names.append(value)
+    return names
+
+
+def load_map_element_order(digit_path: str | Path) -> dict[str, list[str]]:
+    """Return the station display order used by the reference code-map format."""
+    digit_file = Path(digit_path)
+    order = {"signal": [], "switch": [], "track": []}
+    condll_path = _find_condll_path(digit_file)
+    if condll_path is not None:
+        _, condll_rows = _read_condll(condll_path)
+        order["signal"] = [
+            row["name"] for row in condll_rows.get("[信号机]", [])
+            if row["name"]
+        ]
+        order["switch"] = [
+            row["name"] for row in condll_rows.get("[道岔]", [])
+            if row["name"]
+        ]
+    teee_path = next(
+        (candidate for candidate in digit_file.parent.iterdir()
+         if candidate.is_file() and candidate.name.casefold() == "teee.ini"),
+        None,
+    )
+    if teee_path is not None:
+        if not order["signal"]:
+            order["signal"] = _read_ordered_names(teee_path, "[信号机列表]")
+        if not order["switch"]:
+            order["switch"] = _read_ordered_names(teee_path, "[道岔列表]")
+        order["track"] = _read_ordered_names(teee_path, "[区段列表]")
+    return order
+
+
+def order_map_devices(
+    devices: list[dict[str, Any]], digit_path: str | Path
+) -> list[dict[str, Any]]:
+    """Reorder map controls by CONDLL drawing order and teee track order."""
+    order = load_map_element_order(digit_path)
+    result: list[dict[str, Any]] = []
+    for map_type in ("signal", "switch", "track"):
+        subset = [device for device in devices if device["map_type"] == map_type]
+        positions: dict[str, int] = {}
+        for index, name in enumerate(order[map_type]):
+            positions.setdefault(canonical_name(name), index)
+        fallback_start = len(positions)
+        result.extend(
+            device for _, device in sorted(
+                enumerate(subset),
+                key=lambda item: (
+                    positions.get(
+                        item[1].get("map_norm") or canonical_name(item[1]["map_name"]),
+                        fallback_start + item[0],
+                    ),
+                    item[0],
+                ),
+            )
+        )
+    return result
+
+
 def build_relations(
     devices: list[dict[str, str]], points: list[DigitPoint],
     switch_aliases: dict[str, str] | None = None,
@@ -202,7 +302,10 @@ def build_relations(
                 is_occupancy = digit_norm.endswith(("-QH", "-QB"))
                 match_name = normalized if is_occupancy else position_source
                 match_point = point.name if is_occupancy else position_point
-                if match_name in switch_numbers(match_point):
+                # Tip/frog indications are separate subcomponents, not the
+                # complete turnout indication (e.g. 1/3-L versus 1尖-L).
+                component_point = name_base(match_point).endswith(("尖", "心"))
+                if not component_point and match_name in switch_numbers(match_point):
                     matched = True
                     relation_family = "switch"
                     relation_suffix = (digit_norm.rsplit("-", 1)[-1] if digit_norm.endswith(("-QH", "-QB"))
@@ -413,26 +516,9 @@ def build_element_mapping(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Create UI-ready map/Digit/CONDLL mapping rows and audit issues."""
     digit_file = Path(digit_path)
-    digit_prefix = (
-        digit_file.stem[:-5]
-        if digit_file.stem.casefold().endswith("digit")
-        else digit_file.stem
-    )
-    condll_path = next(
-        (candidate for candidate in digit_file.parent.iterdir()
-         if candidate.is_file()
-         and candidate.stem.casefold() == (digit_prefix + "condll").casefold()
-         and candidate.name.casefold().endswith("condll.ini")),
-        None,
-    )
     # The exact station-prefixed filename is preferred, while a generic
     # CONDLL.ini remains a valid fallback for other stations.
-    if condll_path is None:
-        condll_path = next(
-            (candidate for candidate in digit_file.parent.iterdir()
-             if candidate.is_file() and candidate.name.casefold() == "condll.ini"),
-            None,
-        )
+    condll_path = _find_condll_path(digit_file)
     overview: dict[str, str] = {}
     condll_rows: dict[str, list[dict[str, Any]]] = {}
     if condll_path is not None:
@@ -632,7 +718,7 @@ def generate(
     station_prefix: str,
     output_dir: str | Path,
 ) -> dict[str, Any]:
-    devices = load_map_devices(map_path, station_prefix)
+    devices = order_map_devices(load_map_devices(map_path, station_prefix), digit_path)
     points = load_digit(digit_path)
     relations, summaries = build_relations(devices, points, load_switch_aliases(digit_path))
     output = Path(output_dir)
