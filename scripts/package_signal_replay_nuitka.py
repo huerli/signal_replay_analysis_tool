@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import hashlib
+import platform
 import os
 from pathlib import Path
 import re
@@ -16,10 +18,10 @@ import subprocess
 import sys
 
 # 允许直接以 `python scripts/package_xxx.py` 运行：此时脚本目录不一定在
-# sys.path 上，需要显式加入仓库根目录才能导入 his_common 子模块里的
-# 共享平台差异模块。
+# sys.path 上，需要显式加入仓库根目录才能导入 scripts 中的
+# 平台差异模块（随主仓库提供，不依赖外部子模块）。
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from his_common import nuitka_platform as np  # noqa: E402
+from scripts import nuitka_platform as np  # noqa: E402
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -85,7 +87,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "使用 Nuitka 构建 signal_route_gui.py "
-            "的 Windows 可执行程序。"
+            "的 Windows / macOS / Linux 原生产物。"
         )
     )
     parser.add_argument(
@@ -132,7 +134,13 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="构建保留控制台窗口的调试版本。",
     )
-    return parser.parse_args()
+    parser.add_argument("--version", help="指定发布版本（例如 1.2.3），默认自动递增。")
+    parser.add_argument("--config-file", type=Path, default=SHARED_CONFIG_FILE,
+                        help="打包配置文件，CI 应指定 config.example.ini。")
+    args = parser.parse_args()
+    if args.version and not re.fullmatch(r"\d+\.\d+\.\d+", args.version):
+        parser.error("--version 必须为 主版本.次版本.修订号")
+    return args
 
 
 def run_python(
@@ -360,27 +368,9 @@ def copy_runtime_resources(output_directory: Path) -> None:
         shutil.copy2(source, destination)
 
 
-def prepare_onefile_release(executable: Path, *, version: str) -> Path:
-    """把可交付的单文件版整理到 build_nuitka\\release\\<产物名>_<版本> 目录。"""
-    release_directory = RELEASE_DIRECTORY / f"{EXECUTABLE_BASE}_{version}"
-    remove_build_directory(release_directory)
-    release_directory.mkdir(parents=True, exist_ok=True)
-
-    if executable.is_dir():
-        # macOS 的 onefile + app bundle 产物是 .app 目录，整体复制
-        release_executable = release_directory / executable.name
-        if release_executable.exists():
-            shutil.rmtree(release_executable)
-        shutil.copytree(executable, release_executable, symlinks=True)
-    else:
-        release_executable = release_directory / executable.name
-        shutil.copy2(executable, release_executable)
-    copy_runtime_resources(release_directory)
-    write_release_version(release_directory, version)
-    return release_executable
-
-
 def expected_executable(mode: str, output_directory: Path) -> Path:
+    if PROFILE.is_macos and mode == "onefile":
+        return output_directory / f"{ENTRY_SCRIPT.stem}.app"
     return np.expected_executable_path(
         PROFILE,
         mode,
@@ -446,23 +436,46 @@ def build(
     else:
         size_mb = executable.stat().st_size / (1024 * 1024)
     print(f"构建完成：{executable}（{size_mb:.2f} MB）")
-    if mode == "onefile":
-        release_executable = prepare_onefile_release(
-            executable,
-            version=version,
-        )
-        print(f"可分发目录：{release_executable.parent}")
-        print(f"可执行文件：{release_executable}")
-        print(f"版本号：{version}（已写入 version.txt）")
+    prepare_release(executable, mode=mode, version=version)
+
+
+def prepare_release(executable: Path, *, mode: str, version: str) -> Path:
+    """整理完整运行目录，归档并对最终压缩包生成 SHA-256。"""
+    architecture = platform.machine().lower()
+    architecture = {"amd64": "x64", "x86_64": "x64", "aarch64": "arm64"}.get(
+        architecture, architecture)
+    name = f"{EXECUTABLE_BASE}_{version}_{PROFILE.target}-{architecture}_{mode}"
+    release = RELEASE_DIRECTORY / name
+    remove_build_directory(release)
+    release.mkdir(parents=True)
+    if mode == "standalone":
+        shutil.copytree(executable.parent, release, dirs_exist_ok=True, symlinks=True)
+    elif executable.is_dir():
+        shutil.copytree(executable, release / executable.name, symlinks=True)
+    else:
+        shutil.copy2(executable, release / executable.name)
+    copy_runtime_resources(release)
+    write_release_version(release, version)
+    # tar 保留 Unix 可执行权限与 macOS bundle 内的符号链接。
+    archive = Path(shutil.make_archive(
+        str(RELEASE_DIRECTORY / name), "zip" if PROFILE.is_windows else "gztar",
+        root_dir=RELEASE_DIRECTORY, base_dir=name))
+    with archive.open("rb") as handle:
+        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    archive.with_name(archive.name + ".sha256").write_text(
+        f"{digest}  {archive.name}\n", encoding="utf-8")
+    print(f"可分发压缩包：{archive}")
+    return archive
 
 
 def main() -> int:
-    global PROFILE
+    global PROFILE, DATA_FILES
 
     configure_console_encoding()
     args = parse_args()
     # 非本机平台会在此直接报错：Nuitka 不能交叉编译。
     PROFILE = np.resolve_target(args.target)
+    DATA_FILES = ((args.config_file.resolve(), Path("config.ini")),)
     validate_project_files()
 
     CACHE_DIRECTORY.mkdir(parents=True, exist_ok=True)
@@ -528,7 +541,7 @@ def main() -> int:
 
     reuse_cache_or_report(args.no_cache_copy)
 
-    version = current_version()
+    version = args.version or current_version()
     print(f"本次构建版本号：{version}")
 
     modes = ("standalone", "onefile") if args.mode == "both" else (args.mode,)

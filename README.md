@@ -2,6 +2,12 @@
 
 ## 快速开始
 
+GitHub 多平台打包：在 GitHub 仓库的 **Actions → Multi-platform build → Run workflow**
+填写版本号并选择 `standalone`、`onefile` 或 `both`；完成后在该次运行的 **Artifacts** 下载。
+支持 Windows x64、Linux x64、macOS ARM64，也可推送 `v1.0.0` 格式标签触发目录版构建。
+详细说明见 [多平台打包说明](docs/Nuitka打包信号进路分析工具.md)。
+
+
 图形界面（PySide6）：
 
 ```bash
@@ -130,8 +136,8 @@ python -m unittest discover -s tests -v
 
 ## 打包
 
-- Nuitka（推荐）：`python scripts/package_signal_replay_nuitka.py`（先 `git submodule update --init`，
-  并在仓库根放 `config.ini`）——见 [`docs/Nuitka打包信号进路分析工具.md`](docs/Nuitka打包信号进路分析工具.md)。
+- Nuitka（推荐）：`python scripts/package_signal_replay_nuitka.py`（在仓库根放 `config.ini`，
+  或增加 `--config-file config.example.ini`）——见 [`docs/Nuitka打包信号进路分析工具.md`](docs/Nuitka打包信号进路分析工具.md)。
 - cx_Freeze：`python "setup.py" build`。
 
 ## 目录
@@ -140,9 +146,11 @@ python -m unittest discover -s tests -v
 | --- | --- |
 | `./` | 工具本体（GUI、提取器、站场图、资源、cx_Freeze 打包脚本） |
 | `scripts/package_signal_replay_nuitka.py` | Nuitka 打包脚本 |
+| `scripts/nuitka_platform.py` | 主仓内的平台差异模块 |
+| `.github/workflows/build.yml` | GitHub Actions 多平台构建 |
 | `docs/Nuitka打包信号进路分析工具.md` | 打包说明（产物结构、版本号、常见问题） |
 | `tests/` | 进路生命周期与历史信号接口测试 |
-| `his_common/` | **git 子模块**：打包脚本共用的平台差异模块（`nuitka_platform.py`） |
+| `his_common/` | 保留的 git 子模块；当前打包流程无需拉取 |
 
 原始报文模式可勾选“仅全量信号回放”（默认关闭，自动保存设置），重新分析后只用全量包更新信号、道岔和区段；两次全量之间保持上次状态，期间的增量变化不会展示。支持 JSON 和 Digit INI 配置。主命令行使用 `--raw-signal-full-only`，独立原始报文解码及地图生成脚本使用 `--full-only`。
 
