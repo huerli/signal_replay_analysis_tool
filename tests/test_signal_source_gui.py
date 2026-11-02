@@ -44,6 +44,28 @@ class SignalSourceGuiTests(unittest.TestCase):
         self.windows.append(window)
         return window
 
+    def test_collapsed_side_panel_drag_restores_full_width(self):
+        window = self.window()
+        window.show()
+        self.app.processEvents()
+        window.side_toggle_button.click()
+        self.app.processEvents()
+        self.assertEqual(window.main_splitter.sizes()[0], 0)
+        self.assertEqual(window.side_toggle_button.text(), "展开")
+
+        window.main_splitter.moveSplitter(170, 1)
+        self.app.processEvents()
+        self.assertEqual(window.main_splitter.sizes()[0], gui.SIDE_PANEL_WIDTH)
+        self.assertEqual(window.side_panel.minimumWidth(), gui.SIDE_PANEL_WIDTH)
+        self.assertEqual(window.side_toggle_button.text(), "收起")
+
+        window.side_toggle_button.click()
+        self.app.processEvents()
+        self.assertEqual(window.main_splitter.sizes()[0], 0)
+        window.side_toggle_button.click()
+        self.app.processEvents()
+        self.assertEqual(window.main_splitter.sizes()[0], gui.SIDE_PANEL_WIDTH)
+
     def select(self, window, source):
         if source in ("tdcs", "whole_pack_hex", "record"):
             window.log_format.setCurrentIndex(window.log_format.findData(source))

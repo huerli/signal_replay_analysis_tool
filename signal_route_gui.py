@@ -1114,6 +1114,7 @@ class MainWindow(QMainWindow):
         body.setSizes([430, 1030])
         self.main_splitter = body
         self.side_panel = side_panel
+        body.splitterMoved.connect(self._restore_side_panel_on_drag)
 
     def _build_side_panel(self) -> QWidget:
         outer = QFrame()
@@ -1563,6 +1564,20 @@ class MainWindow(QMainWindow):
         self.signal_api_endpoint.setToolTip(option.get("url", ""))
         self.signal_api_user.setText(option.get("username", ""))
         self.signal_api_password.setText(option.get("password", ""))
+
+    def _restore_side_panel_on_drag(self, _position: int, index: int) -> None:
+        """Restore the full configuration width when dragging a collapsed pane open."""
+        if index != 1 or self.results_fullscreen:
+            return
+        sizes = self.main_splitter.sizes()
+        if sizes[0] <= 4 or self.side_panel.minimumWidth() == SIDE_PANEL_WIDTH:
+            return
+        self.side_panel.setFixedWidth(SIDE_PANEL_WIDTH)
+        self.main_splitter.setSizes([
+            SIDE_PANEL_WIDTH, max(1, sum(sizes) - SIDE_PANEL_WIDTH),
+        ])
+        self.side_toggle_button.setText("收起")
+        self.side_toggle_button.setToolTip("收起分析配置栏")
 
     def _toggle_side_panel(self) -> None:
         """Collapse the configuration pane while keeping a one-click restore."""
