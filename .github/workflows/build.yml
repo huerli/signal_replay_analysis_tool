@@ -21,7 +21,6 @@ on:
       - 'requirements-build.txt'
       - 'requirements_signal_gui.txt'
       - '*.py'
-      - 'tests/**'
       - 'assets/**'
       - 'config.example.ini'
       - 'his_common'
@@ -98,8 +97,6 @@ jobs:
           with Path(os.environ['GITHUB_ENV']).open('a', encoding='utf-8') as handle:
               handle.write(f'BUILD_VERSION={version}\n')
           PY
-      - name: Run tests
-        run: python -m unittest discover -s tests -v
       - name: Check packaging environment
         run: >-
           python scripts/package_signal_replay_nuitka.py

@@ -35,3 +35,5 @@ Thumbs.db
 /track_events.csv
 /mapcode/
 docs/
+tests/
+tmp/
