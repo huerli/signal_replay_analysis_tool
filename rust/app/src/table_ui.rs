@@ -10,7 +10,7 @@ impl App {
         let mut copy = false;
         let table = &mut self.tables[tab];
         ui.horizontal_wrapped(|ui| {
-            let width = (ui.available_width() * 0.42).clamp(180., 360.);
+            let width = (ui.available_width() - 470.).max(180.);
             if ui
                 .add_sized(
                     [width, 36.],
@@ -208,7 +208,7 @@ impl App {
         } else {
             (0..table.headers.len()).collect()
         };
-        let detail_height = if table.rows.is_empty() { 0. } else { 100. };
+        let detail_height = 100.;
         let body_height = (ui.available_height() - detail_height - 14.).max(100.);
         let border = egui::Frame::NONE
             .fill(Color32::WHITE)
@@ -234,34 +234,14 @@ impl App {
                         "尝试其他搜索词，或清空筛选恢复全部记录。",
                     )
                 };
-                let center = rect.center();
-                let icon = center - egui::vec2(0., 64.);
-                ui.painter()
-                    .circle_filled(icon, 27., Color32::from_rgb(234, 246, 247));
-                for offset in [-8., 0., 8.] {
-                    ui.painter().line_segment(
-                        [
-                            icon + egui::vec2(-10., offset),
-                            icon + egui::vec2(10., offset),
-                        ],
-                        egui::Stroke::new(2.0_f32, Color32::from_rgb(44, 143, 148)),
-                    );
-                }
-                ui.painter().text(
-                    center - egui::vec2(0., 10.),
-                    egui::Align2::CENTER_CENTER,
-                    title,
-                    egui::FontId::proportional(18.),
-                    Color32::from_rgb(39, 57, 76),
-                );
                 let galley = ui.painter().layout(
-                    hint.into(),
-                    egui::FontId::proportional(13.),
+                    format!("{title} · {hint}"),
+                    egui::FontId::proportional(12.),
                     MUTED,
-                    (viewport - 48.).max(100.),
+                    (viewport - 24.).max(100.),
                 );
-                let pos = egui::pos2(center.x - galley.size().x / 2., center.y + 18.);
-                ui.painter().galley(pos, galley, MUTED);
+                ui.painter()
+                    .galley(rect.left_top() + egui::vec2(12., 18.), galley, MUTED);
                 return;
             }
             if visible_columns.is_empty() {
@@ -366,9 +346,6 @@ impl App {
                         });
                 });
         });
-        if table.rows.is_empty() {
-            return;
-        }
         if copy {
             if let Some(index) = table.selected.filter(|&i| i < table.rows.len()) {
                 copy_record(ui, table, index);

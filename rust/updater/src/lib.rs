@@ -17,6 +17,17 @@ pub struct Release {
     pub checksum_url: String,
     pub asset_name: String,
 }
+/// Release details remain available even when the installed version is current.
+#[derive(Clone, Debug)]
+pub struct UpdateInfo {
+    pub version: String,
+    pub notes: String,
+    pub published_at: Option<String>,
+    pub html_url: String,
+    pub newer: bool,
+    pub download: Option<Release>,
+    pub download_issue: Option<String>,
+}
 #[derive(Deserialize)]
 struct Asset {
     name: String,
@@ -29,10 +40,13 @@ struct GithubRelease {
     draft: bool,
     prerelease: bool,
     assets: Vec<Asset>,
+    published_at: Option<String>,
+    html_url: Option<String>,
 }
 fn client() -> Result<Client, String> {
     Client::builder()
         .user_agent("signal-replay-analysis-tool")
+        .connect_timeout(Duration::from_secs(10))
         .https_only(true)
         .timeout(Duration::from_secs(120))
         .build()
@@ -50,53 +64,113 @@ pub fn target() -> &'static str {
     }
 }
 pub fn check(owner: &str, repo: &str, current: &str) -> Result<Option<Release>, String> {
+    select_download(check_latest(owner, repo, current)?)
+}
+fn status_message(status: u16) -> String {
+    match status {
+        404 => {
+            "暂未找到可访问的正式版本。仓库可能尚未发布正式 Release，或仓库地址、访问权限不正确。"
+                .into()
+        }
+        403 | 429 => "GitHub 暂时拒绝请求或请求次数已达上限，请稍后重试。".into(),
+        500..=599 => "GitHub 服务暂时不可用，请稍后重试。".into(),
+        _ => format!("检查更新失败（HTTP {status}），请稍后重试。"),
+    }
+}
+pub fn check_latest(owner: &str, repo: &str, current: &str) -> Result<Option<UpdateInfo>, String> {
     if ![owner, repo].iter().all(|s| {
         !s.is_empty()
+            && *s != "."
+            && *s != ".."
             && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_ .".contains(c))
-            && !s.contains(' ')
+                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
     }) {
-        return Err("无效仓库名称".into());
+        return Err("仓库格式应为 owner/repository".into());
     }
-    let r: GithubRelease = client()?
+    let response = client()?
         .get(format!(
             "https://api.github.com/repos/{owner}/{repo}/releases/latest"
         ))
+        .header("Accept", "application/vnd.github+json")
+        .timeout(Duration::from_secs(30))
         .send()
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?
+        .map_err(|error| {
+            if error.is_timeout() {
+                "连接 GitHub 超时，请检查网络后重试。"
+            } else {
+                "无法获取更新信息，请检查网络连接后重试。"
+            }
+            .to_owned()
+        })?;
+    if !response.status().is_success() {
+        return Err(status_message(response.status().as_u16()));
+    }
+    let r: GithubRelease = response
         .json()
-        .map_err(|e| e.to_string())?;
-    select_release(r, current)
+        .map_err(|_| "GitHub 返回的版本信息无效，请稍后重试。".to_owned())?;
+    let mut info = select_info(r, current)?;
+    if let Some(info) = &mut info {
+        // Restrict external links to the repository being checked.
+        let prefix = format!("https://github.com/{owner}/{repo}/releases/");
+        if !info.html_url.starts_with(&prefix) {
+            info.html_url = format!("https://github.com/{owner}/{repo}/releases");
+        }
+    }
+    Ok(info)
 }
+fn select_download(info: Option<UpdateInfo>) -> Result<Option<Release>, String> {
+    if let Some(info) = info {
+        if info.newer {
+            if let Some(error) = info.download_issue {
+                return Err(error);
+            }
+            return Ok(info.download);
+        }
+    }
+    Ok(None)
+}
+#[cfg(test)]
 fn select_release(r: GithubRelease, current: &str) -> Result<Option<Release>, String> {
+    select_download(select_info(r, current)?)
+}
+fn select_info(r: GithubRelease, current: &str) -> Result<Option<UpdateInfo>, String> {
     if r.draft || r.prerelease {
         return Ok(None);
     }
-    let version = r.tag_name.trim_start_matches('v');
-    if semver::Version::parse(version).map_err(|e| e.to_string())?
-        <= semver::Version::parse(current).map_err(|e| e.to_string())?
-    {
-        return Ok(None);
-    }
+    let version = r.tag_name.strip_prefix('v').unwrap_or(&r.tag_name);
+    let newer = semver::Version::parse(version).map_err(|_| "发布版本号格式无效".to_owned())?
+        > semver::Version::parse(current).map_err(|_| "当前版本号格式无效".to_owned())?;
     let name = format!("signal-route-analyzer-{version}-{}.zip", target());
-    let asset = r
-        .assets
-        .iter()
-        .find(|a| a.name == name)
-        .ok_or("新版本没有当前平台安装包")?;
-    let checksum = r
-        .assets
-        .iter()
-        .find(|a| a.name == format!("{name}.sha256"))
-        .ok_or("发布包缺少校验文件")?;
-    Ok(Some(Release {
+    let asset = r.assets.iter().find(|a| a.name == name);
+    let checksum = r.assets.iter().find(|a| a.name == format!("{name}.sha256"));
+    let download_issue = if !newer {
+        None
+    } else if asset.is_none() {
+        Some("新版本尚未提供当前平台的安装包，可查看发布说明。".into())
+    } else if checksum.is_none() {
+        Some("发布包缺少 SHA256 校验文件，暂不能安装。".into())
+    } else {
+        None
+    };
+    let download = if newer {
+        asset.zip(checksum).map(|(asset, checksum)| Release {
+            version: version.into(),
+            notes: r.body.clone().unwrap_or_default(),
+            asset_url: asset.browser_download_url.clone(),
+            checksum_url: checksum.browser_download_url.clone(),
+            asset_name: name,
+        })
+    } else {
+        None
+    };
+    Ok(Some(UpdateInfo {
         version: version.into(),
         notes: r.body.unwrap_or_default(),
-        asset_url: asset.browser_download_url.clone(),
-        checksum_url: checksum.browser_download_url.clone(),
-        asset_name: name,
+        published_at: r.published_at,
+        html_url: r.html_url.unwrap_or_default(),
+        newer,
+        download,
+        download_issue,
     }))
 }
 fn fetch(url: &str, limit: u64) -> Result<Vec<u8>, String> {
@@ -339,6 +413,8 @@ mod release_tests {
         GithubRelease {
             tag_name: tag.into(),
             body: Some("notes".into()),
+            published_at: Some("2026-11-02T03:26:25Z".into()),
+            html_url: Some(format!("https://github.com/owner/repo/releases/tag/{tag}")),
             draft: false,
             prerelease: false,
             assets: vec![
@@ -381,6 +457,35 @@ mod release_tests {
         let mut r = release("v0.3.0");
         r.assets.pop();
         assert!(select_release(r, "0.2.0").is_err());
+    }
+    #[test]
+    fn current_version_keeps_notes_and_publication_metadata() {
+        let info = select_info(release("v0.2.0"), "0.2.0").unwrap().unwrap();
+        assert!(!info.newer);
+        assert!(info.download.is_none());
+        assert_eq!(info.notes, "notes");
+        assert_eq!(info.published_at.as_deref(), Some("2026-11-02T03:26:25Z"));
+        assert!(info.html_url.ends_with("/v0.2.0"));
+    }
+    #[test]
+    fn missing_package_still_has_release_notes_without_enabling_install() {
+        let mut r = release("v0.3.0");
+        r.assets.clear();
+        let info = select_info(r, "0.2.0").unwrap().unwrap();
+        assert!(info.newer);
+        assert!(info.download.is_none());
+        assert!(info.download_issue.is_some());
+        assert_eq!(info.notes, "notes");
+    }
+    #[test]
+    fn http_errors_are_actionable_without_raw_request_urls() {
+        for code in [404, 403, 429, 500, 502] {
+            let message = status_message(code);
+            assert!(!message.contains("https://"));
+            assert!(!message.is_empty());
+        }
+        assert!(status_message(404).contains("正式版本"));
+        assert!(status_message(429).contains("次数"));
     }
     #[test]
     fn non_https_download_is_rejected_before_network() {

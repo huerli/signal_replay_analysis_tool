@@ -498,11 +498,21 @@ impl StationMap {
                     (p[1] - center[1]) as f32 * scale,
                 )
         };
+        // Symbols are painted in screen points. Reduce them with the canvas,
+        // otherwise a fitted small station view keeps oversized lamps/bands.
+        let small_viewport =
+            ui.ctx().screen_rect().height() < 850. || ui.ctx().screen_rect().width() < 1280.;
+        let symbol_scale = if small_viewport {
+            (rect.height() / 700.)
+                .min(rect.width() / 1200.)
+                .clamp(0.45, 1.)
+        } else {
+            1.
+        };
         let mut nearest = None;
         let mut distance = 12.;
         for layer in 0..7 {
             for (index, f) in self.features.iter().enumerate() {
-                let state = device_state(frame, f);
                 let target = match f.kind.as_str() {
                     "轨道" => 0,
                     "轨道电路" => 1,
@@ -515,6 +525,7 @@ impl StationMap {
                 if target != layer {
                     continue;
                 }
+                let state = device_state(frame, f);
                 let parts: Vec<Vec<Pos2>> = f
                     .parts
                     .iter()
@@ -549,7 +560,7 @@ impl StationMap {
                         let route = self.route.contains(&f.code);
                         let (color, width) = track_style(state, route, self.route_yd);
                         if let Some(color) = color {
-                            draw_parts(&painter, &parts, color, width);
+                            draw_parts(&painter, &parts, color, (width * symbol_scale).max(1.));
                         }
                     }
                 } else if f.kind == "道岔股道" {
@@ -603,6 +614,7 @@ impl StationMap {
                             f,
                             state,
                             self.zoom_percent(),
+                            symbol_scale,
                             ui.input(|i| i.time) % 1. < 0.5,
                         );
                         if matches!(state, Some(7..=11)) {
@@ -784,20 +796,25 @@ fn device_field(frame: Option<&Value>, f: &Feature, field: &str) -> Option<i64> 
     if let Some(value) = states.get(&format!("{kind}:{code}")).and_then(value) {
         return Some(value);
     }
-    let prefix = format!("{kind}:");
-    if let Some((_, state)) = states
-        .iter()
-        .filter_map(|(identity, state)| {
-            let (yard, name) = identity.strip_prefix(&prefix)?.split_once('|')?;
-            if (name == f.name || name == code) && !yard.is_empty() && code.starts_with(yard) {
-                Some((yard.len(), value(state)?))
-            } else {
-                None
-            }
-        })
-        .max_by_key(|(length, _)| *length)
+    // The old ordered scan preferred the longest yard, then the last
+    // identity lexically. Keep that precedence with direct map lookups.
+    let names = if f.name.as_str() > code.as_str() {
+        [f.name.as_str(), code.as_str()]
+    } else {
+        [code.as_str(), f.name.as_str()]
+    };
+    for end in (1..=code.len())
+        .rev()
+        .filter(|&end| code.is_char_boundary(end))
     {
-        return Some(state);
+        for name in names {
+            if let Some(value) = states
+                .get(&format!("{kind}:{}|{name}", &code[..end]))
+                .and_then(value)
+            {
+                return Some(value);
+            }
+        }
     }
     states.get(&format!("{kind}:{}", f.name)).and_then(value)
 }
@@ -832,9 +849,10 @@ fn draw_signal(
     f: &Feature,
     state: Option<i64>,
     zoom: f32,
+    symbol_scale: f32,
     blink: bool,
 ) {
-    let scale = (0.25 * (zoom / 100.).sqrt()).min(0.42);
+    let scale = (0.25 * (zoom / 100.).sqrt()).min(0.42) * symbol_scale;
     let point = |x, y| anchor + signal_point(f, x, y) * scale;
     let mast = Stroke::new(4. * scale, BASE);
     p.line_segment([point(4., 0.), point(4., 40.)], mast);
@@ -1211,6 +1229,31 @@ mod tests {
         d.extend(5.0f64.to_le_bytes());
         assert_eq!(parse_wkb(&d), vec![vec![[3., -5.]]]);
         assert!(parse_wkb(&d[..10]).is_empty());
+    }
+    #[test]
+    fn canvas_scoped_lookup_preserves_longest_yard_and_lexical_ties() {
+        let feature = Feature {
+            kind: "信号机".into(),
+            code: "123456701001".into(),
+            name: "D1".into(),
+            ..Default::default()
+        };
+        let frame = json!({"states": {
+            "signal:1234567|D1":{"code":1},
+            "signal:123456701|123456701001":{"code":2},
+            "signal:123456701|D1":{"code":3}
+        }});
+        assert_eq!(device_state(Some(&frame), &feature), Some(3));
+        let numeric_name = Feature {
+            name: "001".into(),
+            ..feature
+        };
+        let frame = json!({"states": {
+            "signal:123456701|001":{"code":3},
+            "signal:123456701|123456701001":{"code":2},
+            "signal:1234567|001":{"code":1}
+        }});
+        assert_eq!(device_state(Some(&frame), &numeric_name), Some(2));
     }
     #[test]
     fn snapshot_identity_prefers_device_code_and_scopes_names_to_yard() {

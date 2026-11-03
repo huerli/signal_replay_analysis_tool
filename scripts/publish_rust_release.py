@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Publish an already validated asset set, resuming only draft releases."""
 import json
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -53,9 +54,13 @@ def main():
     if actual != {p.name: p.stat().st_size for p in root.iterdir()}:
         raise SystemExit('Uploaded assets do not match complete local asset set')
     # Verify uploaded bytes, not just successful API calls or file sizes.
+    original = {p.name: hashlib.sha256(p.read_bytes()).digest() for p in root.iterdir()}
     with tempfile.TemporaryDirectory(prefix='rust-release-verify-') as temporary:
         subprocess.run(['gh', 'release', 'download', tag, '--dir', temporary], check=True)
         verify(Path(temporary))
+        downloaded = {p.name: hashlib.sha256(p.read_bytes()).digest() for p in Path(temporary).iterdir()}
+        if downloaded != original:
+            raise SystemExit('Downloaded release bytes differ from the original build assets')
     result = api(f'repos/{repository}/releases/{release["id"]}', 'PATCH', {'draft': False, 'prerelease': False})
     final = api(f'repos/{repository}/releases/{result["id"]}')
     if final['draft'] or final['prerelease'] or {a['name']: a['size'] for a in final['assets']} != actual:

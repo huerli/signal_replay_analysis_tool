@@ -1,9 +1,12 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod cli;
 mod field_titles;
+mod fonts;
 mod side_ui;
 mod station_map;
 mod table_ui;
+mod theme;
+mod update_ui;
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -32,6 +35,7 @@ const TABS: &[(&str, &str)] = &[
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
+    sidebar_width: f32,
     source: usize,
     format: usize,
     logs: String,
@@ -41,6 +45,7 @@ struct Settings {
     config: String,
     full_only: bool,
     repo: String,
+    auto_check_updates: bool,
     offline: bool,
     occupied_timeout: i64,
     tuning: signal_replay_core::AnalysisTuning,
@@ -51,6 +56,7 @@ struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            sidebar_width: 454.,
             source: 0,
             format: 0,
             logs: String::new(),
@@ -60,6 +66,7 @@ impl Default for Settings {
             config: String::new(),
             full_only: false,
             repo: "huerli/signal_replay_analysis_tool".into(),
+            auto_check_updates: false,
             offline: true,
             occupied_timeout: 600,
             tuning: signal_replay_core::AnalysisTuning::default(),
@@ -88,8 +95,9 @@ enum Event {
         Result<Box<station_map::StationMap>, String>,
     ),
     Csv(usize, Result<Table, String>),
+    AnalysisProgress(String),
     Analysis(Result<Value, String>),
-    Update(Result<Option<signal_updater::Release>, String>),
+    Update(Result<Option<signal_updater::UpdateInfo>, String>),
     Download(Result<PathBuf, String>),
 }
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -133,17 +141,22 @@ struct App {
     frames: Vec<Value>,
     frame: usize,
     playback_nodes: Vec<usize>,
+    signal_playback_nodes: Vec<usize>,
     route_reference_frame: Option<usize>,
     playing: bool,
     tick: Instant,
     map: station_map::StationMap,
-    side: bool,
     fullscreen: bool,
     history: Vec<String>,
-    update: Option<signal_updater::Release>,
+    update: Option<signal_updater::UpdateInfo>,
+    update_message: String,
+    update_error: bool,
+    update_last_check: Option<Instant>,
+    update_checked_at: Option<String>,
     downloaded: Option<PathBuf>,
     update_busy: bool,
     show_update: bool,
+    map_details: Option<bool>,
     endpoints: Vec<signal_replay_core::history::Endpoint>,
     api_user: String,
     api_password: String,
@@ -162,75 +175,8 @@ struct App {
 }
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let mut fonts = egui::FontDefinitions::default();
-        // Prefer a user supplied font; Linux distributions usually provide Noto CJK.
-        let exe = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(Path::to_path_buf))
-            .unwrap_or_default();
-        let paths = [
-            exe.join("assets/chinese.ttf"),
-            PathBuf::from("assets/chinese.ttf"),
-            PathBuf::from("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"),
-            PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
-            PathBuf::from("C:/Windows/Fonts/msyh.ttc"),
-            PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
-        ];
-        for path in paths {
-            if let Ok(data) = std::fs::read(path) {
-                fonts
-                    .font_data
-                    .insert("chinese".into(), egui::FontData::from_owned(data).into());
-                for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                    fonts
-                        .families
-                        .entry(family)
-                        .or_default()
-                        .insert(0, "chinese".into());
-                }
-                break;
-            }
-        }
-        if let Ok(data) = std::fs::read("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf") {
-            fonts
-                .font_data
-                .insert("ui-latin".into(), egui::FontData::from_owned(data).into());
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .insert(0, "ui-latin".into());
-        }
-        cc.egui_ctx.set_fonts(fonts);
-        cc.egui_ctx.set_visuals(egui::Visuals::light());
-        let mut style = (*cc.egui_ctx.style()).clone();
-        style.animation_time = 0.0;
-        style.spacing.item_spacing = egui::vec2(8., 8.);
-        style.spacing.button_padding = egui::vec2(10., 6.);
-        style.spacing.interact_size.y = 34.;
-        style.spacing.text_edit_width = 260.;
-        style
-            .text_styles
-            .insert(egui::TextStyle::Body, egui::FontId::proportional(13.));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Button, egui::FontId::proportional(13.));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Heading, egui::FontId::proportional(16.));
-        style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(5);
-        style.visuals.widgets.inactive.bg_fill = Color32::WHITE;
-        style.visuals.widgets.inactive.weak_bg_fill = Color32::WHITE;
-        style.visuals.widgets.inactive.bg_stroke =
-            egui::Stroke::new(1.0_f32, Color32::from_rgb(205, 220, 237));
-        style.visuals.widgets.noninteractive.bg_stroke =
-            egui::Stroke::new(1.0_f32, Color32::from_rgb(220, 230, 241));
-        style.visuals.override_text_color = Some(Color32::from_rgb(30, 49, 72));
-        style.visuals.panel_fill = Color32::from_rgb(244, 246, 249);
-        style.visuals.extreme_bg_color = Color32::from_rgb(251, 253, 255);
-        style.spacing.scroll.bar_width = 9.;
-        style.visuals.selection.bg_fill = Color32::from_rgb(20, 138, 173);
-        cc.egui_ctx.set_style(style);
+        cc.egui_ctx.set_fonts(fonts::definitions());
+        theme::apply(&cc.egui_ctx);
         let mut settings: Settings = cc
             .storage
             .and_then(|s| eframe::get_value(s, "settings"))
@@ -260,19 +206,24 @@ impl App {
             frames: vec![],
             frame: 0,
             playback_nodes: Vec::new(),
+            signal_playback_nodes: Vec::new(),
             route_reference_frame: None,
             playing: false,
             tick: Instant::now(),
             map: Default::default(),
-            side: true,
             fullscreen: false,
             history: vec![std::env::var("SIGNAL_UPDATE_ERROR")
                 .map(|e| format!("更新未完成：{e}"))
                 .unwrap_or_else(|_| "Rust 原生版本已启动".into())],
             update: None,
+            update_message: "点击“检查更新”获取最新正式版本。".into(),
+            update_error: false,
+            update_last_check: None,
+            update_checked_at: None,
             downloaded: None,
             update_busy: false,
             show_update: false,
+            map_details: None,
             endpoints: signal_replay_core::history::load_endpoints(None).unwrap_or_default(),
             api_user: String::new(),
             api_password: String::new(),
@@ -293,6 +244,32 @@ impl App {
     fn log(&mut self, s: String) {
         self.status = s.clone();
         self.history.push(s);
+    }
+    fn check_update(&mut self) {
+        if self.update_busy {
+            return;
+        }
+        self.update_last_check = Some(Instant::now());
+        self.update_checked_at = Some(current_api_time());
+        self.update_message = "正在检查更新…".into();
+        self.update_error = false;
+        if let Some((owner, repo)) = self.settings.repo.trim().split_once('/') {
+            let (owner, repo) = (owner.to_owned(), repo.to_owned());
+            self.update = None;
+            self.downloaded = None;
+            let tx = self.tx.clone();
+            self.update_busy = true;
+            std::thread::spawn(move || {
+                let _ = tx.send(Event::Update(signal_updater::check_latest(
+                    &owner,
+                    &repo,
+                    env!("CARGO_PKG_VERSION"),
+                )));
+            });
+        } else {
+            self.update_message = "仓库格式应为 owner/repository".into();
+            self.update_error = true;
+        }
     }
     fn analyze(&mut self) {
         if self.settings.station.len() != 7
@@ -333,14 +310,21 @@ impl App {
             let tuning = self.settings.tuning.clone();
             let tx = self.tx.clone();
             self.busy = true;
-            self.log("正在查询历史信号接口…".into());
+            self.log(format!("正在查询历史信号接口：{}…", endpoint.name));
             std::thread::spawn(move || {
                 let result = (|| {
-                    signal_replay_core::clear_outputs(&output)?;
-                    let mut result =
-                        signal_replay_core::history::fetch(&endpoint, &station, start, end)?;
-
                     let map_path = signal_replay_core::resolve_map_path(&map_path, &station)?;
+                    signal_replay_core::clear_outputs(&output)?;
+                    let started = Instant::now();
+                    let mut result = signal_replay_core::history::fetch_with_progress(
+                        &endpoint,
+                        &station,
+                        start,
+                        end,
+                        |message| {
+                            let _ = tx.send(Event::AnalysisProgress(message));
+                        },
+                    )?;
                     let options = signal_replay_core::AnalysisOptions {
                         tuning,
                         track_occupied_timeout: timeout,
@@ -353,9 +337,25 @@ impl App {
                         map_path: Some(map_path),
                         station_code: station,
                     };
+                    let _ = tx.send(Event::AnalysisProgress("正在分析拓扑进路…".into()));
+                    let phase = Instant::now();
                     signal_replay_core::routes::augment(&options, &mut result)?;
+                    let _ = tx.send(Event::AnalysisProgress(format!(
+                        "拓扑进路分析完成，耗时 {:.1} 秒；正在检测异常…",
+                        phase.elapsed().as_secs_f64()
+                    )));
+                    let phase = Instant::now();
                     signal_replay_core::server_audit::augment(&options, &mut result)?;
+                    let _ = tx.send(Event::AnalysisProgress(format!(
+                        "异常检测完成，耗时 {:.1} 秒",
+                        phase.elapsed().as_secs_f64()
+                    )));
+                    let _ = tx.send(Event::AnalysisProgress("正在写入分析结果…".into()));
                     signal_replay_core::history::write_result(&result, &output)?;
+                    let _ = tx.send(Event::AnalysisProgress(format!(
+                        "查询及分析完成，总耗时 {:.1} 秒",
+                        started.elapsed().as_secs_f64()
+                    )));
                     Ok::<_, anyhow::Error>(result.summary)
                 })();
                 let _ = tx.send(Event::Analysis(result.map_err(|e| format!("{e:#}"))));
@@ -528,13 +528,116 @@ impl App {
             let _ = tx.send(Event::Loaded(tables, frames, summary, map.map(Box::new)));
         });
     }
+    fn replay_details(
+        &self,
+        ui: &mut egui::Ui,
+        title: &str,
+        nodes: &[usize],
+        node_index: usize,
+        height: f32,
+    ) {
+        ui.heading("信号详情");
+        ui.label(
+            RichText::new(format!(
+                "{} · 回放帧 {}/{} · 原始设备状态快照",
+                title,
+                usize::from(!nodes.is_empty()) + node_index,
+                nodes.len()
+            ))
+            .color(Color32::from_rgb(105, 127, 151)),
+        );
+        egui::Frame::group(ui.style())
+            .fill(Color32::from_rgb(247, 249, 252))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("signal_snapshot")
+                    .max_height((height - 100.).max(40.))
+                    .show(ui, |ui| {
+                        if let Some(frame) = self.frames.get(self.frame) {
+                            ui.label(format!(
+                                "状态时刻：{}",
+                                frame["time"].as_str().unwrap_or("")
+                            ));
+                            if let Some(selected) = self.map.selected_details(Some(frame)) {
+                                ui.label(format!("选中设备：{}", selected));
+                                ui.separator();
+                            }
+                            let changes = changed_devices(&self.frames, self.frame, "signal");
+                            ui.label(format!("回放帧索引：{}/{}", node_index + 1, nodes.len()));
+                            let signal_nodes = &self.signal_playback_nodes;
+                            ui.label(format!(
+                                "信号变化时间点索引：{}/{}",
+                                signal_nodes.partition_point(|&index| index <= self.frame),
+                                signal_nodes.len()
+                            ));
+                            ui.label(format!(
+                                "本帧变化信号：{}",
+                                if changes.is_empty() {
+                                    "无信号变化".to_owned()
+                                } else {
+                                    changes
+                                        .iter()
+                                        .map(|id| self.map.display_name(id))
+                                        .collect::<Vec<_>>()
+                                        .join("、")
+                                }
+                            ));
+                            ui.add_space(8.);
+                            for (kind, label) in [
+                                ("signal", "signalValueMap"),
+                                ("switch", "switchValueMap"),
+                                ("track", "railValueMap"),
+                                ("occupy", "switchOccupyMap"),
+                            ] {
+                                let mut display_values =
+                                    std::collections::BTreeMap::<String, String>::new();
+                                for (identity, value) in snapshot_entries(frame, kind) {
+                                    let name = self.map.display_name(&identity);
+                                    let name = if display_values
+                                        .get(&name)
+                                        .is_some_and(|previous| previous != &value)
+                                    {
+                                        format!(
+                                            "{}({})",
+                                            name,
+                                            identity.chars().take(9).collect::<String>()
+                                        )
+                                    } else {
+                                        name
+                                    };
+                                    display_values.insert(name, value);
+                                }
+                                let values = display_values
+                                    .into_iter()
+                                    .map(|(name, value)| format!("{name}={value}"))
+                                    .collect::<Vec<_>>();
+                                ui.add(
+                                    egui::Label::new(format!("{label}: {{{}}}", values.join(", ")))
+                                        .wrap()
+                                        .selectable(true),
+                                );
+                                ui.add_space(12.);
+                            }
+                        } else {
+                            ui.label("等待全站回放");
+                        }
+                    });
+            });
+    }
     fn replay(&mut self, ui: &mut egui::Ui) {
         self.map.set_text_options(8., 1500.);
         if self.playing && self.tick.elapsed() > Duration::from_millis(800) {
-            self.frame = next_changed_frame(&self.frames, self.frame).unwrap_or_else(|| {
-                self.playing = false;
-                self.frame
-            });
+            self.frame = self
+                .playback_nodes
+                .get(
+                    self.playback_nodes
+                        .partition_point(|&index| index <= self.frame),
+                )
+                .copied()
+                .unwrap_or_else(|| {
+                    self.playing = false;
+                    self.frame
+                });
             self.tick = Instant::now();
         }
         let title = self.map.station_title();
@@ -543,246 +646,151 @@ impl App {
             .partition_point(|&index| index <= self.frame)
             .saturating_sub(1);
         let station_mode = self.route_reference_frame.is_none();
-        egui::ScrollArea::horizontal()
-            .id_salt("map_toolbar")
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let warning = if self
-                        .frames
-                        .get(self.frame)
-                        .and_then(|f| f["anomalies"].as_array())
-                        .is_some_and(|a| !a.is_empty())
+        let narrow = ui.available_width() < 1100.;
+        let mut details = self.map_details.unwrap_or(!narrow);
+        ui.scope(|ui| {
+            ui.spacing_mut().button_padding = egui::vec2(8., 4.);
+            ui.spacing_mut().interact_size.y = 28.;
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(&title)
+                    .on_hover_text("红色：占用；紫色：YD进路；绿色：其他信号源进路；灰色：出清");
+                ui.label(format!("缩放 {:.0}%", self.map.zoom_percent()));
+                if ui.checkbox(&mut details, "信号详情").changed() {
+                    self.map_details = Some(details);
+                }
+
+                if ui
+                    .add_enabled(self.frame > 0, egui::Button::new("前一帧"))
+                    .clicked()
+                {
+                    self.playing = false;
+                    self.frame = nodes
+                        .iter()
+                        .copied()
+                        .rev()
+                        .find(|&index| index < self.frame)
+                        .unwrap_or(0);
+                }
+                if ui
+                    .add_enabled(!self.frames.is_empty(), egui::Button::new("当前帧"))
+                    .clicked()
+                {
+                    self.playing = false;
+                    if let Some(reference) = self.route_reference_frame {
+                        self.frame = reference.min(self.frames.len().saturating_sub(1));
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        self.frame + 1 < self.frames.len(),
+                        egui::Button::new("后一帧"),
+                    )
+                    .clicked()
+                {
+                    self.playing = false;
+                    if let Some(next) = self
+                        .playback_nodes
+                        .get(
+                            self.playback_nodes
+                                .partition_point(|&index| index <= self.frame),
+                        )
+                        .copied()
                     {
-                        " ⚠"
+                        self.frame = next;
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        !self.frames.is_empty() && !station_mode,
+                        egui::Button::new(if self.playing && !station_mode {
+                            "Ⅱ 暂停播放"
+                        } else {
+                            "▶ 自动播放"
+                        }),
+                    )
+                    .clicked()
+                {
+                    self.playing = !self.playing;
+                    self.tick = Instant::now();
+                }
+                if ui
+                    .add_enabled(
+                        !nodes.is_empty(),
+                        egui::Button::new(if self.playing && station_mode {
+                            "Ⅱ 暂停全站回放"
+                        } else {
+                            "▶ 全站设备回放"
+                        }),
+                    )
+                    .clicked()
+                {
+                    if station_mode && self.playing {
+                        self.playing = false;
                     } else {
-                        ""
-                    };
-                    ui.strong(format!(
-                        "{}{warning}（{}）",
-                        title,
-                        if station_mode {
-                            "全站设备回放"
-                        } else {
-                            "进路回放"
-                        }
-                    ));
-                    for (color, label) in [
-                        (Color32::RED, "红光带/占用"),
-                        (Color32::from_rgb(155, 107, 223), "YD进路（紫色）"),
-                        (Color32::from_rgb(32, 199, 96), "其他信号源进路（绿色）"),
-                        (Color32::GRAY, "出清"),
-                    ] {
-                        ui.colored_label(color, "●");
-                        ui.label(RichText::new(label).color(Color32::from_rgb(105, 127, 151)));
-                    }
-                    ui.label(format!("缩放 {:.0}%", self.map.zoom_percent()));
-                    if ui
-                        .add_enabled(self.frame > 0, egui::Button::new("前一帧"))
-                        .clicked()
-                    {
-                        self.playing = false;
-                        self.frame = nodes
-                            .iter()
+                        self.map.clear_route();
+                        self.route_reference_frame = None;
+                        if self
+                            .playback_nodes
+                            .get(
+                                self.playback_nodes
+                                    .partition_point(|&index| index <= self.frame),
+                            )
                             .copied()
-                            .rev()
-                            .find(|&index| index < self.frame)
-                            .unwrap_or(0);
-                    }
-                    if ui
-                        .add_enabled(!self.frames.is_empty(), egui::Button::new("当前帧"))
-                        .clicked()
-                    {
-                        self.playing = false;
-                        if let Some(reference) = self.route_reference_frame {
-                            self.frame = reference.min(self.frames.len().saturating_sub(1));
+                            .is_none()
+                        {
+                            self.frame = nodes.first().copied().unwrap_or(0);
                         }
+                        self.playing = true;
                     }
-                    if ui
-                        .add_enabled(
-                            self.frame + 1 < self.frames.len(),
-                            egui::Button::new("后一帧"),
-                        )
-                        .clicked()
-                    {
-                        self.playing = false;
-                        if let Some(next) = next_changed_frame(&self.frames, self.frame) {
-                            self.frame = next;
-                        }
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.frames.is_empty() && !station_mode,
-                            egui::Button::new(if self.playing && !station_mode {
-                                "Ⅱ 暂停播放"
-                            } else {
-                                "▶ 自动播放"
-                            }),
-                        )
-                        .clicked()
-                    {
-                        self.playing = !self.playing;
-                        self.tick = Instant::now();
-                    }
-                    if ui
-                        .add_enabled(
-                            !nodes.is_empty(),
-                            egui::Button::new(if self.playing && station_mode {
-                                "Ⅱ 暂停全站回放"
-                            } else {
-                                "▶ 全站设备回放"
-                            }),
-                        )
-                        .clicked()
-                    {
-                        if station_mode && self.playing {
-                            self.playing = false;
-                        } else {
-                            self.map.clear_route();
-                            self.route_reference_frame = None;
-                            if next_changed_frame(&self.frames, self.frame).is_none() {
-                                self.frame = nodes.first().copied().unwrap_or(0);
-                            }
-                            self.playing = true;
-                        }
-                        self.tick = Instant::now();
-                    }
-                    if ui
-                        .add_enabled(!station_mode, egui::Button::new("适配进路"))
-                        .clicked()
-                    {
-                        self.map.fit_route();
-                    }
-                    if ui.button("全站视图").clicked() {
-                        self.map.reset();
-                    }
-                });
+                    self.tick = Instant::now();
+                }
+                if ui
+                    .add_enabled(!station_mode, egui::Button::new("适配进路"))
+                    .clicked()
+                {
+                    self.map.fit_route();
+                }
+                if ui.button("全站视图").clicked() {
+                    self.map.reset();
+                }
             });
-        let height = (ui.available_height() - 76.).max(160.);
-        let detail_width = 330.;
+        });
+        let height = (ui.available_height() - 64.).max(80.);
+        let detail_width = if details && !narrow { 300. } else { 0. };
         ui.horizontal_top(|ui| {
-            let map_width = (ui.available_width() - detail_width - 10.).max(180.);
+            let map_width =
+                (ui.available_width() - detail_width - if detail_width > 0. { 10. } else { 0. })
+                    .max(100.);
             ui.allocate_ui(egui::vec2(map_width, height), |ui| {
                 self.map.show(ui, self.frames.get(self.frame));
             });
-            egui::Frame::group(ui.style())
-                .fill(Color32::WHITE)
-                .corner_radius(10)
-                .inner_margin(10.)
-                .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(detail_width - 22.);
-                        ui.set_max_width(detail_width - 22.);
-                        ui.set_min_height(height - 22.);
-                        ui.heading("信号详情");
-                        ui.label(
-                            RichText::new(format!(
-                                "{} · 回放帧 {}/{} · 原始设备状态快照",
-                                title,
-                                usize::from(!nodes.is_empty()) + node_index,
-                                nodes.len()
-                            ))
-                            .color(Color32::from_rgb(105, 127, 151)),
-                        );
-                        egui::Frame::group(ui.style())
-                            .fill(Color32::from_rgb(247, 249, 252))
-                            .show(ui, |ui| {
-                                egui::ScrollArea::vertical()
-                                    .id_salt("signal_snapshot")
-                                    .max_height(height - 100.)
-                                    .show(ui, |ui| {
-                                        if let Some(frame) = self.frames.get(self.frame) {
-                                            ui.label(format!(
-                                                "状态时刻：{}",
-                                                frame["time"].as_str().unwrap_or("")
-                                            ));
-                                            if let Some(selected) =
-                                                self.map.selected_details(Some(frame))
-                                            {
-                                                ui.label(format!("选中设备：{}", selected));
-                                                ui.separator();
-                                            }
-                                            let changes =
-                                                changed_devices(&self.frames, self.frame, "signal");
-                                            ui.label(format!(
-                                                "回放帧索引：{}/{}",
-                                                node_index + 1,
-                                                nodes.len()
-                                            ));
-                                            let signal_nodes: Vec<_> = nodes
-                                                .iter()
-                                                .copied()
-                                                .filter(|&index| {
-                                                    frame_changes(&self.frames, index)[0] > 0
-                                                })
-                                                .collect();
-                                            ui.label(format!(
-                                                "信号变化时间点索引：{}/{}",
-                                                signal_nodes
-                                                    .partition_point(|&index| index <= self.frame),
-                                                signal_nodes.len()
-                                            ));
-                                            ui.label(format!(
-                                                "本帧变化信号：{}",
-                                                if changes.is_empty() {
-                                                    "无信号变化".to_owned()
-                                                } else {
-                                                    changes
-                                                        .iter()
-                                                        .map(|id| self.map.display_name(id))
-                                                        .collect::<Vec<_>>()
-                                                        .join("、")
-                                                }
-                                            ));
-                                            let anomalies = frame["anomalies"].as_array();
-                                            ui.label(format!(
-                                                "本帧异常记录：{}",
-                                                anomalies.map_or(0, Vec::len)
-                                            ));
-                                            if let Some(items) = anomalies.filter(|a| !a.is_empty())
-                                            {
-                                                ui.label("异常记录：");
-                                                for item in items {
-                                                    ui.add(
-                                                        egui::Label::new(anomaly_detail(item))
-                                                            .wrap()
-                                                            .selectable(true),
-                                                    );
-                                                }
-                                            }
-                                            ui.add_space(8.);
-                                            for (kind, label) in [
-                                                ("signal", "signalValueMap"),
-                                                ("switch", "switchValueMap"),
-                                                ("track", "railValueMap"),
-                                                ("occupy", "switchOccupyMap"),
-                                            ] {
-                                                let mut display_values = std::collections::BTreeMap::<String, String>::new();
-                                                for (identity, value) in snapshot_entries(frame, kind) {
-                                                    let name = self.map.display_name(&identity);
-                                                    let name = if display_values.get(&name).is_some_and(|previous| previous != &value) {
-                                                        format!("{}({})", name, identity.chars().take(9).collect::<String>())
-                                                    } else { name };
-                                                    display_values.insert(name, value);
-                                                }
-                                                let values = display_values.into_iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>();
-                                                ui.add(
-                                                    egui::Label::new(format!(
-                                                        "{label}: {{{}}}",
-                                                        values.join(", ")
-                                                    ))
-                                                    .wrap()
-                                                    .selectable(true),
-                                                );
-                                                ui.add_space(12.);
-                                            }
-                                        } else {
-                                            ui.label("等待全站回放");
-                                        }
-                                    });
-                            });
+            if detail_width > 0. {
+                egui::Frame::group(ui.style())
+                    .fill(Color32::WHITE)
+                    .corner_radius(10)
+                    .inner_margin(10.)
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(detail_width - 22.);
+                            ui.set_max_width(detail_width - 22.);
+                            ui.set_min_height(height - 22.);
+                            self.replay_details(ui, &title, &nodes, node_index, height);
+                        });
                     });
-                });
+            }
         });
+        if details && narrow {
+            let mut open = true;
+            egui::Window::new("信号详情")
+                .open(&mut open)
+                .default_width(300.)
+                .show(ui.ctx(), |ui| {
+                    self.replay_details(ui, &title, &nodes, node_index, 360.);
+                });
+            if !open {
+                self.map_details = Some(false);
+            }
+        }
         ui.horizontal(|ui| {
             ui.spacing_mut().interact_size.y = 18.;
             ui.visuals_mut().widgets.inactive.corner_radius = egui::CornerRadius::same(2);
@@ -794,7 +802,7 @@ impl App {
             ui.visuals_mut().widgets.active.corner_radius = egui::CornerRadius::same(2);
             ui.visuals_mut().widgets.active.expansion = 0.;
             ui.label(RichText::new("变化时间点").color(Color32::from_rgb(105, 127, 151)));
-            ui.spacing_mut().slider_width = (ui.available_width() - 310.).max(120.);
+            ui.spacing_mut().slider_width = (ui.available_width() - 310.).max(60.);
             if !self.frames.is_empty() {
                 let mut position = node_index;
                 if ui
@@ -876,23 +884,34 @@ impl App {
             String::new()
         };
         let ended = if !self.frames.is_empty()
-            && next_changed_frame(&self.frames, self.frame).is_none()
+            && self
+                .playback_nodes
+                .get(
+                    self.playback_nodes
+                        .partition_point(|&index| index <= self.frame),
+                )
+                .copied()
+                .is_none()
             && !self.playing
         {
             "　全站设备回放已结束"
         } else {
             ""
         };
-        ui.label(RichText::new(format!("{}　状态时刻 {}　本帧变化：信号{}、光带{}、道岔{}；{detail}{more}{anomaly_text}　下一帧直接跳至下一次设备变化或异常{ended}",
-            if station_mode { "全站设备回放" } else { "进路回放" }, current.and_then(|frame| frame["time"].as_str()).unwrap_or("尚无变化时间点"), changes[0], changes[2], changes[1]))
-            .color(Color32::from_rgb(105,127,151)));
+        let status = format!("{}　状态时刻 {}　本帧变化：信号{}、光带{}、道岔{}；{detail}{more}{anomaly_text}　下一帧直接跳至下一次设备变化或异常{ended}",
+            if station_mode { "全站设备回放" } else { "进路回放" }, current.and_then(|frame| frame["time"].as_str()).unwrap_or("尚无变化时间点"), changes[0], changes[2], changes[1]);
+        ui.add(
+            egui::Label::new(RichText::new(&status).color(Color32::from_rgb(105, 127, 151)))
+                .truncate(),
+        )
+        .on_hover_text(status);
     }
 }
 impl eframe::App for App {
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
         // Panel rounding and content overflow can leave narrow uncovered gaps.
         // Keep the native framebuffer consistent with the desktop surface.
-        Color32::from_rgb(244, 246, 249).to_normalized_gamma_f32()
+        Color32::from_rgb(243, 246, 250).to_normalized_gamma_f32()
     }
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "settings", &self.settings);
@@ -900,6 +919,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
+                Event::AnalysisProgress(message) => self.log(message),
                 Event::LoadWarning(message) => self.log(message),
                 Event::ConfigStations(key, previous_station, result) => {
                     let current = (
@@ -967,6 +987,12 @@ impl eframe::App for App {
                     self.playing = false;
                     self.route_reference_frame = None;
                     self.playback_nodes = playback_nodes(&frames);
+                    self.signal_playback_nodes = self
+                        .playback_nodes
+                        .iter()
+                        .copied()
+                        .filter(|&index| frame_changes(&frames, index)[0] > 0)
+                        .collect();
                     self.frames = frames;
                     self.frame = std::env::args()
                         .collect::<Vec<_>>()
@@ -1020,14 +1046,28 @@ impl eframe::App for App {
                 }
                 Event::Update(result) => {
                     self.update_busy = false;
+                    self.update_checked_at = Some(current_api_time());
                     match result {
-                        Ok(r) => {
-                            self.update = r;
-                            if self.update.is_none() {
-                                self.log("当前已是最新版本".into());
+                        Ok(info) => {
+                            self.update_message = match &info {
+                                Some(info) if info.newer => info
+                                    .download_issue
+                                    .clone()
+                                    .unwrap_or_else(|| "发现新版本，可下载并安装。".into()),
+                                Some(_) => "当前已是最新版本".into(),
+                                None => "暂未找到公开的正式版本。".into(),
+                            };
+                            if info.as_ref().is_some_and(|info| info.newer)
+                                && self.settings.auto_check_updates
+                            {
+                                self.show_update = true;
                             }
+                            self.update = info;
                         }
-                        Err(e) => self.log(format!("检查更新失败：{e}")),
+                        Err(error) => {
+                            self.update_message = error;
+                            self.update_error = true;
+                        }
                     }
                 }
                 Event::Download(r) => {
@@ -1035,9 +1075,12 @@ impl eframe::App for App {
                     match r {
                         Ok(p) => {
                             self.downloaded = Some(p);
-                            self.log("更新包已校验，点击安装并重启完成升级".into());
+                            self.update_message = "更新包已校验，点击安装并重启完成升级。".into();
                         }
-                        Err(e) => self.log(format!("下载更新失败：{e}")),
+                        Err(e) => {
+                            self.update_message = format!("下载更新失败：{e}");
+                            self.update_error = true;
+                        }
                     }
                 }
             }
@@ -1057,8 +1100,26 @@ impl eframe::App for App {
             }
         }
         if self.screenshot_path.is_some() && !self.screenshot_requested && !self.busy {
-            self.screenshot_requested = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+            if let Some(size) = screenshot_viewport_size().filter(|size| {
+                (ctx.screen_rect().width() - size[0]).abs() > 2.
+                    || (ctx.screen_rect().height() - size[1]).abs() > 2.
+            }) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                    size[0], size[1],
+                )));
+                ctx.request_repaint();
+            } else {
+                self.screenshot_requested = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+            }
+        }
+        if self.settings.auto_check_updates
+            && !self.update_busy
+            && self
+                .update_last_check
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(6 * 60 * 60))
+        {
+            self.check_update();
         }
         if self
             .station_query
@@ -1084,53 +1145,54 @@ impl eframe::App for App {
             self.fullscreen = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
+        let compact = ctx.screen_rect().height() < 850. || ctx.screen_rect().width() < 1280.;
         if !self.fullscreen {
             egui::TopBottomPanel::top("brand")
-                .exact_height(64.)
+                .exact_height(if compact { 36. } else { 64. })
                 .frame(
                     egui::Frame::NONE
-                        .fill(Color32::from_rgb(15, 39, 65))
+                        .fill(Color32::from_rgb(15, 39, 68))
                         .inner_margin(egui::Margin {
                             left: 24,
-                            right: 24,
-                            top: 10,
-                            bottom: 10,
+                            right: 16,
+                            top: if compact { 4 } else { 8 },
+                            bottom: if compact { 4 } else { 8 },
                         }),
                 )
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        egui::Frame::NONE
-                            .fill(Color32::from_rgb(17, 165, 169))
-                            .corner_radius(10)
-                            .show(ui, |ui| {
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(36., 36.),
-                                    egui::Layout::centered_and_justified(
-                                        egui::Direction::LeftToRight,
-                                    ),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new("路")
-                                                .size(18.)
-                                                .strong()
-                                                .color(Color32::WHITE),
-                                        );
-                                    },
-                                );
-                            });
+                    ui.spacing_mut().item_spacing.x = 8.;
+                    ui.spacing_mut().interact_size.y = if compact { 24. } else { 30. };
+                    ui.spacing_mut().button_padding = egui::vec2(10., 3.);
+                    ui.horizontal_centered(|ui| {
+                        let icon_size = if compact { 26. } else { 36. };
+                        let (icon, _) = ui.allocate_exact_size(
+                            egui::vec2(icon_size, icon_size),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter()
+                            .rect_filled(icon, 7., Color32::from_rgb(17, 165, 169));
+                        ui.painter().text(
+                            icon.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "路",
+                            egui::FontId::proportional(if compact { 16. } else { 20. }),
+                            Color32::WHITE,
+                        );
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 2.;
                             ui.label(
                                 RichText::new("铁路信号进路分析器")
-                                    .size(20.)
+                                    .size(if compact { 16. } else { 20. })
                                     .strong()
                                     .color(Color32::WHITE),
                             );
-                            ui.label(
-                                RichText::new("日志状态检测 · 站场拓扑求解 · 轨道占用验证")
-                                    .size(12.)
-                                    .color(Color32::from_rgb(171, 193, 213)),
-                            );
+                            if !compact {
+                                ui.label(
+                                    RichText::new("日志状态检测 · 站场拓扑求解 · 轨道占用验证")
+                                        .size(11.)
+                                        .color(Color32::from_rgb(171, 193, 213)),
+                                );
+                            }
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let ready = !self.frames.is_empty();
@@ -1141,45 +1203,60 @@ impl eframe::App for App {
                             } else {
                                 "等待配置"
                             };
-                            let badge = egui::Frame::NONE
-                                .fill(if ready {
+                            egui::Frame::NONE
+                                .fill(if ready && !self.busy {
                                     Color32::from_rgb(22, 96, 69)
                                 } else {
                                     Color32::from_rgb(26, 61, 89)
                                 })
                                 .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(47, 87, 117)))
-                                .corner_radius(14)
-                                .inner_margin(egui::Margin::symmetric(14, 4));
-                            badge.show(ui, |ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(label).color(Color32::WHITE),
+                                .corner_radius(12)
+                                .inner_margin(egui::Margin::symmetric(10, 3))
+                                .show(ui, |ui| {
+                                    ui.add_sized(
+                                        [56., if compact { 20. } else { 24. }],
+                                        egui::Label::new(
+                                            RichText::new(label).size(12.).color(Color32::WHITE),
                                         )
-                                        .frame(false),
+                                        .sense(egui::Sense::hover()),
+                                    );
+                                });
+                            if ui
+                                .add_enabled(
+                                    !self.update_busy,
+                                    egui::Button::new(
+                                        RichText::new("检查更新").size(12.).color(Color32::WHITE),
                                     )
-                                    .on_hover_text("软件更新")
-                                    .clicked()
-                                {
-                                    self.show_update = true;
-                                }
-                            });
+                                    .fill(Color32::from_rgb(26, 61, 89))
+                                    .stroke(egui::Stroke::new(
+                                        1.0_f32,
+                                        Color32::from_rgb(47, 87, 117),
+                                    ))
+                                    .corner_radius(12)
+                                    .min_size(egui::vec2(76., if compact { 26. } else { 30. })),
+                                )
+                                .on_hover_text("检查最新正式版")
+                                .clicked()
+                            {
+                                self.show_update = true;
+                                self.check_update();
+                            }
                         });
                     });
                 });
         }
-        if self.side && !self.fullscreen {
+        if !self.fullscreen {
             self.side(ctx);
         }
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(Color32::from_rgb(244, 246, 249))
+                    .fill(Color32::from_rgb(243, 246, 250))
                     .inner_margin(egui::Margin {
-                        left: 0,
+                        left: if self.fullscreen { 16 } else { 0 },
                         right: 16,
-                        top: 16,
-                        bottom: 16,
+                        top: 8,
+                        bottom: 12,
                     }),
             )
             .show(ctx, |ui| {
@@ -1193,34 +1270,15 @@ impl eframe::App for App {
                             egui::Frame::group(cols[i].style())
                                 .fill(Color32::WHITE)
                                 .corner_radius(10)
-                                .inner_margin(12.)
+                                .inner_margin(egui::Margin::symmetric(10, 5))
                                 .stroke(egui::Stroke::new(
                                     1.0_f32,
                                     Color32::from_rgb(220, 230, 241),
                                 ))
                                 .show(&mut cols[i], |ui| {
                                     let (rect, _) = ui.allocate_exact_size(
-                                        egui::vec2(ui.available_width(), 48.),
+                                        egui::vec2(ui.available_width(), 20.),
                                         egui::Sense::hover(),
-                                    );
-                                    let origin = rect.min;
-                                    ui.painter().text(
-                                        origin,
-                                        egui::Align2::LEFT_TOP,
-                                        *title,
-                                        egui::FontId::proportional(13.),
-                                        Color32::from_rgb(101, 124, 151),
-                                    );
-                                    let colors = [
-                                        Color32::from_rgb(20, 144, 174),
-                                        Color32::from_rgb(14, 166, 168),
-                                        Color32::from_rgb(36, 151, 68),
-                                        Color32::from_rgb(233, 117, 95),
-                                    ];
-                                    ui.painter().circle_filled(
-                                        egui::pos2(rect.right() - 5., origin.y + 6.),
-                                        4.5,
-                                        colors[i],
                                     );
                                     let n = if i == 0 {
                                         self.frames.len()
@@ -1246,38 +1304,86 @@ impl eframe::App for App {
                                             self.tables[0].rows.len()
                                         }
                                     };
-                                    ui.painter().text(
-                                        origin + egui::vec2(0., 22.),
-                                        egui::Align2::LEFT_TOP,
-                                        if self.frames.is_empty() {
-                                            "—".into()
-                                        } else {
-                                            n.to_string()
-                                        },
-                                        egui::FontId::proportional(24.),
+                                    let value = if self.frames.is_empty() {
+                                        "—".to_owned()
+                                    } else {
+                                        n.to_string()
+                                    };
+                                    let value_galley = ui.painter().layout_no_wrap(
+                                        value.clone(),
+                                        egui::FontId::proportional(17.),
                                         Color32::from_rgb(8, 42, 68),
                                     );
+                                    let value_pos = egui::pos2(
+                                        rect.right() - 14. - value_galley.size().x,
+                                        rect.center().y - value_galley.size().y / 2.,
+                                    );
+                                    let title_rect = egui::Rect::from_min_max(
+                                        rect.min,
+                                        egui::pos2(
+                                            (value_pos.x - 8.).max(rect.left()),
+                                            rect.bottom(),
+                                        ),
+                                    );
+                                    ui.allocate_new_ui(
+                                        egui::UiBuilder::new().max_rect(title_rect),
+                                        |ui| {
+                                            ui.add_sized(
+                                                title_rect.size(),
+                                                egui::Label::new(
+                                                    RichText::new(*title)
+                                                        .size(12.)
+                                                        .color(Color32::from_rgb(101, 124, 151)),
+                                                )
+                                                .truncate(),
+                                            );
+                                        },
+                                    );
+                                    ui.painter().galley(
+                                        value_pos,
+                                        value_galley,
+                                        Color32::from_rgb(8, 42, 68),
+                                    );
+                                    let colors = [
+                                        Color32::from_rgb(20, 144, 174),
+                                        Color32::from_rgb(14, 166, 168),
+                                        Color32::from_rgb(36, 151, 68),
+                                        Color32::from_rgb(233, 117, 95),
+                                    ];
+                                    ui.painter().circle_filled(
+                                        egui::pos2(rect.right() - 3., rect.center().y),
+                                        3.,
+                                        colors[i],
+                                    );
+                                    ui.interact(
+                                        rect,
+                                        ui.id().with(("metric", i)),
+                                        egui::Sense::hover(),
+                                    )
+                                    .on_hover_text(format!("{title}：{value}"));
                                 });
                         }
                     });
                 }
-                ui.add_space(4.);
+                ui.add_space(0.);
                 egui::Frame::NONE
                     .fill(Color32::WHITE)
                     .corner_radius(10)
-                    .inner_margin(16.)
+                    .inner_margin(egui::Margin::symmetric(16, 12))
                     .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(220, 230, 241)))
                     .show(ui, |ui| {
                         ui.set_min_height(ui.available_height() - 2.);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new("分析结果").size(16.).strong());
-                            ui.checkbox(&mut self.side, "显示分析配置")
-                                .on_hover_text("显示或隐藏左侧的信号来源、站场与分析参数");
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if ui
-                                        .add_sized([128., 36.], egui::Button::new("打开输出目录"))
+                                        .add_enabled(
+                                            !self.summary.is_null(),
+                                            egui::Button::new("打开输出目录")
+                                                .min_size(egui::vec2(128., 36.)),
+                                        )
                                         .clicked()
                                     {
                                         open_folder(&self.settings.output);
@@ -1294,45 +1400,63 @@ impl eframe::App for App {
                                 },
                             );
                         });
-                        {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(4., 4.);
-                                for (i, (name, _)) in TABS.iter().enumerate() {
-                                    let selected = self.tab == i;
-                                    let response = ui.add_sized(
-                                        egui::vec2(100., 34.),
-                                        egui::Button::new(RichText::new(*name).color(
+                        ui.scope(|ui| {
+                            // Keep the scrollbar quiet without changing the tab text or other controls.
+                            ui.spacing_mut().scroll.bar_width = 4.;
+                            ui.spacing_mut().scroll.bar_inner_margin = 2.;
+                            ui.spacing_mut().scroll.bar_outer_margin = 0.;
+                            egui::ScrollArea::horizontal()
+                                .id_salt("result_tabs")
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                                )
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 0.;
+                                        for (i, (name, _)) in TABS.iter().enumerate() {
+                                            let selected = self.tab == i;
+                                            let response = ui.add_sized(
+                                                [112., 39.],
+                                                egui::Button::new(RichText::new(*name).color(
+                                                    if selected {
+                                                        Color32::from_rgb(8, 127, 128)
+                                                    } else {
+                                                        Color32::from_rgb(100, 116, 139)
+                                                    },
+                                                ))
+                                                .fill(Color32::TRANSPARENT)
+                                                .stroke(egui::Stroke::NONE)
+                                                .corner_radius(0),
+                                            );
                                             if selected {
-                                                Color32::from_rgb(0, 142, 145)
-                                            } else {
-                                                Color32::from_rgb(101, 124, 150)
-                                            },
-                                        ))
-                                        .fill(if selected {
-                                            Color32::from_rgb(231, 247, 247)
-                                        } else {
-                                            Color32::TRANSPARENT
-                                        })
-                                        .stroke(egui::Stroke::NONE),
-                                    );
-                                    if selected {
-                                        let rect = response.rect;
-                                        ui.painter().line_segment(
-                                            [rect.left_bottom(), rect.right_bottom()],
-                                            egui::Stroke::new(
-                                                3.0_f32,
-                                                Color32::from_rgb(0, 171, 171),
-                                            ),
-                                        );
-                                    }
-                                    if response.clicked() {
-                                        self.tab = i;
-                                        self.page = 0;
-                                        self.query.clear();
-                                    }
-                                }
-                            });
-                        }
+                                                ui.painter().line_segment(
+                                                    [
+                                                        response.rect.left_bottom(),
+                                                        response.rect.right_bottom(),
+                                                    ],
+                                                    egui::Stroke::new(
+                                                        3.0_f32,
+                                                        Color32::from_rgb(19, 166, 166),
+                                                    ),
+                                                );
+                                            }
+                                            if response.clicked() {
+                                                self.tab = i;
+                                                self.page = 0;
+                                                self.query.clear();
+                                            }
+                                            if selected
+                                                && ui.input(|input| {
+                                                    input.key_pressed(egui::Key::Tab)
+                                                })
+                                            {
+                                                response.scroll_to_me(Some(egui::Align::Center));
+                                            }
+                                        }
+                                    });
+                                });
+                        });
                         ui.add_space(6.);
                         if self.tab == 1 {
                             self.replay(ui);
@@ -1347,75 +1471,7 @@ impl eframe::App for App {
                         }
                     });
             });
-        if self.show_update {
-            let mut open = true;
-            egui::Window::new("软件更新")
-                .open(&mut open)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.label(format!("当前版本 {}", env!("CARGO_PKG_VERSION")));
-                    ui.label("GitHub 仓库（owner/repository）");
-                    ui.text_edit_singleline(&mut self.settings.repo);
-                    if ui
-                        .add_enabled(!self.update_busy, egui::Button::new("检查最新正式版"))
-                        .clicked()
-                    {
-                        if let Some((owner, repo)) = self.settings.repo.split_once('/') {
-                            let (owner, repo) = (owner.to_owned(), repo.to_owned());
-                            self.update = None;
-                            self.downloaded = None;
-                            let tx = self.tx.clone();
-                            self.update_busy = true;
-                            std::thread::spawn(move || {
-                                let _ = tx.send(Event::Update(signal_updater::check(
-                                    &owner,
-                                    &repo,
-                                    env!("CARGO_PKG_VERSION"),
-                                )));
-                            });
-                        } else {
-                            self.status = "仓库格式应为 owner/repository".into();
-                        }
-                    }
-                    if let Some(release) = &self.update {
-                        ui.heading(format!("发现 {}", release.version));
-                        egui::ScrollArea::vertical()
-                            .max_height(180.)
-                            .show(ui, |ui| {
-                                ui.label(&release.notes);
-                            });
-                        if ui
-                            .add_enabled(!self.update_busy, egui::Button::new("下载并校验更新"))
-                            .clicked()
-                        {
-                            let release = release.clone();
-                            let tx = self.tx.clone();
-                            self.update_busy = true;
-                            std::thread::spawn(move || {
-                                let _ =
-                                    tx.send(Event::Download(signal_updater::download(&release)));
-                            });
-                        }
-                    }
-                    if let Some(path) = &self.downloaded {
-                        ui.label("更新包已就绪。请先完成当前分析。");
-                        if ui
-                            .add_enabled(!self.busy, egui::Button::new("安装并重启"))
-                            .clicked()
-                        {
-                            match signal_updater::install_and_restart(path) {
-                                Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                                Err(e) => self.status = e,
-                            }
-                        }
-                    }
-                    if self.update_busy {
-                        ui.spinner();
-                    }
-                    ui.label(&self.status);
-                });
-            self.show_update = open;
-        }
+        self.update_window(ctx);
         let key = (
             self.settings.config.clone(),
             self.settings.map.clone(),
@@ -1625,34 +1681,6 @@ fn snapshot_entries(frame: &Value, kind: &str) -> Vec<(String, String)> {
         })
         .collect()
 }
-fn anomaly_detail(item: &Value) -> String {
-    let text = |key: &str| item[key].as_str().unwrap_or("");
-    let name = ["object_name", "name", "device"]
-        .iter()
-        .map(|key| text(key))
-        .find(|value| !value.is_empty())
-        .unwrap_or("");
-    let detail = ["detail", "message"]
-        .iter()
-        .map(|key| text(key))
-        .find(|value| !value.is_empty())
-        .unwrap_or("");
-    format!(
-        "- {}｜{}｜{}:{}｜{}",
-        text("category"),
-        name,
-        text("source_ip"),
-        item["source_port"]
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| if item["source_port"].is_null() {
-                String::new()
-            } else {
-                item["source_port"].to_string()
-            }),
-        detail
-    )
-}
 fn changed_devices(frames: &[Value], index: usize, kind: &str) -> Vec<String> {
     let Some(current) = frames.get(index) else {
         return vec![];
@@ -1695,6 +1723,7 @@ fn frame_changes(frames: &[Value], index: usize) -> [usize; 3] {
     }
     counts
 }
+#[cfg(test)]
 fn next_changed_frame(frames: &[Value], index: usize) -> Option<usize> {
     ((index + 1)..frames.len()).find(|&i| {
         frame_changes(frames, i).iter().any(|n| *n > 0)
@@ -1815,6 +1844,15 @@ fn open_folder(path: &str) {
     let cmd = "xdg-open";
     let _ = std::process::Command::new(cmd).arg(path).spawn();
 }
+fn screenshot_viewport_size() -> Option<[f32; 2]> {
+    std::env::var_os("SIGNAL_REPLAY_SCREENSHOT")?;
+    let size = std::env::var("SIGNAL_REPLAY_SCREENSHOT_SIZE").ok()?;
+    let (width, height) = size.split_once('x')?;
+    let width: f32 = width.parse().ok()?;
+    let height: f32 = height.parse().ok()?;
+    (width.is_finite() && height.is_finite() && width >= 800. && height >= 520.)
+        .then_some([width, height])
+}
 fn main() -> eframe::Result {
     if std::env::args().any(|a| a == "--version") {
         println!("signal-route-analyzer {}", env!("CARGO_PKG_VERSION"));
@@ -1840,10 +1878,12 @@ fn main() -> eframe::Result {
             }
         }
     }
+    let screenshot_size = screenshot_viewport_size().unwrap_or([1460., 900.]);
     let options = eframe::NativeOptions {
+        persist_window: std::env::var_os("SIGNAL_REPLAY_SCREENSHOT").is_none(),
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1460., 900.])
-            .with_min_inner_size([1120., 720.])
+            .with_inner_size(screenshot_size)
+            .with_min_inner_size([800., 520.])
             .with_icon(
                 eframe::icon_data::from_png_bytes(include_bytes!(
                     "../../../assets/signal_analyzer_icon.png"
@@ -1868,7 +1908,7 @@ fn main() -> eframe::Result {
                 }
             }
             if args.iter().any(|a| a == "--hide-config") {
-                app.side = false;
+                app.settings.sidebar_width = 8.;
             }
             app.frame = args
                 .windows(2)
@@ -1887,6 +1927,37 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod table_tests {
     use super::*;
+    #[test]
+    fn compact_replay_keeps_canvas_and_timeline_inside_viewport() {
+        for (width, height) in [(800., 320.), (1024., 400.), (1280., 450.)] {
+            let ctx = egui::Context::default();
+            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            let mut app = App::new(&cc);
+            for details in [None, Some(true), Some(false)] {
+                app.map_details = details;
+                let mut bounds = egui::Rect::NOTHING;
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, height),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            app.replay(ui);
+                            bounds = ui.min_rect();
+                        });
+                    },
+                );
+                assert!(
+                    bounds.right() <= width && bounds.bottom() <= height,
+                    "{width}x{height}, details={details:?}: {bounds:?}"
+                );
+            }
+        }
+    }
     #[test]
     fn legacy_event_exports_rebuild_snapshots_and_include_anomaly_nodes() {
         let mut tables: Vec<Table> = (0..TABS.len()).map(|_| Table::default()).collect();

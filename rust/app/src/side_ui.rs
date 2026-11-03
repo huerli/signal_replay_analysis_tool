@@ -6,129 +6,166 @@ const CARD: Color32 = Color32::WHITE;
 
 impl App {
     pub(super) fn side(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::left("config")
-            .exact_width(390.)
+        let maximum = (ctx.screen_rect().width() - 400.).clamp(240., 680.);
+        let width = if self.settings.sidebar_width.is_finite() {
+            self.settings.sidebar_width.clamp(8., maximum)
+        } else {
+            454_f32.min(maximum)
+        };
+        self.settings.sidebar_width = width;
+        egui::SidePanel::left("config_splitter")
+            .exact_width(width)
             .resizable(false)
-            .frame(
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(244, 246, 249))
-                    .inner_margin(egui::Margin {
-                        left: 16,
-                        right: 9,
-                        top: 16,
-                        bottom: 16,
-                    }),
-            )
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE.fill(Color32::from_rgb(243, 246, 250)))
             .show(ctx, |ui| {
-                egui::Frame::NONE
-                    .fill(CARD)
-                    .corner_radius(10)
-                    .stroke(egui::Stroke::new(1.0_f32, BORDER))
+                let panel = ui.max_rect();
+                // A separate child keeps form minimum widths from moving the divider.
+                if width > 32. {
+                    let content = egui::Rect::from_min_max(
+                        panel.min + egui::vec2(16., 16.),
+                        panel.max - egui::vec2(8., 16.),
+                    );
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content));
+                    child.set_clip_rect(content.intersect(ui.clip_rect()));
+                    egui::ScrollArea::horizontal()
+                        .id_salt("configuration_horizontal")
+                        .auto_shrink([false, false])
+                        .show(&mut child, |ui| {
+                            ui.set_min_width(360.);
+                            self.configuration_card(ui);
+                        });
+                }
+                let handle = egui::Rect::from_min_max(
+                    egui::pos2(panel.right() - 8., panel.top()),
+                    panel.max,
+                );
+                let response = ui
+                    .interact(handle, ui.id().with("divider"), egui::Sense::drag())
+                    .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+                    .on_hover_text("左右拖动调整配置栏；拖到最左侧收起，再向右拖动展开");
+                if response.dragged() {
+                    if let Some(pointer) = response.interact_pointer_pos() {
+                        self.settings.sidebar_width =
+                            (pointer.x - panel.left() + 4.).clamp(8., maximum);
+                    }
+                }
+                if response.drag_stopped() && self.settings.sidebar_width < 80. {
+                    self.settings.sidebar_width = 8.;
+                }
+                let color = if response.hovered() || response.dragged() {
+                    Color32::from_rgb(104, 160, 165)
+                } else {
+                    Color32::from_rgb(205, 216, 226)
+                };
+                ui.painter().rect_filled(
+                    egui::Rect::from_center_size(handle.center(), egui::vec2(3., 36.)),
+                    2.,
+                    color,
+                );
+                ui.allocate_rect(panel, egui::Sense::hover());
+            });
+    }
+    fn configuration_card(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::NONE
+            .fill(CARD)
+            .corner_radius(10)
+            .stroke(egui::Stroke::new(1.0_f32, BORDER))
+            .show(ui, |ui| {
+                // The card's stroke sits outside its content area.
+                let content_size = (ui.available_size() - egui::vec2(2., 2.)).max(egui::Vec2::ZERO);
+                ui.set_min_size(content_size);
+                ui.spacing_mut().item_spacing.y = 8.;
+                let total = ui.available_height();
+                ui.spacing_mut().scroll.floating = false;
+                ui.spacing_mut().scroll.bar_width = 6.;
+                ui.spacing_mut().scroll.bar_inner_margin = 0.;
+                ui.spacing_mut().scroll.bar_outer_margin = 0.;
+                egui::ScrollArea::vertical()
+                    .id_salt("configuration_scroll")
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                    )
+                    .max_height((total - 113.).max(100.))
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        // The card's stroke sits outside its content area.
-                        let content_size =
-                            (ui.available_size() - egui::vec2(2., 2.)).max(egui::Vec2::ZERO);
-                        ui.set_min_size(content_size);
-                        ui.spacing_mut().item_spacing.y = 8.;
-                        let total = ui.available_height();
-                        ui.spacing_mut().scroll.floating = false;
-                        ui.spacing_mut().scroll.bar_width = 8.;
-                        ui.spacing_mut().scroll.bar_inner_margin = 0.;
-                        ui.spacing_mut().scroll.bar_outer_margin = 0.;
-                        egui::ScrollArea::vertical()
-                            .id_salt("configuration_scroll")
-                            .scroll_bar_visibility(
-                                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
-                            )
-                            .max_height((total - 137.).max(100.))
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                egui::Frame::NONE
-                                    .inner_margin(egui::Margin {
-                                        left: 18,
-                                        right: 18,
-                                        top: 18,
-                                        bottom: 8,
-                                    })
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new("分析配置")
-                                                    .size(16.)
-                                                    .strong()
-                                                    .color(INK),
-                                            );
-                                        });
-                                        ui.add_space(10.);
-                                        ui.add_enabled_ui(!self.busy, |ui| {
-                                            self.source_options(ui);
-                                            let code_map_source = self.settings.source == 1
-                                                || (self.settings.source == 2
-                                                    && self.settings.format == 1);
-                                            self.path_options(ui, code_map_source);
-                                            if self.settings.source == 0 {
-                                                self.api_options(ui);
-                                            }
-                                            if code_map_source {
-                                                self.pg_options(ui);
-                                            }
-                                            self.advanced_options(ui);
-                                        });
-                                    });
-                            });
-                        // Keep the action controls anchored to the card bottom.
-                        let remaining = ui.available_height();
-                        if remaining > 129. {
-                            ui.add_space(remaining - 129.);
-                        }
-                        ui.separator();
                         egui::Frame::NONE
                             .inner_margin(egui::Margin {
                                 left: 18,
                                 right: 18,
-                                top: 4,
-                                bottom: 10,
+                                top: 18,
+                                bottom: 8,
                             })
                             .show(ui, |ui| {
-                                let button = egui::Button::new(
-                                    RichText::new("▶ 开始分析").strong().color(Color32::WHITE),
-                                )
-                                .fill(Color32::from_rgb(6, 132, 135))
-                                .corner_radius(5);
-                                if ui
-                                    .add_enabled_ui(!self.busy, |ui| {
-                                        ui.add_sized([ui.available_width(), 44.], button)
-                                    })
-                                    .inner
-                                    .clicked()
-                                {
-                                    self.analyze();
-                                }
-                                if self.busy {
-                                    ui.add(
-                                        egui::ProgressBar::new(0.4)
-                                            .animate(true)
-                                            .desired_height(4.),
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("分析配置").size(16.).strong().color(INK),
                                     );
-                                }
-                                ui.add_space(4.);
-                                ui.label(
-                                    RichText::new(if self.status == "等待配置" {
-                                        "准备就绪"
-                                    } else {
-                                        &self.status
-                                    })
-                                    .size(12.)
-                                    .color(Color32::from_rgb(106, 127, 150)),
-                                );
+                                });
+                                ui.add_space(2.);
+                                ui.add_enabled_ui(!self.busy, |ui| {
+                                    self.source_options(ui);
+                                    let code_map_source = self.settings.source == 1
+                                        || (self.settings.source == 2 && self.settings.format == 1);
+                                    self.path_options(ui, code_map_source);
+                                    if self.settings.source == 0 {
+                                        self.api_options(ui);
+                                    }
+                                    if code_map_source {
+                                        self.pg_options(ui);
+                                    }
+                                    self.advanced_options(ui);
+                                });
                             });
+                    });
+                // Keep the action controls anchored to the card bottom.
+                let remaining = ui.available_height();
+                if remaining > 105. {
+                    ui.add_space(remaining - 105.);
+                }
+                ui.separator();
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin {
+                        left: 18,
+                        right: 18,
+                        top: 8,
+                        bottom: 10,
+                    })
+                    .show(ui, |ui| {
+                        let button = egui::Button::new(
+                            RichText::new("▶ 开始分析").strong().color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(6, 132, 135))
+                        .corner_radius(5);
+                        if ui
+                            .add_enabled_ui(!self.busy, |ui| {
+                                ui.add_sized([ui.available_width(), 44.], button)
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            self.analyze();
+                        }
+                        if self.busy {
+                            ui.add(egui::ProgressBar::new(0.4).animate(true).desired_height(4.));
+                        }
+                        ui.add_space(4.);
+                        ui.label(
+                            RichText::new(if self.status == "等待配置" {
+                                "准备就绪"
+                            } else {
+                                &self.status
+                            })
+                            .size(12.)
+                            .color(Color32::from_rgb(106, 127, 150)),
+                        );
                     });
             });
     }
     fn source_options(&mut self, ui: &mut egui::Ui) {
         fieldset(ui, "信号来源（单选）", |ui| {
-            ui.spacing_mut().item_spacing.y = 0.;
-            ui.spacing_mut().interact_size.y = 30.;
+            ui.spacing_mut().item_spacing.y = 4.;
+            ui.spacing_mut().interact_size.y = 24.;
             ui.spacing_mut().icon_width = 13.;
             ui.spacing_mut().icon_spacing = 5.;
             ui.visuals_mut().widgets.inactive.bg_fill = Color32::WHITE;
@@ -142,7 +179,7 @@ impl App {
             {
                 let response = ui
                     .allocate_ui_with_layout(
-                        egui::vec2(ui.available_width(), 31.),
+                        egui::vec2(ui.available_width(), 28.),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             ui.add(egui::RadioButton::new(
@@ -191,13 +228,13 @@ impl App {
                             .color(Color32::from_rgb(32, 79, 111)),
                     );
                 });
-            ui.add_space(8.);
+            ui.add_space(0.);
         });
     }
     fn api_options(&mut self, ui: &mut egui::Ui) {
         fieldset(ui, "信号回放接口", |ui| {
             ui.spacing_mut().button_padding.y = 9.;
-            row(ui, "局点", 49., |ui| {
+            row(ui, "局点", 66., |ui| {
                 egui::ComboBox::from_id_salt("endpoint")
                     .width(ui.available_width() - 8.)
                     .selected_text(
@@ -212,71 +249,21 @@ impl App {
                         }
                     });
             });
-            row(ui, "开始时间", 49., |ui| {
-                ui.horizontal(|ui| {
-                    let id = egui::Id::new("api_time_edit");
-                    let focused = ui.memory(|memory| memory.has_focus(id));
-                    let all_selected = egui::TextEdit::load_state(ui.ctx(), id)
-                        .and_then(|state| state.cursor.char_range())
-                        .is_some_and(|range| {
-                            let min = range.primary.index.min(range.secondary.index);
-                            let max = range.primary.index.max(range.secondary.index);
-                            min == 0 && max == self.settings.start_time.chars().count()
-                        });
-                    let reset_key = focused
-                        && ui.input_mut(|input| {
-                            input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
-                                || (all_selected
-                                    && input
-                                        .consume_key(egui::Modifiers::NONE, egui::Key::Backspace))
-                        });
-                    if reset_key {
-                        self.settings.start_time = current_api_time();
-                    }
-                    let response = ui.add_sized(
-                        [(ui.available_width() - 66.).max(100.), 36.],
+            row(ui, "开始时间", 66., |ui| {
+                let response = ui
+                    .add_sized(
+                        [ui.available_width(), 36.],
                         egui::TextEdit::singleline(&mut self.settings.start_time)
-                            .id(id)
-                            .margin(egui::vec2(10., 9.)),
-                    );
-                    if response.lost_focus() && self.settings.start_time.trim().is_empty() {
-                        self.settings.start_time = current_api_time();
-                    }
-                    if ui
-                        .add_sized([26., 36.], egui::Button::new("×"))
-                        .on_hover_text("清除并使用当前时间")
-                        .clicked()
-                    {
-                        self.settings.start_time = current_api_time();
-                    }
-                    let parsed = chrono::NaiveDateTime::parse_from_str(
-                        &self.settings.start_time,
-                        "%Y-%m-%d %H:%M:%S",
+                            .id(egui::Id::new("api_time_edit"))
+                            .margin(egui::vec2(10., 9.))
+                            .hint_text("YYYY-MM-DD HH:MM:SS"),
                     )
-                    .ok();
-                    let date_time = parsed.unwrap_or_else(|| {
-                        chrono::Utc::now()
-                            .with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap())
-                            .naive_local()
-                    });
-                    let mut date = date_time.date();
-                    ui.add(
-                        egui_extras::DatePickerButton::new(&mut date)
-                            .id_salt("api_calendar")
-                            .show_icon(false)
-                            .format("▾")
-                            .calendar_week(false),
-                    )
-                    .on_hover_text("选择日期");
-                    if date != date_time.date() {
-                        self.settings.start_time = date
-                            .and_time(date_time.time())
-                            .format("%Y-%m-%d %H:%M:%S")
-                            .to_string();
-                    }
-                });
+                    .on_hover_text("直接输入日期和时间，格式：YYYY-MM-DD HH:MM:SS（UTC+08:00）");
+                if response.lost_focus() && self.settings.start_time.trim().is_empty() {
+                    self.settings.start_time = current_api_time();
+                }
             });
-            row(ui, "时间范围", 49., |ui| {
+            row(ui, "时间范围", 66., |ui| {
                 let id = ui.make_persistent_id("api_minutes_text");
                 let mut text = ui
                     .data_mut(|data| data.get_temp::<String>(id))
@@ -293,10 +280,10 @@ impl App {
                     ui.data_mut(|data| data.remove::<String>(id));
                 }
             });
-            row(ui, "接口用户", 49., |ui| {
+            row(ui, "接口用户", 66., |ui| {
                 edit(ui, &mut self.api_user, "使用局点配置");
             });
-            row(ui, "接口密码", 49., |ui| {
+            row(ui, "接口密码", 66., |ui| {
                 ui.add_sized(
                     [ui.available_width(), 36.],
                     egui::TextEdit::singleline(&mut self.api_password)
@@ -354,14 +341,14 @@ impl App {
         let previous_spacing = ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = 10.;
         if self.settings.source != 0 {
-            path(ui, "信号日志", &mut self.settings.logs, 0);
+            path(ui, "日志文件", &mut self.settings.logs, 0);
         }
         path(ui, "地图文件夹", &mut self.settings.map, 1);
         row(ui, "站场名称/编码", 84., |ui| {
             self.station_input(ui);
         });
         row(ui, "7位站码", 84., |ui| {
-            edit(ui, &mut self.settings.station, "");
+            edit(ui, &mut self.settings.station, "如 0923483");
         });
         path(ui, "输出目录", &mut self.settings.output, 1);
         if self.settings.source != 0 && (!code_map_source || self.settings.offline) {
@@ -644,7 +631,15 @@ fn path(ui: &mut egui::Ui, label: &str, value: &mut String, kind: u8) {
             let width = (ui.available_width() - 44.).max(80.);
             ui.add_sized(
                 [width, 36.],
-                egui::TextEdit::singleline(value).margin(egui::vec2(10., 9.)),
+                egui::TextEdit::singleline(value)
+                    .frame(true)
+                    .margin(egui::vec2(10., 9.))
+                    .hint_text(match kind {
+                        0 => "选择日志文件（可多选）",
+                        1 if label == "地图文件夹" => "包含 <7位站码>.map 的文件夹",
+                        1 => "结果输出目录",
+                        _ => "选择 JSON / Digit INI 配置",
+                    }),
             );
             let response = ui.add_sized([36., 36.], egui::Button::new(""));
             browse_icon(ui.painter(), response.rect.center(), kind == 1);
@@ -715,22 +710,16 @@ fn browse_icon(painter: &egui::Painter, center: egui::Pos2, folder: bool) {
 }
 
 fn fieldset(ui: &mut egui::Ui, title: &str, content: impl FnOnce(&mut egui::Ui)) {
-    ui.add_space(10.);
-    ui.label(
-        RichText::new(title)
-            .size(12.)
-            .strong()
-            .color(Color32::from_rgb(101, 117, 137)),
-    );
-    ui.add_space(2.);
-    egui::Frame::NONE
-        .inner_margin(egui::Margin {
-            left: 0,
-            right: 0,
-            top: 4,
-            bottom: 8,
-        })
-        .show(ui, content);
+    ui.add_space(4.);
+    egui::Frame::group(ui.style())
+        .inner_margin(12.)
+        .corner_radius(8)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(title).size(13.).strong().color(INK));
+            ui.add_space(4.);
+            content(ui);
+        });
 }
 
 #[cfg(test)]
@@ -771,6 +760,86 @@ mod station_picker_tests {
             },
         );
         below
+    }
+    #[test]
+    fn divider_drag_resizes_collapses_and_restores_sidebar() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(&cc);
+        let mut draw = |events| {
+            let mut left = 0.;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000., 600.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.side(ctx);
+                    left = ctx.available_rect().left();
+                },
+            );
+            left
+        };
+        let button = |x, pressed| egui::Event::PointerButton {
+            pos: egui::pos2(x, 300.),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(vec![]);
+        draw(vec![
+            egui::Event::PointerMoved(egui::pos2(450., 300.)),
+            button(450., true),
+        ]);
+        draw(vec![egui::Event::PointerMoved(egui::pos2(250., 300.))]);
+        draw(vec![button(250., false)]);
+        assert!((draw(vec![]) - 254.).abs() < 2.);
+        draw(vec![
+            egui::Event::PointerMoved(egui::pos2(250., 300.)),
+            button(250., true),
+        ]);
+        draw(vec![egui::Event::PointerMoved(egui::pos2(8., 300.))]);
+        draw(vec![button(8., false)]);
+        assert_eq!(draw(vec![]), 8.);
+        draw(vec![
+            egui::Event::PointerMoved(egui::pos2(4., 300.)),
+            button(4., true),
+        ]);
+        draw(vec![egui::Event::PointerMoved(egui::pos2(450., 300.))]);
+        draw(vec![button(450., false)]);
+        assert!((draw(vec![]) - 454.).abs() < 2.);
+    }
+    #[test]
+    fn configuration_panel_keeps_python_width_for_every_source() {
+        for source in 0..3 {
+            let ctx = egui::Context::default();
+            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            let mut app = App::new(&cc);
+            app.settings.source = source;
+            for _ in 0..2 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1460., 900.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        app.side(ctx);
+                    },
+                );
+            }
+            assert!(
+                ctx.available_rect().left() <= 455.,
+                "source {source}: {:?}",
+                ctx.available_rect()
+            );
+        }
     }
     #[test]
     fn suggestion_popup_has_room_for_eight_rows_and_long_names() {

@@ -1,7 +1,7 @@
 name: Rust build and release
 on:
   push:
-    branches: [main, master]
+    branches: ['**']
     tags: ['v*']
   pull_request:
   workflow_dispatch:
@@ -13,7 +13,25 @@ on:
 permissions:
   contents: read
 jobs:
+  validate:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Validate release inputs and packaging regression tests
+        env:
+          RELEASE_PUBLISH_REQUESTED: ${{ inputs.publish || false }}
+        run: |
+          set -euo pipefail
+          python scripts/rust_release.py version
+          python -m unittest discover -s scripts -p 'test_release*.py' -v
   build:
+    needs: validate
     strategy:
       fail-fast: false
       matrix:
@@ -48,7 +66,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: cargo-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
+          key: cargo-1.99.0-${{ matrix.target }}-${{ hashFiles('rust/Cargo.lock') }}
       - name: Validate version
         run: python scripts/rust_release.py version
       - name: Format, lint and test
@@ -61,6 +79,7 @@ jobs:
         run: |
           cargo +1.99.0 build --manifest-path rust/Cargo.toml --release --locked -p signal-route-analyzer
           python scripts/rust_release.py package --target '${{ matrix.target }}'
+          python scripts/rust_release.py smoke --target '${{ matrix.target }}'
       - name: Compare Rust replay with Python reference
         if: runner.os == 'Linux'
         run: python scripts/check_rust_compat.py --binary rust/target/release/signal-route-analyzer
@@ -74,9 +93,10 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   publish:
-    needs: build
+    needs: [validate, build]
     if: startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish)
     runs-on: ubuntu-22.04
+    timeout-minutes: 15
     permissions:
       contents: write
     concurrency:

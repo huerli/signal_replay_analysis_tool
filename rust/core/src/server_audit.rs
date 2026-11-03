@@ -66,6 +66,7 @@ fn issue(
 fn diagnostics(options: &AnalysisOptions, result: &AnalysisResult) -> Vec<Value> {
     let mapped = map_signals(options);
     let mut issues = vec![];
+    let times: Vec<_> = result.frames.iter().map(moment).collect();
     for device in &result.devices {
         let id = device["id"].as_str().unwrap_or_default();
         let kind = device["kind"].as_str().unwrap_or_default();
@@ -91,7 +92,7 @@ fn diagnostics(options: &AnalysisOptions, result: &AnalysisResult) -> Vec<Value>
             {
                 continue;
             }
-            let Some(time) = moment(frame) else { continue };
+            let Some(time) = times[index] else { continue };
             last = Some((index, time));
             let Some(raw) = frame["states"][id]["code"].as_i64() else {
                 continue;

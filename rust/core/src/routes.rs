@@ -172,6 +172,23 @@ impl Topology {
         unresolved: bool,
         tuning: &AnalysisTuning,
     ) -> Vec<Vec<usize>> {
+        let mut signals_by_node: HashMap<&str, Vec<&Signal>> = HashMap::new();
+        let mut open = HashSet::new();
+        for signal in &self.signals {
+            if is_open(
+                state_for_signal(states, signal),
+                states["__sourceFormat"].as_str(),
+            ) {
+                open.insert(signal as *const Signal);
+            }
+            let mut seen = HashSet::new();
+            for (node, _) in &signal.nodes {
+                if seen.insert(node) {
+                    signals_by_node.entry(node).or_default().push(signal);
+                }
+            }
+        }
+        let signal_open = |signal: &Signal| open.contains(&(signal as *const Signal));
         let mut found = vec![];
         for (node, forward) in &start.nodes {
             let mut stack = vec![(
@@ -190,9 +207,11 @@ impl Topology {
                 }
                 if let Some(last) = path.last() {
                     let incoming = &self.edges[*last];
-                    let endpoints: Vec<_> = self
-                        .signals
-                        .iter()
+                    let endpoints: Vec<_> = signals_by_node
+                        .get(node.as_str())
+                        .into_iter()
+                        .flatten()
+                        .copied()
                         .filter(|s| {
                             s.code != start.code
                                 && s.nodes.iter().any(|(n, up)| {
@@ -209,24 +228,16 @@ impl Topology {
                                     s.function != 5 && s.function != 1
                                 }
                         })
-                        .filter(|s| {
-                            !is_open(
-                                state_for_signal(states, s),
-                                states["__sourceFormat"].as_str(),
-                            )
-                        })
+                        .filter(|s| !signal_open(s))
                         .filter(|_| {
                             !shunting
-                                || self
-                                    .signals
-                                    .iter()
+                                || signals_by_node
+                                    .get(node.as_str())
+                                    .into_iter()
+                                    .flatten()
+                                    .copied()
                                     .filter(|s| s.nodes.iter().any(|(n, _)| n == &node))
-                                    .all(|s| {
-                                        !is_open(
-                                            state_for_signal(states, s),
-                                            states["__sourceFormat"].as_str(),
-                                        ) || continuations.contains(&s.code)
-                                    })
+                                    .all(|s| !signal_open(s) || continuations.contains(&s.code))
                         })
                         .collect();
                     if !endpoints.is_empty() {
@@ -236,11 +247,16 @@ impl Topology {
                 }
                 if unresolved
                     && !path.is_empty()
-                    && self.signals.iter().any(|s| {
-                        s.code != start.code
-                            && s.function == 1
-                            && s.nodes.iter().any(|(n, _)| n == &node)
-                    })
+                    && signals_by_node
+                        .get(node.as_str())
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .any(|s| {
+                            s.code != start.code
+                                && s.function == 1
+                                && s.nodes.iter().any(|(n, _)| n == &node)
+                        })
                 {
                     found.push(path);
                     continue;
@@ -263,16 +279,12 @@ impl Topology {
                     if visited.contains(next) {
                         continue;
                     }
-                    let forward_signals: Vec<_> = self
-                        .signals
-                        .iter()
-                        .filter(|s| {
-                            s.direction == start.direction
-                                && is_open(
-                                    state_for_signal(states, s),
-                                    states["__sourceFormat"].as_str(),
-                                )
-                        })
+                    let forward_signals: Vec<_> = signals_by_node
+                        .get(node.as_str())
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .filter(|s| s.direction == start.direction && signal_open(s))
                         .flat_map(|s| s.nodes.iter())
                         .filter(|(n, _)| n == &node)
                         .collect();
@@ -616,7 +628,10 @@ fn path_nodes(topo: &Topology, signal: &Signal, path: &[usize]) -> Vec<String> {
 }
 fn signal_state(frame: &Value, signal: &Signal) -> Option<bool> {
     let v = state_for_signal(&frame["states"], signal)?;
-    if frame["sourceFormat"] == "yd" {
+    signal_open_state(v, frame["sourceFormat"].as_str())
+}
+fn signal_open_state(v: i64, source: Option<&str>) -> Option<bool> {
+    if source == Some("yd") {
         match v {
             3 => Some(true),
             4 => Some(false),
@@ -641,25 +656,18 @@ fn state_for_code(states: &Value, code: &str, id: &str) -> Option<i64> {
         if let Some(value) = value(&format!("{kind}:{code}")) {
             return Some(value);
         }
-        let prefix = format!("{kind}:");
-        if let Some((_, value)) = states
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter_map(|(identity, state)| {
-                let (yard, actual_name) = identity.strip_prefix(&prefix)?.split_once('|')?;
-                if !yard.is_empty()
-                    && code.starts_with(yard)
-                    && (actual_name == name || actual_name == code)
-                {
-                    Some(((actual_name == code, yard.len()), state["code"].as_i64()?))
-                } else {
-                    None
+        // Match the same precedence as the scoped scan: full code before
+        // display name, then the longest matching yard prefix. Direct lookups
+        // avoid scanning every device for every edge, signal and search step.
+        for actual_name in [code, name] {
+            for end in (1..=code.len())
+                .rev()
+                .filter(|&end| code.is_char_boundary(end))
+            {
+                if let Some(value) = value(&format!("{kind}:{}|{actual_name}", &code[..end])) {
+                    return Some(value);
                 }
-            })
-            .max_by_key(|(length, _)| *length)
-        {
-            return Some(value);
+            }
         }
     }
     // Bare names remain valid for legacy single-yard and Digit snapshots only.
@@ -1007,11 +1015,149 @@ fn analyze_routes(options: &AnalysisOptions, result: &mut AnalysisResult) -> Res
     }
     Ok(())
 }
+/// A lookup compiled against all identities in this run. Missing identities
+/// can never resolve, so do not allocate and probe every possible yard prefix
+/// again for every device in every snapshot. Values still resolve per frame:
+/// devices may disappear and an invalid preferred value may need a fallback.
+struct SnapshotLookup {
+    identities: Vec<String>,
+    bare: String,
+    yard: Option<String>,
+}
+impl SnapshotLookup {
+    fn new(code: &str, id: String, identities: &HashSet<&str>) -> Self {
+        let (kind, name) = id.split_once(':').expect("typed device identity");
+        let mut keys = Vec::new();
+        if !code.is_empty() {
+            keys.push(format!("{kind}:{code}"));
+            for actual_name in [code, name] {
+                for end in (1..=code.len())
+                    .rev()
+                    .filter(|&end| code.is_char_boundary(end))
+                {
+                    keys.push(format!("{kind}:{}|{actual_name}", &code[..end]));
+                }
+            }
+        }
+        keys.retain(|key| identities.contains(key.as_str()));
+        Self {
+            identities: keys,
+            bare: id,
+            yard: code_field(code).map(str::to_owned),
+        }
+    }
+    fn get(&self, states: &Value) -> Option<i64> {
+        for identity in &self.identities {
+            if let Some(value) = states[identity]["code"].as_i64() {
+                return Some(value);
+            }
+        }
+        if let (Some(actual), Some(expected)) = (
+            states["__station"].as_str().filter(|s| s.len() >= 9),
+            self.yard.as_deref(),
+        ) {
+            if actual != expected {
+                return None;
+            }
+        }
+        states[&self.bare]["code"].as_i64()
+    }
+}
+
+/// Only inputs that can change the path search are part of this key. Track
+/// occupancy and timestamps are deliberately excluded; evidence is rechecked
+/// for each opening, even on a cache hit. The cache belongs to one analysis,
+/// whose topology and tuning remain fixed.
+#[derive(Hash, PartialEq, Eq)]
+struct CandidateKey {
+    signal: usize,
+    shunting: bool,
+    open_signals: Vec<bool>,
+    switches: Vec<Option<i64>>,
+    continuations: Vec<String>,
+}
+#[derive(Default)]
+struct CandidateCache {
+    entries: HashMap<CandidateKey, Vec<Vec<usize>>>,
+}
+impl CandidateCache {
+    fn get_or_search(
+        &mut self,
+        key: CandidateKey,
+        search: impl FnOnce() -> Vec<Vec<usize>>,
+    ) -> Vec<Vec<usize>> {
+        if let Some(paths) = self.entries.get(&key) {
+            return paths.clone();
+        }
+        let paths = search();
+        // Bound retained paths for long queries with many switch combinations.
+        if self.entries.len() >= 64 {
+            self.entries.clear();
+        }
+        self.entries.insert(key, paths.clone());
+        paths
+    }
+}
+
 fn infer_routes(
     topo: &Topology,
     options: &AnalysisOptions,
     frames: &[Value],
 ) -> Result<Vec<RouteRecord>> {
+    let times: Vec<_> = frames
+        .iter()
+        .map(|frame| frame["time"].as_str().and_then(moment))
+        .collect();
+    let identities: HashSet<&str> = frames
+        .iter()
+        .filter_map(|frame| frame["states"].as_object())
+        .flat_map(|states| states.keys().map(String::as_str))
+        .collect();
+    // Resolve the frame envelope once, instead of scanning state keys once per
+    // topology device. Composed frames may contain devices from several yards.
+    let frame_yards: Vec<_> = frames
+        .iter()
+        .map(|frame| {
+            if frame["states"]
+                .as_object()
+                .is_some_and(|states| states.keys().any(|id| id.contains('|')))
+            {
+                None
+            } else {
+                frame["stationCode"]
+                    .as_str()
+                    .or_else(|| frame["station"].as_str())
+                    .filter(|s| s.len() >= 9)
+            }
+        })
+        .collect();
+    let matches = |i: usize, code: &str| match (frame_yards[i], code_field(code)) {
+        (Some(actual), Some(expected)) => actual == expected,
+        _ => true,
+    };
+    let signal_lookups: Vec<_> = topo
+        .signals
+        .iter()
+        .map(|signal| {
+            SnapshotLookup::new(&signal.code, format!("signal:{}", signal.name), &identities)
+        })
+        .collect();
+    let switch_codes: std::collections::BTreeSet<_> = topo
+        .edges
+        .iter()
+        .flat_map(|edge| edge.requirements.keys())
+        .collect();
+    let switch_lookups: Vec<_> = switch_codes
+        .into_iter()
+        .map(|code| {
+            SnapshotLookup::new(
+                code,
+                format!("switch:{}", topo.switch_names.get(code).unwrap_or(code)),
+                &identities,
+            )
+        })
+        .collect();
+    let mut candidate_cache = CandidateCache::default();
     let mut changes: TrackChanges = HashMap::new();
     for edge in &topo.edges {
         let key = key_for(edge, &options.station_code);
@@ -1020,18 +1166,12 @@ fn infer_routes(
         }
         let mut history = vec![];
         let mut previous = None;
-        for frame in frames {
-            if !frame_matches(frame, &edge.code) {
+        let lookup = SnapshotLookup::new(&edge.code, format!("track:{}", edge.name), &identities);
+        for (i, (frame, time)) in frames.iter().zip(&times).enumerate() {
+            if !matches(i, &edge.code) {
                 continue;
             }
-            if let (Some(time), Some(value)) = (
-                frame["time"].as_str().and_then(moment),
-                state_for_code(
-                    &frame["states"],
-                    &edge.code,
-                    &format!("track:{}", edge.name),
-                ),
-            ) {
+            if let (Some(time), Some(value)) = (*time, lookup.get(&frame["states"])) {
                 if previous != Some(value) {
                     history.push((time, value));
                     previous = Some(value)
@@ -1065,13 +1205,16 @@ fn infer_routes(
         let mut pending = None;
         let mut previous = None;
         for (i, frame) in frames.iter().enumerate() {
-            if !frame_matches(frame, &signal.code) {
+            if !matches(i, &signal.code) {
                 continue;
             }
-            let Some(time) = frame["time"].as_str().and_then(moment) else {
+            let Some(time) = times[i] else {
                 continue;
             };
-            let Some(state) = signal_state(frame, signal) else {
+            let Some(raw) = signal_lookups[si].get(&frame["states"]) else {
+                continue;
+            };
+            let Some(state) = signal_open_state(raw, frame["sourceFormat"].as_str()) else {
                 continue;
             };
             if state && previous != Some(true) {
@@ -1081,7 +1224,7 @@ fn infer_routes(
                     frame: i,
                     opened: time,
                     closed: None,
-                    raw: state_for_signal(&frame["states"], signal).unwrap_or(0),
+                    raw,
                     initial: previous.is_none(),
                 });
             } else if !state {
@@ -1117,14 +1260,42 @@ fn infer_routes(
             continuations.insert(topo.signals[earlier.signal].code.clone());
             frontier = earlier.opened;
         }
-        let candidates = topo.candidates_for(
-            signal,
-            &route_states,
+        let mut continuation_key: Vec<_> = continuations.iter().cloned().collect();
+        continuation_key.sort();
+        let cache_key = CandidateKey {
+            signal: attempt.signal,
             shunting,
-            &continuations,
-            true,
-            &options.tuning,
-        );
+            open_signals: signal_lookups
+                .iter()
+                .map(|lookup| {
+                    is_open(
+                        lookup.get(&route_states),
+                        route_states["__sourceFormat"].as_str(),
+                    )
+                })
+                .collect(),
+            switches: switch_lookups
+                .iter()
+                .map(|lookup| lookup.get(&route_states))
+                .collect(),
+            continuations: continuation_key,
+        };
+        let candidates = candidate_cache.get_or_search(cache_key, || {
+            topo.candidates_for(
+                signal,
+                &route_states,
+                shunting,
+                &continuations,
+                true,
+                &options.tuning,
+            )
+        });
+        let from = occupied.partition_point(|(time, _)| *time < attempt.opened);
+        let until = attempt.closed.unwrap_or(attempt.opened) + options.tuning.route_window * 1000;
+        let to = occupied
+            .partition_point(|(time, _)| *time <= until)
+            .max(from);
+        let fallback = &occupied[from..to];
         let mut scored = vec![];
         for path in &candidates {
             let keys = path
@@ -1144,20 +1315,10 @@ fn infer_routes(
             }) {
                 bound.start = Some(attempt.opened)
             }
-            let fallback: Vec<_> = occupied
-                .iter()
-                .filter(|(t, _)| {
-                    *t >= attempt.opened
-                        && *t
-                            <= attempt.closed.unwrap_or(attempt.opened)
-                                + options.tuning.route_window * 1000
-                })
-                .cloned()
-                .collect();
             let available = if bound.backed {
                 &bound.occurrences
             } else {
-                &fallback
+                fallback
             };
             let (evidence, reverse) = match_candidate(&keys, available);
             scored.push((
@@ -1888,6 +2049,72 @@ mod tests {
         }
     }
     #[test]
+    fn compiled_lookup_matches_dynamic_lookup_across_changing_snapshots() {
+        let snapshots = vec![
+            json!({"signal:123456701001":{"code":2}, "signal:123456701|D1":{"code":3}}),
+            json!({"signal:123456701001":{"code":null}, "signal:123456701|D1":{"code":4}}),
+            json!({"signal:123|123456701001":{"code":5}, "signal:123456701|D1":{"code":3}}),
+            json!({"signal:123456702|D1":{"code":2}, "signal:D1":{"code":1}, "__station":"123456702"}),
+            json!({"signal:D1":{"code":1}, "__station":"123456701"}),
+            json!({"signal:D1":{"code":2}}),
+            json!({}),
+        ];
+        let identities = snapshots
+            .iter()
+            .flat_map(|states| states.as_object().unwrap().keys().map(String::as_str))
+            .collect();
+        for code in ["123456701001", "123456702001", "", "unknown"] {
+            let lookup = SnapshotLookup::new(code, "signal:D1".into(), &identities);
+            for states in &snapshots {
+                assert_eq!(
+                    lookup.get(states),
+                    state_for_code(states, code, "signal:D1")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn candidate_cache_reuses_paths_and_invalidates_each_search_input() {
+        fn key() -> CandidateKey {
+            CandidateKey {
+                signal: 0,
+                shunting: false,
+                open_signals: vec![true, false],
+                switches: vec![Some(2)],
+                continuations: vec!["S".into()],
+            }
+        }
+        let mut cache = CandidateCache::default();
+        assert_eq!(
+            cache.get_or_search(key(), || vec![vec![1, 2]]),
+            vec![vec![1, 2]]
+        );
+        assert_eq!(
+            cache.get_or_search(key(), || panic!("cache hit searched again")),
+            vec![vec![1, 2]]
+        );
+        let mut variants = vec![key(), key(), key(), key(), key()];
+        variants[0].signal = 1;
+        variants[1].shunting = true;
+        variants[2].open_signals[1] = true;
+        variants[3].switches[0] = None;
+        variants[4].continuations.clear();
+        for variant in variants {
+            assert_eq!(
+                cache.get_or_search(variant, || vec![vec![3]]),
+                vec![vec![3]]
+            );
+        }
+        for signal in 2..100 {
+            let mut k = key();
+            k.signal = signal;
+            cache.get_or_search(k, || vec![]);
+            assert!(cache.entries.len() <= 64);
+        }
+    }
+
+    #[test]
     fn normalized_api_same_name_devices_resolve_to_their_map_yards() {
         let payload = json!({"data":[
             {"staCode":"123456701","time":100,"signalValueMap":{"SL10":2},"switchValueMap":{"1":2}},
@@ -1966,6 +2193,19 @@ mod tests {
             ),
             Some(false)
         );
+    }
+    #[test]
+    fn scoped_lookup_preserves_code_and_longest_prefix_precedence() {
+        let states = json!({
+            "signal:123|1234567890":{"code":4},
+            "signal:123456789|S":{"code":2},
+            "signal:1234567|S":{"code":3},
+            "signal:123456789|1234567890":{"code":"invalid"}
+        });
+        assert_eq!(state_for_code(&states, "1234567890", "signal:S"), Some(4));
+        assert_eq!(state_for_code(&states, "1234567891", "signal:S"), Some(2));
+        assert_eq!(state_for_code(&states, "1234567000", "signal:S"), Some(3));
+        assert_eq!(state_for_code(&states, "9999999990", "signal:S"), None);
     }
     #[test]
     fn candidates_require_forward_signal_and_switch_alignment() {

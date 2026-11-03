@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs,
     path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const HISTORY_PATH: &str = "/jdf/signal/getHistorySignalData";
@@ -158,22 +158,80 @@ fn succeeded(payload: &Value) -> bool {
         _ => payload.is_object() && payload.get("success") != Some(&Value::Bool(false)),
     }
 }
+/// Classify transport failures without exposing credential-bearing request URLs.
+fn transport_failure(stage: &str, error: reqwest::Error) -> anyhow::Error {
+    use std::error::Error;
+    use std::io::ErrorKind;
+    let mut cause = error.source();
+    let mut io_kind = None;
+    let mut dns = false;
+    let mut certificate = false;
+    let mut proxy = false;
+    while let Some(source) = cause {
+        if let Some(io) = source.downcast_ref::<std::io::Error>() {
+            io_kind = Some(io.kind());
+        }
+        // Inspect details only for classification; never return raw error text.
+        let text = source.to_string().to_ascii_lowercase();
+        dns |= text.contains("dns") || text.contains("failed to lookup");
+        certificate |= text.contains("certificate") || text.contains("certvalid");
+        proxy |= text.contains("proxy") || text.contains("tunnel");
+        cause = source.source();
+    }
+    let reason = if error.is_timeout() {
+        "请求超时，未能在时限内完成连接或收到响应；请检查内网/VPN、代理和接口服务"
+    } else if certificate {
+        "TLS证书校验失败，请检查服务器证书和本机信任配置"
+    } else if dns {
+        "域名解析失败，请检查地址和DNS配置"
+    } else if proxy {
+        "代理连接失败，请检查系统代理和内网地址的绕过规则"
+    } else {
+        match io_kind {
+            Some(ErrorKind::ConnectionRefused) => "连接被拒绝，请检查接口端口和服务是否启动",
+            Some(ErrorKind::PermissionDenied) => "网络访问被拒绝，请检查系统网络权限和防火墙",
+            Some(ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable) => {
+                "网络或主机不可达，请检查内网/VPN连接和路由"
+            }
+            Some(
+                ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::UnexpectedEof,
+            ) => "连接被中断，请检查服务端、网关和代理状态",
+            _ if error.is_connect() => "无法建立连接，请检查接口地址、端口和内网/VPN连接",
+            _ => "请求发送或响应读取失败，请检查接口服务与网络连接",
+        }
+    };
+    anyhow::anyhow!("信号接口{stage}失败：{reason}")
+}
 fn response_json(response: reqwest::blocking::Response) -> Result<Value> {
     if !response.status().is_success() {
         bail!("信号接口 HTTP {}", response.status().as_u16())
     }
     let body = response
         .text()
-        .map_err(|_| anyhow::anyhow!("读取信号接口响应失败"))?;
+        .map_err(|error| transport_failure("响应读取", error))?;
     serde_json::from_str(body.trim_start_matches('\u{feff}')).context("信号接口响应不是有效JSON")
 }
 /// Perform requests using the exact legacy signing rules; errors omit URLs and tokens.
 pub fn fetch(endpoint: &Endpoint, station: &str, start: i64, end: i64) -> Result<AnalysisResult> {
+    fetch_with_progress(endpoint, station, start, end, |_| {})
+}
+
+/// Report request stages and timings without credentials or signed URLs.
+pub fn fetch_with_progress(
+    endpoint: &Endpoint,
+    station: &str,
+    start: i64,
+    end: i64,
+    mut progress: impl FnMut(String),
+) -> Result<AnalysisResult> {
     if station.len() != 7 || !station.bytes().all(|b| b.is_ascii_digit()) {
         bail!("信号接口需要7位数字站码")
     }
     let chunks = time_chunks(start, end, 7200)?;
     let client = Client::builder()
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
@@ -209,14 +267,17 @@ pub fn fetch(endpoint: &Endpoint, station: &str, start: i64, end: i64) -> Result
             .append_pair("username", &endpoint.username)
             .append_pair("password", &normalized);
         let t = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        progress("正在登录信号接口…（连接超时5秒，请求超时30秒）".into());
+        let started = Instant::now();
         let payload = response_json(
             client
                 .post(login)
+                .header("Accept", "application/json")
                 .header("appCode", "teee")
                 .header("Signature", format!("{:x}", md5::compute(t.to_string())))
                 .json(&json!({"t":t}))
                 .send()
-                .map_err(|_| anyhow::anyhow!("信号接口登录连接失败"))?,
+                .map_err(|error| transport_failure("登录请求", error))?,
         )?;
         if !succeeded(&payload) {
             bail!("信号接口登录失败")
@@ -237,9 +298,14 @@ pub fn fetch(endpoint: &Endpoint, station: &str, start: i64, end: i64) -> Result
                 .map(str::to_owned)
                 .unwrap_or_else(|| v.to_string())
         });
+        progress(format!(
+            "接口登录完成，耗时 {:.1} 秒",
+            started.elapsed().as_secs_f64()
+        ));
     }
     let mut payloads = vec![];
-    for (from, to) in chunks {
+    let total = chunks.len();
+    for (index, (from, to)) in chunks.into_iter().enumerate() {
         let mut url = base.clone();
         url.query_pairs_mut()
             .append_pair(
@@ -263,17 +329,38 @@ pub fn fetch(endpoint: &Endpoint, station: &str, start: i64, end: i64) -> Result
         if let Some(tenant) = &tenant {
             request = request.header("tenant_id", tenant)
         }
+        progress(format!(
+            "正在下载历史信号 {}/{}：{} 秒数据…",
+            index + 1,
+            total,
+            to - from
+        ));
+        let started = Instant::now();
         let payload = response_json(
             request
                 .send()
-                .map_err(|_| anyhow::anyhow!("信号接口分片连接失败"))?,
+                .map_err(|error| transport_failure("分片请求", error))?,
         )?;
         if !succeeded(&payload) {
             bail!("信号接口分片返回失败")
         }
+        progress(format!(
+            "历史信号 {}/{} 下载完成，耗时 {:.1} 秒",
+            index + 1,
+            total,
+            started.elapsed().as_secs_f64()
+        ));
         payloads.push(payload);
     }
-    normalize(&payloads, station)
+    progress("正在解析设备快照…".into());
+    let started = Instant::now();
+    let result = normalize(&payloads, station)?;
+    progress(format!(
+        "设备快照解析完成：{} 帧，耗时 {:.1} 秒",
+        result.frames.len(),
+        started.elapsed().as_secs_f64()
+    ));
+    Ok(result)
 }
 fn records(payload: &Value, station: &str) -> Vec<Value> {
     let data = &payload["data"];
@@ -630,6 +717,49 @@ pub fn write_result(result: &AnalysisResult, output: &Path) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn transport_error_reports_refusal_without_credentials() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let error = Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(format!(
+                "http://{address}/auth/login?username=private-user&password=private-hash"
+            ))
+            .send()
+            .unwrap_err();
+        let message = transport_failure("登录请求", error).to_string();
+        assert!(message.contains("连接被拒绝"), "{message}");
+        for secret in ["private-user", "private-hash", "/auth/login", "http://"] {
+            assert!(!message.contains(secret));
+        }
+    }
+    #[test]
+    fn transport_error_distinguishes_response_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            let _ = rx.recv_timeout(Duration::from_secs(2));
+        });
+        let error = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(200))
+            .build()
+            .unwrap()
+            .post(format!("http://{address}/auth/login?password=private-hash"))
+            .send()
+            .unwrap_err();
+        let _ = tx.send(());
+        server.join().unwrap();
+        let message = transport_failure("登录请求", error).to_string();
+        assert!(message.contains("请求超时"), "{message}");
+        assert!(!message.contains("private-hash"));
+    }
+    #[test]
     fn chunks_and_local_time() {
         assert_eq!(
             time_chunks(0, 14401, 7200).unwrap(),
@@ -911,7 +1041,19 @@ mod tests {
             username: "user".into(),
             password: "secret".into(),
         };
-        let result = fetch(&endpoint, "1234567", 100, 200).unwrap();
+        let mut stages = Vec::new();
+        let result = fetch_with_progress(&endpoint, "1234567", 100, 200, |stage| {
+            stages.push(stage);
+        })
+        .unwrap();
+        assert!(stages.iter().any(|stage| stage.contains("接口登录完成")));
+        assert!(stages
+            .iter()
+            .any(|stage| stage.contains("历史信号 1/1 下载完成")));
+        assert!(stages.last().unwrap().contains("设备快照解析完成"));
+        assert!(stages
+            .iter()
+            .all(|stage| !stage.contains("secret") && !stage.contains("mock-token")));
         assert_eq!(result.frames.len(), 1);
         assert_eq!(result.frames[0]["states"]["signal:1234567|S"]["code"], 1);
         server.join().unwrap();
