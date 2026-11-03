@@ -1,4 +1,0 @@
-PySide6>=6.6,<7
-
-# & E:/ProgramFiles/anaconda/envs/work/python.exe -m pip install -r requirements_signal_gui.txt
-# & C:/Users/huerli/AppData/Local/Programs/Python/Python312/python.exe  -m pip install -r requirements_signal_gui.txt

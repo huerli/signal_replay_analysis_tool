@@ -2,7 +2,7 @@
 
 ## 使用
 
-从项目根目录执行 `./start-rust.sh`（Windows：`start-rust.cmd`）；`--help` 查看命令行参数。Rust 桌面程序不调用 Python。旧 Python 入口保留供历史行为核对。
+从项目根目录执行 `./start-rust.sh`（Windows：`start-rust.cmd`）；`--help` 查看命令行参数。Rust 桌面程序不调用 Python。旧 Python 应用已从本分支移除；历史版本保留在 main 分支。兼容性核对所需的参考解码器位于 scripts/reference/，不参与 Rust 应用运行。
 
 ## 模块
 
