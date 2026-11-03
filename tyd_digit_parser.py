@@ -188,7 +188,7 @@ def decode_packet(line: str, line_number: int) -> Packet:
     )
 
 
-def load_messages(log_path: str | Path, *, expected_source_code: str | None = None, source_format: str = "auto") -> tuple[list[Packet], list[dict[str, Any]]]:
+def load_messages(log_path: str | Path, *, expected_source_code: str | None = None, source_format: str = "auto", allow_empty: bool = False) -> tuple[list[Packet], list[dict[str, Any]]]:
     if source_format not in ("auto", "whole_pack_hex", "record"):
         raise ValueError(f"不支持的原始信号来源: {source_format}")
     packets: list[Packet] = []
@@ -213,7 +213,7 @@ def load_messages(log_path: str | Path, *, expected_source_code: str | None = No
                 "detail": str(error),
                 "raw_line": line,
             })
-    if source_format != "auto" and not packets:
+    if source_format != "auto" and not packets and not allow_empty:
         raise ValueError(f"日志中未发现所选信号来源 {source_format} 的有效报文，请检查来源选择和日志内容")
     packets.sort(key=lambda packet: (packet.log_time or packet.packet_time, packet.line))
     return packets, invalid

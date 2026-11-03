@@ -1512,6 +1512,8 @@ class MainWindow(QMainWindow):
             return selected_format
         paths = [item.strip() for line in self.log_path.edit.text().splitlines()
                  for item in line.split(";") if item.strip()]
+        if not paths and Path(self.raw_signal_config_path.edit.text().strip()).suffix.lower() == ".ini":
+            return "whole_pack_hex"
         return detect_replay_log_source(paths)
 
     def _signal_source_changed(self) -> None:
@@ -1922,9 +1924,8 @@ class MainWindow(QMainWindow):
         log_paths = [] if api_mode else [Path(item) for item in log_values]
         map_dir = Path(self.map_path.edit.text().strip())
         output = self.output_path.edit.text().strip()
-        if raw_mode and not log_paths:
-            raise ValueError("原始报文模式必须选择至少一份信号日志")
-        if not api_mode and not log_paths:
+        digit_mapping = raw_mode and Path(self.raw_signal_config_path.edit.text().strip()).suffix.lower() == ".ini"
+        if not api_mode and not log_paths and not digit_mapping:
             raise ValueError("请至少选择一份信号日志")
         invalid_logs = [str(path) for path in log_paths if not path.is_file()]
         if invalid_logs:
@@ -2124,6 +2125,8 @@ class MainWindow(QMainWindow):
                 )
         self.log_view.append("<span style='color:#087f5b'><b>分析成功。</b></span>")
         self.log_view.append("<pre>" + json.dumps(summary, ensure_ascii=False, indent=2) + "</pre>")
+        if summary.get("mapping_only"):
+            self.log_view.append(html.escape(summary["message"]))
         if summary.get("raw_signal_summary"):
             raw = summary["raw_signal_summary"]
             self.log_view.append(f"原始报文回放：{raw.get('uniqueFrames', 0)} 帧；核验明细见 raw_signal_decode_report.json")

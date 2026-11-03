@@ -2038,14 +2038,12 @@ def _analyze_digit_raw(args: argparse.Namespace) -> dict[str, Any]:
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     digit_path = Path(args.raw_signal_config)
-    raw_logs = getattr(args, "logs", None) or args.log
+    raw_logs = getattr(args, "logs", None) or getattr(args, "log", None) or []
     log_paths = (
         [Path(raw_logs)]
         if isinstance(raw_logs, (str, Path))
         else [Path(value) for value in raw_logs]
     )
-    if not log_paths:
-        raise ValueError("Digit原始模式必须提供日志")
     if len(log_paths) > 1:
         raise ValueError("Digit INI 模式当前只支持一份搜索结果或原始日志")
     points = load_digit(digit_path)
@@ -2094,12 +2092,11 @@ def _analyze_digit_raw(args: argparse.Namespace) -> dict[str, Any]:
     mapping_report["code_map_file"] = str(code_map_output.resolve())
     source_code = mapping_report.get("source_station", "")
     expected_source = source_code if re.fullmatch(r"[A-Za-z0-9]+", source_code) else None
-    packets, invalid = load_messages(
+    packets, invalid = (load_messages(
         log_paths[0], expected_source_code=expected_source,
-        source_format=getattr(args, "signal_source", "auto"),
-    )
-    if not packets:
-        raise ValueError("日志中没有符合Digit配置源站的有效报文，请检查日志与站场配置")
+        source_format=getattr(args, "signal_source", "auto"), allow_empty=True,
+    ) if log_paths else ([], []))
+    mapping_only = not packets
     tyd_result = build_result(points, packets, invalid)
     tyd_result["report"]["station"].update(name=replay_name, map_station_code=replay_station)
     write_full_signal_matrix(output_dir / "full_signal_by_time.csv", points, packets)
@@ -2203,6 +2200,8 @@ def _analyze_digit_raw(args: argparse.Namespace) -> dict[str, Any]:
         encoding="utf-8",
     )
     report = {
+        "mapping_only": mapping_only,
+        "message": "映射码位已输出；没有有效信号报文，未生成回放帧" if mapping_only else "映射与回放分析完成",
         "generated_at": iso(datetime.now()),
         "map": str(Path(args.map).resolve()),
         "station_prefix": args.station_code[0],
@@ -3827,9 +3826,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = build_parser().parse_args()
     try:
-        if args.raw_signal_config and not args.log and not args.signal_api_url:
-            raise ValueError("原始报文模式必须提供 --log")
-        if not args.signal_api_url and not args.log:
+        digit_mapping = bool(args.raw_signal_config and Path(args.raw_signal_config).suffix.lower() == ".ini")
+        if not args.signal_api_url and not args.log and not digit_mapping:
             raise ValueError("请提供 --log，或使用 --signal-api-url 接口模式")
         if bool(args.signal_api_url) != bool(args.signal_api_start_ts and args.signal_api_end_ts):
             raise ValueError("信号回放接口模式必须同时提供接口地址、开始和结束时间")

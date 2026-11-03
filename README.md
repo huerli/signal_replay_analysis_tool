@@ -20,6 +20,15 @@ Linux 下使用安装了 PySide6 的 Python 执行
 
 TDCS、互通完整报文和 Record 已合并为“日志回放”入口：选择日志后自动识别格式并显示对应配置，也可用格式下拉框手动指定。信号服务日志和信号回放接口保留独立入口。
 
+仅生成映射码位时：选择“日志回放”，配置 Digit INI、地图文件夹和7位站码，日志可留空，然后开始分析。输出 `element_mapping.csv`、`mapping_report.json` 和 `./mapcode/code<7位站码>.json`。提供的日志没有有效信号报文时也会输出映射，并提示未生成回放帧；报文异常仍记入 `anomalies.csv`。该功能适用于 Digit INI 配置。
+
+命令行可省略 `--log`：
+
+```bash
+python signal_route_extractor.py --raw-signal-config /path/stationDigit.ini \
+    --map-dir /path/maps --station-code 1626435 --output-dir /path/output
+```
+
 “站场名称/编码”输入停顿 300 毫秒后自动搜索，可继续输入或从候选列表选择站场；回车可立即查询。地图中的信号机已增大整站默认显示尺寸，并随缩放逐步放大。
 
 命令行提取（详细参数见 `--help`）：
