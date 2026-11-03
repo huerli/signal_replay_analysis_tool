@@ -25,7 +25,10 @@ impl App {
                     .corner_radius(10)
                     .stroke(egui::Stroke::new(1.0_f32, BORDER))
                     .show(ui, |ui| {
-                        ui.set_min_size(ui.available_size());
+                        // The card's stroke sits outside its content area.
+                        let content_size =
+                            (ui.available_size() - egui::vec2(2., 2.)).max(egui::Vec2::ZERO);
+                        ui.set_min_size(content_size);
                         ui.spacing_mut().item_spacing.y = 8.;
                         let total = ui.available_height();
                         ui.spacing_mut().scroll.floating = false;
@@ -210,32 +213,81 @@ impl App {
                     });
             });
             row(ui, "开始时间", 49., |ui| {
-                edit(ui, &mut self.settings.start_time, "YYYY-MM-DD HH:MM:SS");
-            });
-            let parse =
-                |text: &str| chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S").ok();
-            let minutes = parse(&self.settings.start_time)
-                .zip(parse(&self.settings.end_time))
-                .map(|(a, b)| (b - a).num_minutes())
-                .filter(|n| *n > 0)
-                .unwrap_or(360);
-            row(ui, "时间范围", 49., |ui| {
-                let id = ui.make_persistent_id("api_minutes");
-                let mut minutes_text = ui
-                    .data_mut(|data| data.get_temp::<String>(id))
-                    .unwrap_or_else(|| minutes.to_string());
-                let response = edit(ui, &mut minutes_text, "分钟");
-                if response.changed() {
-                    ui.data_mut(|data| data.insert_temp(id, minutes_text.clone()));
-                    if let Ok(value) = minutes_text.parse::<i64>() {
-                        if (1..=10080).contains(&value) {
-                            if let Some(start) = parse(&self.settings.start_time) {
-                                self.settings.end_time = (start + chrono::Duration::minutes(value))
-                                    .format("%Y-%m-%d %H:%M:%S")
-                                    .to_string();
-                            }
-                        }
+                ui.horizontal(|ui| {
+                    let id = egui::Id::new("api_time_edit");
+                    let focused = ui.memory(|memory| memory.has_focus(id));
+                    let all_selected = egui::TextEdit::load_state(ui.ctx(), id)
+                        .and_then(|state| state.cursor.char_range())
+                        .is_some_and(|range| {
+                            let min = range.primary.index.min(range.secondary.index);
+                            let max = range.primary.index.max(range.secondary.index);
+                            min == 0 && max == self.settings.start_time.chars().count()
+                        });
+                    let reset_key = focused
+                        && ui.input_mut(|input| {
+                            input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
+                                || (all_selected
+                                    && input
+                                        .consume_key(egui::Modifiers::NONE, egui::Key::Backspace))
+                        });
+                    if reset_key {
+                        self.settings.start_time = current_api_time();
                     }
+                    let response = ui.add_sized(
+                        [(ui.available_width() - 66.).max(100.), 36.],
+                        egui::TextEdit::singleline(&mut self.settings.start_time)
+                            .id(id)
+                            .margin(egui::vec2(10., 9.)),
+                    );
+                    if response.lost_focus() && self.settings.start_time.trim().is_empty() {
+                        self.settings.start_time = current_api_time();
+                    }
+                    if ui
+                        .add_sized([26., 36.], egui::Button::new("×"))
+                        .on_hover_text("清除并使用当前时间")
+                        .clicked()
+                    {
+                        self.settings.start_time = current_api_time();
+                    }
+                    let parsed = chrono::NaiveDateTime::parse_from_str(
+                        &self.settings.start_time,
+                        "%Y-%m-%d %H:%M:%S",
+                    )
+                    .ok();
+                    let date_time = parsed.unwrap_or_else(|| {
+                        chrono::Utc::now()
+                            .with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap())
+                            .naive_local()
+                    });
+                    let mut date = date_time.date();
+                    ui.add(
+                        egui_extras::DatePickerButton::new(&mut date)
+                            .id_salt("api_calendar")
+                            .show_icon(false)
+                            .format("▾")
+                            .calendar_week(false),
+                    )
+                    .on_hover_text("选择日期");
+                    if date != date_time.date() {
+                        self.settings.start_time = date
+                            .and_time(date_time.time())
+                            .format("%Y-%m-%d %H:%M:%S")
+                            .to_string();
+                    }
+                });
+            });
+            row(ui, "时间范围", 49., |ui| {
+                let id = ui.make_persistent_id("api_minutes_text");
+                let mut text = ui
+                    .data_mut(|data| data.get_temp::<String>(id))
+                    .unwrap_or_else(|| self.settings.api_minutes.to_string());
+                let response = edit(ui, &mut text, "时间范围（分钟）")
+                    .on_hover_text("时间范围（分钟）：在所选时间前后各取此分钟数");
+                if response.changed() {
+                    if let Ok(value) = text.parse::<i64>() {
+                        self.settings.api_minutes = value.clamp(1, 10080);
+                    }
+                    ui.data_mut(|data| data.insert_temp(id, text));
                 }
                 if response.lost_focus() {
                     ui.data_mut(|data| data.remove::<String>(id));
@@ -256,9 +308,6 @@ impl App {
                                 .color(Color32::from_rgb(139, 152, 169)),
                         ),
                 );
-            });
-            row(ui, "结束时间", 49., |ui| {
-                edit(ui, &mut self.settings.end_time, "YYYY-MM-DD HH:MM:SS");
             });
         });
     }
@@ -334,6 +383,19 @@ impl App {
     }
     fn station_input(&mut self, ui: &mut egui::Ui) {
         let popup_id = egui::Id::new("station_suggestions");
+        let mut ime_event = false;
+        for event in ui.input(|input| input.events.clone()) {
+            if let egui::Event::Ime(event) = event {
+                ime_event = true;
+                self.station_ime_active =
+                    matches!(event, egui::ImeEvent::Enabled | egui::ImeEvent::Preedit(_));
+            }
+        }
+        let composing = self.station_ime_active || ime_event;
+        if self.station_ime_active {
+            self.station_query = None;
+            ui.memory_mut(|memory| memory.close_popup());
+        }
         let mut toggle = false;
         let frame = egui::Frame::NONE
             .fill(Color32::from_rgb(251, 253, 255))
@@ -373,16 +435,23 @@ impl App {
                 .inner
             });
         let response = frame.inner;
+        if ime_event && !self.station_ime_active {
+            response.request_focus();
+            if !self.station_keyword.trim().is_empty() {
+                self.station_query = Some(Instant::now());
+            }
+        }
         if response.changed() {
             self.station_query_id += 1;
             self.station_candidates.clear();
             self.station_highlight = 0;
             ui.memory_mut(|memory| memory.close_popup());
-            self.station_query = if self.station_keyword.trim().is_empty() {
-                None
-            } else {
-                Some(Instant::now())
-            };
+            self.station_query =
+                if self.station_ime_active || self.station_keyword.trim().is_empty() {
+                    None
+                } else {
+                    Some(Instant::now())
+                };
         }
         if toggle {
             if self.station_candidates.is_empty() && !self.station_keyword.trim().is_empty() {
@@ -393,7 +462,7 @@ impl App {
         }
         let open = ui.memory(|memory| memory.is_popup_open(popup_id));
         let mut chosen = None;
-        if response.has_focus() {
+        if response.has_focus() && !composing {
             if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
                 && !self.station_candidates.is_empty()
             {
@@ -408,7 +477,8 @@ impl App {
                 self.station_highlight = self.station_highlight.saturating_sub(1);
             }
         }
-        if ui.input(|input| input.key_pressed(egui::Key::Enter))
+        if !composing
+            && ui.input(|input| input.key_pressed(egui::Key::Enter))
             && (response.has_focus() || response.lost_focus())
         {
             if open && !self.station_candidates.is_empty() {
@@ -431,13 +501,26 @@ impl App {
             &anchor,
             egui::PopupCloseBehavior::CloseOnClickOutside,
             |ui| {
-                ui.set_width((anchor.rect.width() - 16.).max(100.));
+                ui.set_width((anchor.rect.width() - 16.).max(344.));
+                ui.spacing_mut().item_spacing.y = 0.;
+                ui.label(
+                    RichText::new(format!(
+                        "匹配到 {} 个站场，可继续输入",
+                        self.station_candidates.len()
+                    ))
+                    .size(12.)
+                    .color(Color32::from_rgb(106, 127, 150)),
+                );
+                ui.add_space(6.);
+                let list_height = self.station_candidates.len().clamp(1, 8) as f32 * 36.;
                 egui::ScrollArea::vertical()
-                    .max_height(220.)
+                    .min_scrolled_height(list_height)
+                    .max_height(list_height)
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
                         for (index, item) in self.station_candidates.iter().enumerate() {
                             let (rect, response) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), 30.),
+                                egui::vec2(ui.available_width(), 36.),
                                 egui::Sense::click(),
                             );
                             if index == self.station_highlight || response.hovered() {
@@ -454,7 +537,7 @@ impl App {
                                 egui::FontId::proportional(13.),
                                 INK,
                             );
-                            if response.hovered() {
+                            if response.hovered() && !composing {
                                 self.station_highlight = index;
                             }
                             if response.clicked() {
@@ -688,6 +771,78 @@ mod station_picker_tests {
             },
         );
         below
+    }
+    #[test]
+    fn suggestion_popup_has_room_for_eight_rows_and_long_names() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(&cc);
+        draw(&ctx, &mut app, vec![]);
+        app.station_candidates = (0..12)
+            .map(|index| signal_replay_core::stations::Station {
+                code: format!("114{index:04}01"),
+                station_code: format!("114{index:04}"),
+                name: format!("成都东动车运用所{index}"),
+            })
+            .collect();
+        ctx.memory_mut(|memory| memory.open_popup(egui::Id::new("station_suggestions")));
+        draw(&ctx, &mut app, vec![]);
+        draw(&ctx, &mut app, vec![]);
+        let rect = ctx
+            .memory(|memory| memory.area_rect(egui::Id::new("station_suggestions")))
+            .unwrap();
+        assert!(rect.width() >= 344., "popup too narrow: {rect:?}");
+        assert!(
+            rect.height() >= 8. * 36.,
+            "popup must show eight rows: {rect:?}"
+        );
+    }
+    #[test]
+    fn chinese_composition_enter_does_not_choose_station_or_limit_text() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(&cc);
+        app.station_keyword = "成都".into();
+        draw(&ctx, &mut app, vec![]);
+        app.station_candidates = candidates();
+        ctx.memory_mut(|memory| {
+            memory.request_focus(egui::Id::new("station_search_edit"));
+            memory.open_popup(egui::Id::new("station_suggestions"));
+        });
+        draw(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Ime(egui::ImeEvent::Enabled)],
+        );
+        draw(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            app.settings.station.is_empty(),
+            "IME confirmation must not select a station"
+        );
+        draw(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Ime(egui::ImeEvent::Disabled)],
+        );
+        draw(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Text("东动车运用所".into())],
+        );
+        assert!(
+            app.station_keyword.contains("东动车运用所"),
+            "station edit must accept more than two characters"
+        );
     }
     #[test]
     fn suggestions_are_overlay_and_enter_fills_both_fields() {

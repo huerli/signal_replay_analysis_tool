@@ -341,7 +341,14 @@ pub fn augment(options: &AnalysisOptions, result: &mut AnalysisResult) -> Result
     std::fs::create_dir_all(&options.output_dir)?;
     for kind in ["signal", "switch", "track"] {
         let mut w = csv::Writer::from_path(options.output_dir.join(format!("{kind}_events.csv")))?;
-        w.write_record(["time", "object_name", "old_value", "new_value"])?;
+        w.write_record([
+            "time",
+            "object_name",
+            "old_value",
+            "new_value",
+            "station_code",
+            "object_code",
+        ])?;
         let mut previous = HashMap::new();
         for f in &result.frames {
             for d in result.devices.iter().filter(|d| d["kind"] == kind) {
@@ -356,6 +363,8 @@ pub fn augment(options: &AnalysisOptions, result: &mut AnalysisResult) -> Result
                         d["name"].as_str().unwrap_or_default().into(),
                         prev.map(|v| v.to_string()).unwrap_or_default(),
                         v.to_string(),
+                        d["station"].as_str().unwrap_or_default().into(),
+                        d["code"].as_str().unwrap_or_default().into(),
                     ])?
                 }
             }
@@ -605,8 +614,8 @@ fn path_nodes(topo: &Topology, signal: &Signal, path: &[usize]) -> Vec<String> {
     }
     nodes
 }
-fn signal_state(frame: &Value, name: &str) -> Option<bool> {
-    let v = frame["states"][format!("signal:{name}")]["code"].as_i64()?;
+fn signal_state(frame: &Value, signal: &Signal) -> Option<bool> {
+    let v = state_for_signal(&frame["states"], signal)?;
     if frame["sourceFormat"] == "yd" {
         match v {
             3 => Some(true),
@@ -626,6 +635,34 @@ fn code_field(code: &str) -> Option<&str> {
         .filter(|s| s.chars().all(|c| c.is_ascii_digit()))
 }
 fn state_for_code(states: &Value, code: &str, id: &str) -> Option<i64> {
+    let (kind, name) = id.split_once(':')?;
+    let value = |identity: &str| states[identity]["code"].as_i64();
+    if !code.is_empty() {
+        if let Some(value) = value(&format!("{kind}:{code}")) {
+            return Some(value);
+        }
+        let prefix = format!("{kind}:");
+        if let Some((_, value)) = states
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(identity, state)| {
+                let (yard, actual_name) = identity.strip_prefix(&prefix)?.split_once('|')?;
+                if !yard.is_empty()
+                    && code.starts_with(yard)
+                    && (actual_name == name || actual_name == code)
+                {
+                    Some(((actual_name == code, yard.len()), state["code"].as_i64()?))
+                } else {
+                    None
+                }
+            })
+            .max_by_key(|(length, _)| *length)
+        {
+            return Some(value);
+        }
+    }
+    // Bare names remain valid for legacy single-yard and Digit snapshots only.
     if let (Some(actual), Some(expected)) = (
         states["__station"].as_str().filter(|s| s.len() >= 9),
         code_field(code),
@@ -634,12 +671,20 @@ fn state_for_code(states: &Value, code: &str, id: &str) -> Option<i64> {
             return None;
         }
     }
-    states[id]["code"].as_i64()
+    value(id)
 }
 fn state_for_signal(states: &Value, signal: &Signal) -> Option<i64> {
     state_for_code(states, &signal.code, &format!("signal:{}", signal.name))
 }
 fn frame_matches(frame: &Value, code: &str) -> bool {
+    if frame["states"]
+        .as_object()
+        .is_some_and(|states| states.keys().any(|id| id.contains('|')))
+    {
+        // A composed station frame carries multiple yards; its envelope is not
+        // the yard identity of each device. Scoped lookups enforce that boundary.
+        return true;
+    }
     let field = frame["stationCode"]
         .as_str()
         .or_else(|| frame["station"].as_str());
@@ -794,7 +839,7 @@ fn analyze_routes(options: &AnalysisOptions, result: &mut AnalysisResult) -> Res
         };
         let station = device["station"].as_str().filter(|s| s.len() >= 9);
         if !topo.signals.iter().any(|signal| {
-            signal.name == name
+            (signal.name == name || signal.code == name)
                 && station.is_none_or(|s| code_field(&signal.code).is_none_or(|field| field == s))
         }) {
             topo.signals.push(Signal {
@@ -981,7 +1026,11 @@ fn infer_routes(
             }
             if let (Some(time), Some(value)) = (
                 frame["time"].as_str().and_then(moment),
-                frame["states"][format!("track:{}", edge.name)]["code"].as_i64(),
+                state_for_code(
+                    &frame["states"],
+                    &edge.code,
+                    &format!("track:{}", edge.name),
+                ),
             ) {
                 if previous != Some(value) {
                     history.push((time, value));
@@ -1022,7 +1071,7 @@ fn infer_routes(
             let Some(time) = frame["time"].as_str().and_then(moment) else {
                 continue;
             };
-            let Some(state) = signal_state(frame, &signal.name) else {
+            let Some(state) = signal_state(frame, signal) else {
                 continue;
             };
             if state && previous != Some(true) {
@@ -1032,9 +1081,7 @@ fn infer_routes(
                     frame: i,
                     opened: time,
                     closed: None,
-                    raw: frame["states"][format!("signal:{}", signal.name)]["code"]
-                        .as_i64()
-                        .unwrap_or(0),
+                    raw: state_for_signal(&frame["states"], signal).unwrap_or(0),
                     initial: previous.is_none(),
                 });
             } else if !state {
@@ -1143,7 +1190,7 @@ fn infer_routes(
                         .skip(1)
                         .any(|n| s.nodes.iter().any(|(node, _)| node == n))
                     && frame_matches(frame, &s.code)
-                    && signal_state(frame, &s.name) == Some(true)
+                    && signal_state(frame, s) == Some(true)
             })
             .map(|s| s.code.clone())
             .collect();
@@ -1839,6 +1886,86 @@ mod tests {
             ]),
             switch_names: HashMap::from([("W".into(), "1".into())]),
         }
+    }
+    #[test]
+    fn normalized_api_same_name_devices_resolve_to_their_map_yards() {
+        let payload = json!({"data":[
+            {"staCode":"123456701","time":100,"signalValueMap":{"SL10":2},"switchValueMap":{"1":2}},
+            {"staCode":"123456702","time":100,"signalValueMap":{"SL10":1},"switchValueMap":{"1":3}}
+        ]});
+        let result = crate::history::normalize(&[payload], "1234567").unwrap();
+        assert_eq!(result.frames.len(), 1);
+        let frame = &result.frames[0];
+        let mut signal = topology().signals[0].clone();
+        signal.name = "SL10".into();
+        signal.code = "1234567010300001".into();
+        assert!(frame_matches(frame, &signal.code));
+        assert_eq!(signal_state(frame, &signal), Some(true));
+        signal.code = "1234567020300001".into();
+        assert_eq!(signal_state(frame, &signal), Some(false));
+        assert_eq!(
+            state_for_code(&frame["states"], "1234567010400001", "switch:1"),
+            Some(2)
+        );
+        assert_eq!(
+            state_for_code(&frame["states"], "1234567020400001", "switch:1"),
+            Some(3)
+        );
+    }
+    #[test]
+    fn scoped_states_keep_same_names_in_different_yards_separate() {
+        let states = json!({
+            "__station":"1234567",
+            "signal:123456701|S":{"code":2},
+            "signal:123456702|S":{"code":1},
+            "signal:123456701|D1":{"code":3},
+            "signal:123456702|D1":{"code":4},
+            "switch:123456701|1":{"code":2},
+            "switch:123456702|1":{"code":3},
+            "track:123456701|1DG":{"code":1},
+            "track:123456702|1DG":{"code":0},
+            "signal:123456701|1234567010300002":{"code":4}
+        });
+        for (kind, name, a, b) in [
+            ("signal", "S", 2, 1),
+            ("signal", "D1", 3, 4),
+            ("switch", "1", 2, 3),
+            ("track", "1DG", 1, 0),
+        ] {
+            assert_eq!(
+                state_for_code(&states, "12345670100001", &format!("{kind}:{name}")),
+                Some(a)
+            );
+            assert_eq!(
+                state_for_code(&states, "12345670200001", &format!("{kind}:{name}")),
+                Some(b)
+            );
+            assert_eq!(
+                state_for_code(&states, "12345670300001", &format!("{kind}:{name}")),
+                None
+            );
+        }
+        assert_eq!(
+            state_for_code(&states, "1234567010300002", "signal:S"),
+            Some(4)
+        );
+        let mut signal = topology().signals[0].clone();
+        signal.code = "1234567010300001".into();
+        assert_eq!(
+            signal_state(
+                &json!({"sourceFormat":"signal_api","states":states}),
+                &signal
+            ),
+            Some(true)
+        );
+        signal.code = "1234567020300001".into();
+        assert_eq!(
+            signal_state(
+                &json!({"sourceFormat":"signal_api","states":states}),
+                &signal
+            ),
+            Some(false)
+        );
     }
     #[test]
     fn candidates_require_forward_signal_and_switch_alignment() {

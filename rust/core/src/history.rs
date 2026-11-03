@@ -292,11 +292,9 @@ fn records(payload: &Value, station: &str) -> Vec<Value> {
                 for child in children {
                     if let Some(object) = child.as_object() {
                         let mut object = object.clone();
-                        object.entry("staCode").or_insert_with(|| {
-                            item.get("staCode")
-                                .cloned()
-                                .unwrap_or_else(|| json!(station))
-                        });
+                        object
+                            .entry("staCode")
+                            .or_insert_with(|| json!(record_station(item, station)));
                         result.push(Value::Object(object));
                     }
                 }
@@ -308,6 +306,13 @@ fn records(payload: &Value, station: &str) -> Vec<Value> {
         }
     }
     result
+}
+fn record_station(record: &Value, fallback: &str) -> String {
+    match record.get("staCode") {
+        Some(Value::String(code)) if !code.trim().is_empty() => code.trim().to_owned(),
+        Some(Value::Number(code)) => code.to_string(),
+        _ => fallback.to_owned(),
+    }
 }
 fn state_map(record: &Value, keys: &[&str]) -> Map<String, Value> {
     for key in keys {
@@ -335,10 +340,7 @@ pub fn normalize(payloads: &[Value], station: &str) -> Result<AnalysisResult> {
     let mut devices = BTreeMap::new();
     let mut seen = HashSet::new();
     for record in payloads.iter().flat_map(|p| records(p, station)) {
-        let code = record["staCode"]
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| record["staCode"].to_string());
+        let code = record_station(&record, station);
         if code != station
             && !(station.len() == 7
                 && code.len() == 9
@@ -388,13 +390,7 @@ pub fn normalize(payloads: &[Value], station: &str) -> Result<AnalysisResult> {
             ),
         ] {
             for (name, value) in state_map(&record, keys) {
-                let id = format!("{kind}:{name}");
-                if devices
-                    .get(&id)
-                    .is_some_and(|device: &Value| device["station"] != code)
-                {
-                    bail!("信号接口包含跨场同名设备 {name}，请按场码分批回放，当前版本不能安全合并")
-                }
+                let id = format!("{kind}:{}", snapshot_identity(&code, &name, false));
                 devices
                     .entry(id.clone())
                     .or_insert_with(|| json!({"id":id,"kind":kind,"name":name,"station":code}));
@@ -403,10 +399,17 @@ pub fn normalize(payloads: &[Value], station: &str) -> Result<AnalysisResult> {
         }
         let occupy = state_map(&record, &["switchOccupyMap", "switchOccupyValMap"]);
         for (name, value) in occupy {
-            let id = format!("switch:{name}");
-            if let Some(s) = states.get_mut(&id).and_then(Value::as_object_mut) {
-                s.insert("occupy".into(), value);
-            }
+            let id = format!("switch:{}", snapshot_identity(&code, &name, false));
+            devices
+                .entry(id.clone())
+                .or_insert_with(|| json!({"id":id,"kind":"switch","name":name,"station":code}));
+            let state = states
+                .entry(id)
+                .or_insert_with(|| json!({"code":null,"quality":"unknown","conflict":false}));
+            state
+                .as_object_mut()
+                .unwrap()
+                .insert("occupy".into(), value);
         }
         let frame = json!({"time":time,"logTime":time,"kind":"full","sourceFormat":"signal_api","station":code,"stationCode":code,"states":states});
         if seen.insert(frame.to_string()) {
@@ -416,13 +419,183 @@ pub fn normalize(payloads: &[Value], station: &str) -> Result<AnalysisResult> {
     if frames.is_empty() {
         bail!("信号接口未返回当前站的有效快照")
     }
-    frames.sort_by(|a, b| a["time"].as_str().cmp(&b["time"].as_str()));
+    frames.sort_by(|a, b| {
+        (a["time"].as_str(), a["station"].as_str())
+            .cmp(&(b["time"].as_str(), b["station"].as_str()))
+    });
+    // Each API record is a complete snapshot of one yard, not of the entire
+    // seven-digit station. Replace only that yard while retaining other yards.
+    let mut latest_by_yard: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+    let mut composed: Vec<Value> = Vec::new();
+    for mut frame in frames {
+        let yard = frame["station"].as_str().unwrap_or_default().to_owned();
+        let states = frame["states"].as_object().cloned().unwrap_or_default();
+        latest_by_yard.insert(yard, states);
+        frame["states"] = Value::Object(
+            latest_by_yard
+                .values()
+                .flat_map(|states| {
+                    states
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                })
+                .collect(),
+        );
+        frame["sourceStation"] = frame["station"].clone();
+        frame["station"] = json!(station);
+        frame["stationCode"] = json!(station);
+        if composed
+            .last()
+            .is_some_and(|previous| previous["time"] == frame["time"])
+        {
+            *composed.last_mut().unwrap() = frame;
+        } else {
+            composed.push(frame);
+        }
+    }
+    let frames = composed;
     Ok(AnalysisResult {
         summary: json!({"frames":frames.len(),"devices":devices.len(),"anomalies":0,"routeAnalysisAvailable":false,"limitation":"Rust版尚未迁移完整拓扑进路推断","source":"signal_api"}),
         frames,
         devices: devices.into_values().collect(),
     })
 }
+/// Read the original application's snapshot CSV, composing the latest state of
+/// every yard at each timestamp. Also accepts this Rust version's long CSV form.
+pub fn load_frame_state_maps(path: &Path, station: &str) -> Result<Vec<Value>> {
+    let mut reader = csv::Reader::from_path(path)
+        .with_context(|| format!("无法读取设备快照：{}", path.display()))?;
+    let headers = reader.headers()?.clone();
+    let column = |name: &str| {
+        headers
+            .iter()
+            .position(|header| header.trim_start_matches('\u{feff}') == name)
+    };
+    let time_column = column("time").context("设备快照缺少 time 列")?;
+    let long_form = column("device").is_some() && column("state").is_some();
+    let station_column = column("station_code");
+    anyhow::ensure!(
+        long_form || station_column.is_some(),
+        "设备快照缺少 station_code 列"
+    );
+    let mut snapshots: BTreeMap<(String, String), (Map<String, Value>, String)> = BTreeMap::new();
+    let mut no_white_band_stations = std::collections::BTreeSet::new();
+    for row in reader.records() {
+        let row = row?;
+        let field = |name: &str| {
+            column(name)
+                .and_then(|index| row.get(index))
+                .unwrap_or("")
+                .trim()
+        };
+        let time = row.get(time_column).unwrap_or("").trim();
+        let yard = station_column
+            .and_then(|index| row.get(index))
+            .unwrap_or(station)
+            .trim();
+        if time.is_empty() || yard.is_empty() || !yard.starts_with(station) {
+            continue;
+        }
+        if field("station_name").contains("机务段") && field("source_kind") != "raw_interop" {
+            no_white_band_stations.insert(yard.to_owned());
+        }
+        let source = if field("source_kind") == "raw_interop" {
+            "record"
+        } else {
+            "signal_api"
+        };
+        if long_form {
+            let code = field("state").parse::<i64>().ok();
+            let occupy = field("occupy").parse::<i64>().ok();
+            if code.is_none() && occupy.is_none() {
+                continue;
+            }
+            let id = field("device");
+            if id.is_empty() {
+                continue;
+            }
+            let entry = snapshots
+                .entry((time.to_owned(), yard.to_owned()))
+                .or_insert_with(|| (Map::new(), source.to_owned()));
+            let mut state = json!({"code":code,"quality":if code.is_some() {"known"} else {"unknown"},"conflict":false});
+            if let Some(occupy) = occupy {
+                state["occupy"] = json!(occupy);
+            }
+            entry.0.insert(id.to_owned(), state);
+            continue;
+        }
+        let mut states = Map::new();
+        for (kind, name) in [
+            ("signal", "signal_value_map"),
+            ("switch", "switch_value_map"),
+            ("track", "rail_value_map"),
+        ] {
+            let values: Value = serde_json::from_str(field(name)).unwrap_or(Value::Null);
+            for (name, value) in values.as_object().into_iter().flatten() {
+                let Some(value) = value
+                    .as_i64()
+                    .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+                else {
+                    continue;
+                };
+                let identity = snapshot_identity(yard, name, source == "record");
+                states.insert(
+                    format!("{kind}:{identity}"),
+                    json!({"code":value,"quality":"known","conflict":false}),
+                );
+            }
+        }
+        let occupy: Value = serde_json::from_str(field("switch_occupy_map")).unwrap_or(Value::Null);
+        for (name, value) in occupy.as_object().into_iter().flatten() {
+            let Some(value) = value
+                .as_i64()
+                .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+            else {
+                continue;
+            };
+            let identity = snapshot_identity(yard, name, source == "record");
+            let state = states
+                .entry(format!("switch:{identity}"))
+                .or_insert_with(|| json!({"code":null,"quality":"unknown","conflict":false}));
+            state
+                .as_object_mut()
+                .unwrap()
+                .insert("occupy".into(), json!(value));
+        }
+        snapshots.insert(
+            (time.to_owned(), yard.to_owned()),
+            (states, source.to_owned()),
+        );
+    }
+    let mut latest_by_yard = BTreeMap::new();
+    let mut by_time = BTreeMap::new();
+    for ((time, yard), (states, source)) in snapshots {
+        latest_by_yard.insert(yard, states);
+        let states: Map<String, Value> = latest_by_yard
+            .values()
+            .flat_map(|states| {
+                states
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+            })
+            .collect();
+        by_time.insert(
+            time.clone(),
+            json!({"time":time,"logTime":time,"kind":"full",
+            "sourceFormat":source,"station":station,"stationCode":station,"states":states,
+            "noWhiteBandStations":no_white_band_stations}),
+        );
+    }
+    Ok(by_time.into_values().collect())
+}
+fn snapshot_identity(yard: &str, name: &str, raw: bool) -> String {
+    if name.starts_with(yard) || name.contains('|') || (raw && yard.ends_with("00")) {
+        name.to_owned()
+    } else {
+        format!("{yard}|{name}")
+    }
+}
+
 pub fn write_result(result: &AnalysisResult, output: &Path) -> Result<()> {
     fs::create_dir_all(output)?;
     fs::write(output.join("replay.json"), serde_json::to_vec(result)?)?;
@@ -431,18 +604,21 @@ pub fn write_result(result: &AnalysisResult, output: &Path) -> Result<()> {
         serde_json::to_vec_pretty(&result.summary)?,
     )?;
     let mut csv = csv::Writer::from_path(output.join("frame_state_maps.csv"))?;
-    csv.write_record(["frame", "time", "device", "kind", "name", "state"])?;
+    csv.write_record(["frame", "time", "device", "kind", "name", "state", "occupy"])?;
     for (index, frame) in result.frames.iter().enumerate() {
         for device in &result.devices {
             let id = device["id"].as_str().unwrap_or_default();
-            if let Some(code) = frame["states"][id]["code"].as_i64() {
+            let code = frame["states"][id]["code"].as_i64();
+            let occupy = frame["states"][id]["occupy"].as_i64();
+            if code.is_some() || occupy.is_some() {
                 csv.write_record([
                     index.to_string(),
                     frame["time"].as_str().unwrap_or_default().into(),
                     id.into(),
                     device["kind"].as_str().unwrap_or_default().into(),
                     device["name"].as_str().unwrap_or_default().into(),
-                    code.to_string(),
+                    code.map(|value| value.to_string()).unwrap_or_default(),
+                    occupy.map(|value| value.to_string()).unwrap_or_default(),
                 ])?;
             }
         }
@@ -475,22 +651,217 @@ mod tests {
         assert!(succeeded(&p));
         let r = normalize(&[p], "1234567").unwrap();
         assert_eq!(r.frames.len(), 1);
-        assert_eq!(r.frames[0]["states"]["signal:S"]["code"], 1);
+        assert_eq!(r.frames[0]["states"]["signal:1234567|S"]["code"], 1);
         assert_eq!(r.devices.len(), 2);
     }
     #[test]
     fn grouped_yard_response_matches_station_prefix_and_preserves_yard() {
         let payload = json!({"code":200,"data":[{"staCode":"123456701","dataList":[{"time":101,"lightValueMap":{"S":1}}]}]});
         let result = normalize(&[payload], "1234567").unwrap();
-        assert_eq!(result.frames[0]["station"], "123456701");
+        assert_eq!(result.frames[0]["station"], "1234567");
         assert_eq!(result.devices[0]["station"], "123456701");
     }
     #[test]
-    fn repeated_names_across_yards_are_rejected() {
-        let payload = json!({"code":200,"data":[{"staCode":"123456701","dataList":[{"time":101,"lightValueMap":{"S":1}}]},{"staCode":"123456702","dataList":[{"time":102,"lightValueMap":{"S":2}}]}]});
-        let error = normalize(&[payload], "1234567").unwrap_err().to_string();
-        assert!(error.contains("跨场同名"));
+    fn yard_snapshots_replace_own_states_and_keep_other_yards() {
+        let payload = json!({"data":[
+            {"staCode":"123456702", "time":101, "lightValueMap":{"X":2}},
+            {"staCode":"123456701", "time":100, "lightValueMap":{"S":1,"D":4}},
+            {"staCode":"123456701", "time":102, "lightValueMap":{"S":2}}
+        ]});
+        let result = normalize(&[payload], "1234567").unwrap();
+        assert_eq!(result.frames[0]["states"]["signal:123456701|S"]["code"], 1);
+        assert_eq!(result.frames[1]["states"]["signal:123456701|S"]["code"], 1);
+        assert_eq!(result.frames[1]["states"]["signal:123456702|X"]["code"], 2);
+        assert_eq!(result.frames[2]["states"]["signal:123456702|X"]["code"], 2);
+        assert_eq!(result.frames[2]["states"]["signal:123456701|S"]["code"], 2);
+        assert!(result.frames[2]["states"]
+            .get("signal:123456701|D")
+            .is_none());
     }
+    #[test]
+    fn independent_switch_occupancy_and_empty_station_are_retained() {
+        let payload = json!({"data":[
+            {"staCode":null,"time":100,"switchOccupyMap":{"1":1}},
+            {"staCode":"", "time":101,"switchValueMap":{"1":2},"switchOccupyMap":{"1":0}}
+        ]});
+        let result = normalize(&[payload], "1234567").unwrap();
+        assert_eq!(result.frames.len(), 2);
+        assert_eq!(result.frames[0]["station"], "1234567");
+        assert_eq!(result.frames[0]["states"]["switch:1234567|1"]["occupy"], 1);
+        assert!(result.frames[0]["states"]["switch:1234567|1"]["code"].is_null());
+        assert_eq!(result.frames[1]["states"]["switch:1234567|1"]["code"], 2);
+        assert_eq!(result.frames[1]["states"]["switch:1234567|1"]["occupy"], 0);
+        assert_eq!(result.devices.len(), 1);
+    }
+    #[test]
+    fn original_snapshot_csv_composes_yards_and_preserves_name_scope() {
+        let path =
+            std::env::temp_dir().join(format!("signal-original-csv-{}.csv", std::process::id()));
+        let mut writer = csv::Writer::from_path(&path).unwrap();
+        writer
+            .write_record([
+                "station_code",
+                "time",
+                "signal_value_map",
+                "switch_value_map",
+                "rail_value_map",
+                "switch_occupy_map",
+                "source_kind",
+            ])
+            .unwrap();
+        writer
+            .write_record([
+                "123456701",
+                "2026-11-03 10:00:00",
+                r#"{"S":1}"#,
+                "{}",
+                "{}",
+                r#"{"1":1}"#,
+                "signal_api",
+            ])
+            .unwrap();
+        writer
+            .write_record([
+                "123456702",
+                "2026-11-03 10:00:00",
+                r#"{"S":2}"#,
+                "{}",
+                "{}",
+                "{}",
+                "signal_api",
+            ])
+            .unwrap();
+        writer
+            .write_record([
+                "123456701",
+                "2026-11-03 10:01:00",
+                "{}",
+                "{}",
+                "{}",
+                "{}",
+                "signal_api",
+            ])
+            .unwrap();
+        writer.flush().unwrap();
+        let frames = load_frame_state_maps(&path, "1234567").unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0]["states"]["signal:123456701|S"]["code"], 1);
+        assert_eq!(frames[0]["states"]["signal:123456702|S"]["code"], 2);
+        assert_eq!(frames[0]["states"]["switch:123456701|1"]["occupy"], 1);
+        assert!(frames[1]["states"].get("signal:123456701|S").is_none());
+        assert_eq!(frames[1]["states"]["signal:123456702|S"]["code"], 2);
+    }
+    #[test]
+    fn rust_long_snapshot_csv_remains_loadable() {
+        let path = std::env::temp_dir().join(format!("signal-long-csv-{}.csv", std::process::id()));
+        std::fs::write(&path, "frame,time,device,kind,name,state\n0,2026-11-03 10:00:00,signal:S,signal,S,1\n0,2026-11-03 10:00:00,switch:1,switch,1,2\n").unwrap();
+        let frames = load_frame_state_maps(&path, "1234567").unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["states"]["signal:S"]["code"], 1);
+        assert_eq!(frames[0]["states"]["switch:1"]["code"], 2);
+    }
+    #[test]
+    fn locomotive_depot_white_band_metadata_does_not_change_raw_state() {
+        let path =
+            std::env::temp_dir().join(format!("signal-no-white-csv-{}.csv", std::process::id()));
+        let mut writer = csv::Writer::from_path(&path).unwrap();
+        writer
+            .write_record([
+                "station_code",
+                "station_name",
+                "time",
+                "rail_value_map",
+                "source_kind",
+            ])
+            .unwrap();
+        writer
+            .write_record([
+                "123456701",
+                "测试机务段",
+                "2026-11-03 10:00:00",
+                r#"{"1DG":2}"#,
+                "signal_api",
+            ])
+            .unwrap();
+        writer
+            .write_record([
+                "123456702",
+                "其他机务段",
+                "2026-11-03 10:00:00",
+                r#"{"2DG":2}"#,
+                "raw_interop",
+            ])
+            .unwrap();
+        writer.flush().unwrap();
+        let frames = load_frame_state_maps(&path, "1234567").unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(frames[0]["noWhiteBandStations"], json!(["123456701"]));
+        assert_eq!(frames[0]["states"]["track:123456701|1DG"]["code"], 2);
+        assert_eq!(frames[0]["states"]["track:123456702|2DG"]["code"], 2);
+    }
+    #[test]
+    fn long_csv_round_trip_retains_independent_switch_occupancy() {
+        let root =
+            std::env::temp_dir().join(format!("signal-occupy-round-trip-{}", std::process::id()));
+        let payload = json!({"data":[{"time":100,"switchOccupyMap":{"1":1}}]});
+        let result = normalize(&[payload], "1234567").unwrap();
+        write_result(&result, &root).unwrap();
+        let frames = load_frame_state_maps(&root.join("frame_state_maps.csv"), "1234567").unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0]["states"]["switch:1234567|1"]["code"].is_null());
+        assert_eq!(frames[0]["states"]["switch:1234567|1"]["occupy"], 1);
+    }
+    #[test]
+    fn repeated_names_across_yards_are_preserved_and_composed_at_same_time() {
+        let payload = json!({"data":[
+            {"staCode":"123456701","time":100,"signalValueMap":{"SL10":1},"switchValueMap":{"1":2},"switchOccupyMap":{"1":0}},
+            {"staCode":"123456702","time":100,"signalValueMap":{"SL10":3},"switchValueMap":{"1":3},"switchOccupyMap":{"1":1}},
+            {"staCode":"123456701","time":101,"signalValueMap":{"SL10":2}}
+        ]});
+        let result = normalize(&[payload], "1234567").unwrap();
+        assert_eq!(result.frames.len(), 2);
+        assert_eq!(result.devices.len(), 4);
+        assert_eq!(
+            result.frames[0]["states"]["signal:123456701|SL10"]["code"],
+            1
+        );
+        assert_eq!(
+            result.frames[0]["states"]["signal:123456702|SL10"]["code"],
+            3
+        );
+        assert_eq!(
+            result.frames[0]["states"]["switch:123456702|1"]["occupy"],
+            1
+        );
+        assert_eq!(
+            result.frames[1]["states"]["signal:123456701|SL10"]["code"],
+            2
+        );
+        assert_eq!(
+            result.frames[1]["states"]["signal:123456702|SL10"]["code"],
+            3
+        );
+        assert!(result.frames[1]["states"]
+            .get("switch:123456701|1")
+            .is_none());
+        assert_eq!(result.frames[1]["states"]["switch:123456702|1"]["code"], 3);
+        let directory = std::env::temp_dir().join(format!(
+            "signal-duplicate-yard-roundtrip-{}",
+            std::process::id()
+        ));
+        write_result(&result, &directory).unwrap();
+        let restored =
+            load_frame_state_maps(&directory.join("frame_state_maps.csv"), "1234567").unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored[0]["states"]["signal:123456701|SL10"]["code"], 1);
+        assert_eq!(restored[0]["states"]["signal:123456702|SL10"]["code"], 3);
+        assert_eq!(restored[1]["states"]["switch:123456702|1"]["occupy"], 1);
+    }
+
     #[test]
     fn local_mock_login_and_signed_fetch() {
         use std::io::{BufRead, BufReader, Write};
@@ -542,7 +913,7 @@ mod tests {
         };
         let result = fetch(&endpoint, "1234567", 100, 200).unwrap();
         assert_eq!(result.frames.len(), 1);
-        assert_eq!(result.frames[0]["states"]["signal:S"]["code"], 1);
+        assert_eq!(result.frames[0]["states"]["signal:1234567|S"]["code"], 1);
         server.join().unwrap();
     }
     #[test]

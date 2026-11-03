@@ -34,17 +34,22 @@ fn map_signals(options: &AnalysisOptions) -> HashSet<(String, String)> {
         return signals;
     };
     let Ok(mut statement) =
-        db.prepare("SELECT stcode,name FROM t_signal_comm WHERE COALESCE(code,'')<>''")
+        db.prepare("SELECT stcode,name,code FROM t_signal_comm WHERE COALESCE(code,'')<>''")
     else {
         return signals;
     };
-    let Ok(rows) =
-        statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-    else {
+    let Ok(rows) = statement.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    }) else {
         return signals;
     };
-    for row in rows.flatten() {
-        signals.insert(row);
+    for (yard, name, code) in rows.flatten() {
+        signals.insert((yard.clone(), name));
+        signals.insert((yard, code));
     }
     signals
 }
@@ -77,7 +82,8 @@ fn diagnostics(options: &AnalysisOptions, result: &AnalysisResult) -> Vec<Value>
                 .as_str()
                 .or_else(|| frame["station"].as_str())
                 .unwrap_or(station);
-            if !station.is_empty() && frame_station != station {
+            if !station.is_empty() && frame_station != station && frame["states"].get(id).is_none()
+            {
                 continue;
             }
             if !["yd", "tdcs", "signal_api"]
@@ -275,7 +281,10 @@ pub fn augment(options: &AnalysisOptions, result: &mut AnalysisResult) -> Result
                 issue["station"]
                     .as_str()
                     .is_some_and(|expected| s != expected)
-            }) {
+            }) && frame["states"]
+                .get(issue["device"].as_str().unwrap_or_default())
+                .is_none()
+            {
                 continue;
             }
             if !frame["anomalies"].is_array() {
@@ -317,6 +326,37 @@ mod tests {
     fn result(kind: &str, states: &[(i64, i64)], source: &str, mapped: bool) -> AnalysisResult {
         let id = format!("{kind}:S");
         AnalysisResult{devices:vec![json!({"id":id,"kind":kind,"name":"S","station":"123456701","code":if mapped {"12345670101"}else{""}})],frames:states.iter().map(|(seconds,value)|json!({"time":chrono::DateTime::from_timestamp(*seconds,0).unwrap().format("%Y-%m-%d %H:%M:%S%.3f").to_string(),"sourceFormat":source,"stationCode":"123456701","states":{&id:{"code":value}}})).collect(),summary:json!({"anomalies":0})}
+    }
+    #[test]
+    fn normalized_api_same_name_signals_have_independent_open_timeouts() {
+        let payload = json!({"data":[
+            {"staCode":"123456701","time":100,"signalValueMap":{"SL10":2}},
+            {"staCode":"123456702","time":100,"signalValueMap":{"SL10":1}},
+            {"staCode":"123456701","time":401,"signalValueMap":{"SL10":2}},
+            {"staCode":"123456702","time":401,"signalValueMap":{"SL10":1}}
+        ]});
+        let result = crate::history::normalize(&[payload], "1234567").unwrap();
+        let issues = diagnostics(&options(), &result);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0]["device"], "signal:123456701|SL10");
+        assert_eq!(issues[0]["durationSeconds"], 301.);
+    }
+    #[test]
+    fn composed_station_frames_audit_each_same_name_device_independently() {
+        let mut result = result("signal", &[(0, 2), (301, 2)], "signal_api", true);
+        result.devices = vec![
+            json!({"id":"signal:123456701|S","kind":"signal","name":"S","station":"123456701","code":"123456701030001"}),
+            json!({"id":"signal:123456702|S","kind":"signal","name":"S","station":"123456702","code":"123456702030001"}),
+        ];
+        for frame in &mut result.frames {
+            frame["stationCode"] = json!("1234567");
+            frame["states"] =
+                json!({"signal:123456701|S":{"code":2},"signal:123456702|S":{"code":1}});
+        }
+        let issues = diagnostics(&options(), &result);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0]["device"], "signal:123456701|S");
+        assert_eq!(issues[0]["category"], "信号持续开放/日志未见关闭");
     }
     #[test]
     fn toggle_requires_three_transitions_inside_five_seconds() {

@@ -46,7 +46,7 @@ struct Settings {
     tuning: signal_replay_core::AnalysisTuning,
     endpoint: usize,
     start_time: String,
-    end_time: String,
+    api_minutes: i64,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -64,18 +64,18 @@ impl Default for Settings {
             occupied_timeout: 600,
             tuning: signal_replay_core::AnalysisTuning::default(),
             endpoint: 0,
-            start_time: (chrono::Utc::now() - chrono::Duration::minutes(360))
-                .with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap())
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string(),
-            end_time: chrono::Utc::now()
-                .with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap())
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string(),
+            start_time: current_api_time(),
+            api_minutes: 30,
         }
     }
 }
 enum Event {
+    LoadWarning(String),
+    ConfigStations(
+        (String, String, usize, usize),
+        String,
+        Result<Vec<signal_replay_core::ConfigStation>, String>,
+    ),
     Search(usize, u64, SearchKey, Vec<usize>),
     Stations(
         u64,
@@ -85,7 +85,7 @@ enum Event {
         Vec<Table>,
         Vec<Value>,
         Value,
-        Result<station_map::StationMap, String>,
+        Result<Box<station_map::StationMap>, String>,
     ),
     Csv(usize, Result<Table, String>),
     Analysis(Result<Value, String>),
@@ -132,6 +132,7 @@ struct App {
     summary: Value,
     frames: Vec<Value>,
     frame: usize,
+    playback_nodes: Vec<usize>,
     route_reference_frame: Option<usize>,
     playing: bool,
     tick: Instant,
@@ -156,6 +157,8 @@ struct App {
     station_query_id: u64,
     station_candidates: Vec<signal_replay_core::stations::Station>,
     station_highlight: usize,
+    station_ime_active: bool,
+    config_station_key: Option<(String, String, usize, usize)>,
 }
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -234,6 +237,10 @@ impl App {
             .unwrap_or_default();
         settings.source = settings.source.min(2);
         settings.format = settings.format.min(3);
+        settings.api_minutes = settings.api_minutes.clamp(1, 10080);
+        if signal_replay_core::history::parse_local_time(&settings.start_time).is_err() {
+            settings.start_time = current_api_time();
+        }
         let (tx, rx) = mpsc::channel();
         Self {
             settings,
@@ -252,6 +259,7 @@ impl App {
             summary: Value::Null,
             frames: vec![],
             frame: 0,
+            playback_nodes: Vec::new(),
             route_reference_frame: None,
             playing: false,
             tick: Instant::now(),
@@ -278,6 +286,8 @@ impl App {
             station_query_id: 0,
             station_candidates: vec![],
             station_highlight: 0,
+            station_ime_active: false,
+            config_station_key: None,
         }
     }
     fn log(&mut self, s: String) {
@@ -302,12 +312,17 @@ impl App {
             if !self.api_password.is_empty() {
                 endpoint.password = self.api_password.clone();
             }
-            let start = signal_replay_core::history::parse_local_time(&self.settings.start_time);
-            let end = signal_replay_core::history::parse_local_time(&self.settings.end_time);
-            let (start, end) = match (start, end) {
-                (Ok(s), Ok(e)) if e > s => (s, e),
-                _ => {
-                    self.log("请输入有效的开始/结束时间：YYYY-MM-DD HH:MM:SS".into());
+            if self.settings.start_time.trim().is_empty() {
+                self.settings.start_time = current_api_time();
+            }
+            let (start, end) = match centered_query_interval(
+                &self.settings.start_time,
+                self.settings.api_minutes,
+                chrono::Utc::now().timestamp(),
+            ) {
+                Ok(interval) => interval,
+                Err(error) => {
+                    self.log(error.to_string());
                     return;
                 }
             };
@@ -325,11 +340,7 @@ impl App {
                     let mut result =
                         signal_replay_core::history::fetch(&endpoint, &station, start, end)?;
 
-                    let map_path = if map_path.is_dir() {
-                        map_path.join(format!("{station}.map"))
-                    } else {
-                        map_path
-                    };
+                    let map_path = signal_replay_core::resolve_map_path(&map_path, &station)?;
                     let options = signal_replay_core::AnalysisOptions {
                         tuning,
                         track_occupied_timeout: timeout,
@@ -405,10 +416,12 @@ impl App {
                     }
                 }
             }
-            let map_path = if map_path.is_dir() {
-                map_path.join(format!("{station}.map"))
-            } else {
-                map_path
+            let map_path = match signal_replay_core::resolve_map_path(&map_path, &station) {
+                Ok(path) => path,
+                Err(error) => {
+                    let _ = tx.send(Event::Analysis(Err(error.to_string())));
+                    return;
+                }
             };
             opts.map_path = Some(map_path.clone());
             opts.map_devices =
@@ -427,7 +440,7 @@ impl App {
         self.busy = true;
         self.log("正在后台载入结果与地图…".into());
         std::thread::spawn(move || {
-            let tables = TABS
+            let tables: Vec<Table> = TABS
                 .iter()
                 .map(|(_, file)| {
                     if file.is_empty() {
@@ -440,25 +453,79 @@ impl App {
                 .collect();
             let payload = std::fs::read(root.join("replay.json"))
                 .ok()
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            let summary = payload
+                .as_ref()
+                .map(|p| p["summary"].clone())
+                .filter(|s| !s.is_null())
+                .or_else(|| {
+                    std::fs::read(root.join("summary.json"))
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                })
                 .unwrap_or_default();
-            let frames = payload
-                .get("frames")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let path = if map_path.is_dir() {
-                map_path.join(format!("{station}.map"))
+            let station = summary["station_prefix"]
+                .as_str()
+                .filter(|code| !code.is_empty())
+                .map(str::to_owned)
+                .unwrap_or(station);
+            let mut frames = if let Some(frames) =
+                payload.as_ref().and_then(|p| p["frames"].as_array())
+            {
+                frames.clone()
+            } else if root.join("frame_state_maps.csv").is_file() {
+                match signal_replay_core::history::load_frame_state_maps(
+                    &root.join("frame_state_maps.csv"),
+                    &station,
+                ) {
+                    Ok(frames) => frames,
+                    Err(error) => {
+                        let _ = tx.send(Event::LoadWarning(format!("设备状态载入失败：{error}")));
+                        vec![]
+                    }
+                }
+            } else {
+                vec![]
+            };
+            if frames.is_empty() {
+                frames = replay_from_events(&tables, &station);
+            }
+            attach_replay_anomalies(&mut frames, &tables[7], &station);
+            let map_path = if map_path.as_os_str().is_empty() {
+                PathBuf::from(summary["map"].as_str().unwrap_or(""))
             } else {
                 map_path
             };
-            let map = station_map::StationMap::load(&path, &station);
-            let _ = tx.send(Event::Loaded(
-                tables,
-                frames,
-                payload["summary"].clone(),
-                map,
-            ));
+            let map = signal_replay_core::resolve_map_path(&map_path, &station)
+                .map_err(|error| error.to_string())
+                .and_then(|path| station_map::StationMap::load(&path, &station))
+                .map(|mut map| {
+                    let mut devices = payload
+                        .as_ref()
+                        .and_then(|p| p["devices"].as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    if let Some(cache) = std::fs::read(root.join("code_map_cache.json"))
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                    {
+                        for (yard, values) in cache.as_object().into_iter().flatten() {
+                            if yard.starts_with(&station) {
+                                for name in values["12"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(Value::as_str)
+                                {
+                                    devices.push(serde_json::json!({"kind":"track", "name":name}));
+                                }
+                            }
+                        }
+                    }
+                    map.set_configured_devices(&devices);
+                    map
+                });
+            let _ = tx.send(Event::Loaded(tables, frames, summary, map.map(Box::new)));
         });
     }
     fn replay(&mut self, ui: &mut egui::Ui) {
@@ -471,11 +538,34 @@ impl App {
             self.tick = Instant::now();
         }
         let title = self.map.station_title();
+        let nodes = self.playback_nodes.clone();
+        let node_index = nodes
+            .partition_point(|&index| index <= self.frame)
+            .saturating_sub(1);
+        let station_mode = self.route_reference_frame.is_none();
         egui::ScrollArea::horizontal()
             .id_salt("map_toolbar")
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.strong(format!("{}（全站设备回放）", title));
+                    let warning = if self
+                        .frames
+                        .get(self.frame)
+                        .and_then(|f| f["anomalies"].as_array())
+                        .is_some_and(|a| !a.is_empty())
+                    {
+                        " ⚠"
+                    } else {
+                        ""
+                    };
+                    ui.strong(format!(
+                        "{}{warning}（{}）",
+                        title,
+                        if station_mode {
+                            "全站设备回放"
+                        } else {
+                            "进路回放"
+                        }
+                    ));
                     for (color, label) in [
                         (Color32::RED, "红光带/占用"),
                         (Color32::from_rgb(155, 107, 223), "YD进路（紫色）"),
@@ -490,9 +580,18 @@ impl App {
                         .add_enabled(self.frame > 0, egui::Button::new("前一帧"))
                         .clicked()
                     {
-                        self.frame = self.frame.saturating_sub(1);
+                        self.playing = false;
+                        self.frame = nodes
+                            .iter()
+                            .copied()
+                            .rev()
+                            .find(|&index| index < self.frame)
+                            .unwrap_or(0);
                     }
-                    if ui.button("当前帧").clicked() {
+                    if ui
+                        .add_enabled(!self.frames.is_empty(), egui::Button::new("当前帧"))
+                        .clicked()
+                    {
                         self.playing = false;
                         if let Some(reference) = self.route_reference_frame {
                             self.frame = reference.min(self.frames.len().saturating_sub(1));
@@ -505,12 +604,15 @@ impl App {
                         )
                         .clicked()
                     {
-                        self.frame = (self.frame + 1).min(self.frames.len() - 1);
+                        self.playing = false;
+                        if let Some(next) = next_changed_frame(&self.frames, self.frame) {
+                            self.frame = next;
+                        }
                     }
                     if ui
                         .add_enabled(
-                            !self.frames.is_empty(),
-                            egui::Button::new(if self.playing {
+                            !self.frames.is_empty() && !station_mode,
+                            egui::Button::new(if self.playing && !station_mode {
                                 "Ⅱ 暂停播放"
                             } else {
                                 "▶ 自动播放"
@@ -521,13 +623,33 @@ impl App {
                         self.playing = !self.playing;
                         self.tick = Instant::now();
                     }
-                    if ui.button("▶ 全站设备回放").clicked() {
-                        self.map.clear_route();
-                        self.route_reference_frame = None;
-                        self.playing = !self.playing;
+                    if ui
+                        .add_enabled(
+                            !nodes.is_empty(),
+                            egui::Button::new(if self.playing && station_mode {
+                                "Ⅱ 暂停全站回放"
+                            } else {
+                                "▶ 全站设备回放"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        if station_mode && self.playing {
+                            self.playing = false;
+                        } else {
+                            self.map.clear_route();
+                            self.route_reference_frame = None;
+                            if next_changed_frame(&self.frames, self.frame).is_none() {
+                                self.frame = nodes.first().copied().unwrap_or(0);
+                            }
+                            self.playing = true;
+                        }
                         self.tick = Instant::now();
                     }
-                    if ui.button("适配进路").clicked() {
+                    if ui
+                        .add_enabled(!station_mode, egui::Button::new("适配进路"))
+                        .clicked()
+                    {
                         self.map.fit_route();
                     }
                     if ui.button("全站视图").clicked() {
@@ -536,7 +658,7 @@ impl App {
                 });
             });
         let height = (ui.available_height() - 76.).max(160.);
-        let detail_width = (ui.available_width() * 0.25).clamp(260., 360.);
+        let detail_width = 330.;
         ui.horizontal_top(|ui| {
             let map_width = (ui.available_width() - detail_width - 10.).max(180.);
             ui.allocate_ui(egui::vec2(map_width, height), |ui| {
@@ -556,8 +678,8 @@ impl App {
                             RichText::new(format!(
                                 "{} · 回放帧 {}/{} · 原始设备状态快照",
                                 title,
-                                self.frame + usize::from(!self.frames.is_empty()),
-                                self.frames.len()
+                                usize::from(!nodes.is_empty()) + node_index,
+                                nodes.len()
                             ))
                             .color(Color32::from_rgb(105, 127, 151)),
                         );
@@ -579,12 +701,70 @@ impl App {
                                                 ui.label(format!("选中设备：{}", selected));
                                                 ui.separator();
                                             }
+                                            let changes =
+                                                changed_devices(&self.frames, self.frame, "signal");
+                                            ui.label(format!(
+                                                "回放帧索引：{}/{}",
+                                                node_index + 1,
+                                                nodes.len()
+                                            ));
+                                            let signal_nodes: Vec<_> = nodes
+                                                .iter()
+                                                .copied()
+                                                .filter(|&index| {
+                                                    frame_changes(&self.frames, index)[0] > 0
+                                                })
+                                                .collect();
+                                            ui.label(format!(
+                                                "信号变化时间点索引：{}/{}",
+                                                signal_nodes
+                                                    .partition_point(|&index| index <= self.frame),
+                                                signal_nodes.len()
+                                            ));
+                                            ui.label(format!(
+                                                "本帧变化信号：{}",
+                                                if changes.is_empty() {
+                                                    "无信号变化".to_owned()
+                                                } else {
+                                                    changes
+                                                        .iter()
+                                                        .map(|id| self.map.display_name(id))
+                                                        .collect::<Vec<_>>()
+                                                        .join("、")
+                                                }
+                                            ));
+                                            let anomalies = frame["anomalies"].as_array();
+                                            ui.label(format!(
+                                                "本帧异常记录：{}",
+                                                anomalies.map_or(0, Vec::len)
+                                            ));
+                                            if let Some(items) = anomalies.filter(|a| !a.is_empty())
+                                            {
+                                                ui.label("异常记录：");
+                                                for item in items {
+                                                    ui.add(
+                                                        egui::Label::new(anomaly_detail(item))
+                                                            .wrap()
+                                                            .selectable(true),
+                                                    );
+                                                }
+                                            }
+                                            ui.add_space(8.);
                                             for (kind, label) in [
                                                 ("signal", "signalValueMap"),
                                                 ("switch", "switchValueMap"),
                                                 ("track", "railValueMap"),
+                                                ("occupy", "switchOccupyMap"),
                                             ] {
-                                                let values = snapshot_values(frame, kind);
+                                                let mut display_values = std::collections::BTreeMap::<String, String>::new();
+                                                for (identity, value) in snapshot_entries(frame, kind) {
+                                                    let name = self.map.display_name(&identity);
+                                                    let name = if display_values.get(&name).is_some_and(|previous| previous != &value) {
+                                                        format!("{}({})", name, identity.chars().take(9).collect::<String>())
+                                                    } else { name };
+                                                    display_values.insert(name, value);
+                                                }
+                                                let values = display_values.into_iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>();
                                                 ui.add(
                                                     egui::Label::new(format!(
                                                         "{label}: {{{}}}",
@@ -594,19 +774,6 @@ impl App {
                                                     .selectable(true),
                                                 );
                                                 ui.add_space(12.);
-                                            }
-                                            if let Some(items) = frame["anomalies"]
-                                                .as_array()
-                                                .filter(|a| !a.is_empty())
-                                            {
-                                                ui.strong(format!("⚠ 本帧异常：{}", items.len()));
-                                                for item in items {
-                                                    ui.add(
-                                                        egui::Label::new(item.to_string())
-                                                            .wrap()
-                                                            .selectable(true),
-                                                    );
-                                                }
                                             }
                                         } else {
                                             ui.label("等待全站回放");
@@ -629,12 +796,22 @@ impl App {
             ui.label(RichText::new("变化时间点").color(Color32::from_rgb(105, 127, 151)));
             ui.spacing_mut().slider_width = (ui.available_width() - 310.).max(120.);
             if !self.frames.is_empty() {
-                ui.add(
-                    egui::Slider::new(&mut self.frame, 0..=self.frames.len() - 1)
-                        .show_value(false)
-                        .handle_shape(egui::style::HandleShape::Rect { aspect_ratio: 0.7 }),
-                );
-                ui.label(format!("{}/{}", self.frame + 1, self.frames.len()));
+                let mut position = node_index;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut position, 0..=nodes.len().saturating_sub(1))
+                            .show_value(false)
+                            .handle_shape(egui::style::HandleShape::Rect { aspect_ratio: 0.7 }),
+                    )
+                    .on_hover_text("拖动或使用方向键选择一个设备变化时间点")
+                    .changed()
+                {
+                    self.playing = false;
+                    if let Some(&index) = nodes.get(position) {
+                        self.frame = index;
+                    }
+                }
+                ui.label(format!("{}/{}", position + 1, nodes.len()));
                 ui.label(self.frames[self.frame]["time"].as_str().unwrap_or(""));
             } else {
                 let mut empty_position = 0.;
@@ -645,19 +822,109 @@ impl App {
                         .handle_shape(egui::style::HandleShape::Rect { aspect_ratio: 0.7 }),
                 );
                 ui.label("0/0");
+                ui.label("尚无变化时间点");
             }
         });
         let changes = frame_changes(&self.frames, self.frame);
-        ui.label(RichText::new(format!("全站设备回放　状态时刻 {}　本帧变化：信号{}、光带{}、道岔{}　下一帧直接跳至下一次设备变化或异常",self.frames.get(self.frame).and_then(|f|f["time"].as_str()).unwrap_or("尚无变化时间点"),changes[0],changes[2],changes[1])).color(Color32::from_rgb(105,127,151)));
+        let current = self.frames.get(self.frame);
+        let mut labels = Vec::new();
+        let mut total = 0;
+        for (kind, label) in [("signal", "信号"), ("track", "光带"), ("switch", "道岔")] {
+            for identity in changed_devices(&self.frames, self.frame, kind) {
+                total += 1;
+                if labels.len() < 8 {
+                    let value = current
+                        .map(|frame| &frame["states"][format!("{kind}:{identity}")]["code"])
+                        .and_then(Value::as_i64);
+                    let state = match (kind, value) {
+                        ("track", Some(0)) => "空闲".into(),
+                        ("track", Some(1)) => "占用".into(),
+                        ("track", Some(2)) => "锁闭".into(),
+                        ("switch", Some(2)) => "定位".into(),
+                        ("switch", Some(3)) => "反位".into(),
+                        ("switch", Some(4)) => "转换中".into(),
+                        ("signal", Some(1)) => "红灯".into(),
+                        ("signal", Some(2)) => "绿灯".into(),
+                        ("signal", Some(3)) => "白灯".into(),
+                        ("signal", Some(4)) => "蓝灯".into(),
+                        (_, Some(value)) => value.to_string(),
+                        _ => "未知".into(),
+                    };
+                    labels.push(format!(
+                        "{label}{}={state}",
+                        self.map.display_name(&identity)
+                    ));
+                }
+            }
+        }
+        let detail = if labels.is_empty() {
+            "无可识别设备".into()
+        } else {
+            labels.join("、")
+        };
+        let more = if total > labels.len() {
+            format!(" 等{total}项")
+        } else {
+            String::new()
+        };
+        let anomalies = current
+            .and_then(|frame| frame["anomalies"].as_array())
+            .map_or(0, Vec::len);
+        let anomaly_text = if anomalies > 0 {
+            format!("；异常记录 {anomalies}")
+        } else {
+            String::new()
+        };
+        let ended = if !self.frames.is_empty()
+            && next_changed_frame(&self.frames, self.frame).is_none()
+            && !self.playing
+        {
+            "　全站设备回放已结束"
+        } else {
+            ""
+        };
+        ui.label(RichText::new(format!("{}　状态时刻 {}　本帧变化：信号{}、光带{}、道岔{}；{detail}{more}{anomaly_text}　下一帧直接跳至下一次设备变化或异常{ended}",
+            if station_mode { "全站设备回放" } else { "进路回放" }, current.and_then(|frame| frame["time"].as_str()).unwrap_or("尚无变化时间点"), changes[0], changes[2], changes[1]))
+            .color(Color32::from_rgb(105,127,151)));
     }
 }
 impl eframe::App for App {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        // Panel rounding and content overflow can leave narrow uncovered gaps.
+        // Keep the native framebuffer consistent with the desktop surface.
+        Color32::from_rgb(244, 246, 249).to_normalized_gamma_f32()
+    }
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "settings", &self.settings);
     }
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
+                Event::LoadWarning(message) => self.log(message),
+                Event::ConfigStations(key, previous_station, result) => {
+                    let current = (
+                        self.settings.config.clone(),
+                        self.settings.map.clone(),
+                        self.settings.source,
+                        self.settings.format,
+                    );
+                    if key == current && self.settings.station == previous_station {
+                        if let Ok(stations) = result {
+                            if stations.len() == 1 {
+                                let station = &stations[0];
+                                self.settings.station = station.station_code.clone();
+                                self.station_keyword = station.name.clone();
+                                self.station_query_id += 1;
+                                self.station_query = None;
+                                self.station_candidates.clear();
+                                self.log(format!(
+                                    "已按信号配置匹配站场：{}（{}）",
+                                    station.name, station.station_code
+                                ));
+                            }
+                        }
+                    }
+                }
                 Event::Search(tab, id, key, indices) => {
                     let table = &mut self.tables[tab];
                     if table.id == id && table.search_key.as_ref() == Some(&key) {
@@ -671,7 +938,8 @@ impl eframe::App for App {
                             Ok(stations) => {
                                 self.station_candidates = stations;
                                 self.station_highlight = 0;
-                                if !self.station_candidates.is_empty()
+                                if !self.station_ime_active
+                                    && !self.station_candidates.is_empty()
                                     && ctx.memory(|memory| {
                                         memory.has_focus(egui::Id::new("station_search_edit"))
                                     })
@@ -696,6 +964,9 @@ impl eframe::App for App {
                     self.busy = false;
                     self.tables = tables;
                     self.summary = summary;
+                    self.playing = false;
+                    self.route_reference_frame = None;
+                    self.playback_nodes = playback_nodes(&frames);
                     self.frames = frames;
                     self.frame = std::env::args()
                         .collect::<Vec<_>>()
@@ -709,16 +980,32 @@ impl eframe::App for App {
                         .windows(2)
                         .find(|pair| pair[0] == "--tab")
                         .and_then(|pair| pair[1].parse::<usize>().ok())
-                        .unwrap_or(1)
+                        .unwrap_or_else(|| {
+                            if !self.summary["raw_signal_summary"].is_null()
+                                || self.frames.first().is_some_and(|frame| {
+                                    matches!(
+                                        frame["sourceFormat"].as_str(),
+                                        Some("record" | "whole_pack_hex")
+                                    )
+                                })
+                            {
+                                1
+                            } else {
+                                0
+                            }
+                        })
                         .min(TABS.len() - 1);
-                    match map {
-                        Ok(map) => self.map = map,
+                    let map_status = match map {
+                        Ok(map) => {
+                            self.map = *map;
+                            "结果加载完成".to_owned()
+                        }
                         Err(e) => {
                             self.map = Default::default();
-                            self.history.push(format!("地图：{e}"))
+                            format!("结果已加载，平面图载入失败：{e}")
                         }
                     };
-                    self.log("结果加载完成".into());
+                    self.log(map_status);
                 }
                 Event::Analysis(result) => {
                     self.busy = false;
@@ -941,7 +1228,19 @@ impl eframe::App for App {
                                         self.tables[7].rows.len()
                                     } else {
                                         if i == 2 {
-                                            self.summary["actualRoutes"].as_u64().unwrap_or(0)
+                                            self.summary["actualRoutes"]
+                                                .as_u64()
+                                                .or_else(|| self.summary["actual_routes"].as_u64())
+                                                .unwrap_or_else(|| {
+                                                    self.summary["stations"]
+                                                        .as_object()
+                                                        .into_iter()
+                                                        .flatten()
+                                                        .filter_map(|(_, station)| {
+                                                            station["actual_routes"].as_u64()
+                                                        })
+                                                        .sum()
+                                                })
                                                 as usize
                                         } else {
                                             self.tables[0].rows.len()
@@ -1117,6 +1416,29 @@ impl eframe::App for App {
                 });
             self.show_update = open;
         }
+        let key = (
+            self.settings.config.clone(),
+            self.settings.map.clone(),
+            self.settings.source,
+            self.settings.format,
+        );
+        if self.config_station_key.as_ref() != Some(&key) {
+            self.config_station_key = Some(key.clone());
+            if self.settings.source == 2
+                && matches!(self.settings.format, 0 | 2 | 3)
+                && Path::new(&self.settings.config).is_file()
+            {
+                let previous_station = self.settings.station.clone();
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let result =
+                        signal_replay_core::config_stations(Path::new(&key.0), Path::new(&key.1))
+                            .map_err(|error| error.to_string());
+                    let _ = tx.send(Event::ConfigStations(key, previous_station, result));
+                });
+            }
+        }
+        anchor_input_method(ctx);
         if self.update_ready_file.is_some() {
             if !self.update_ready_requested {
                 self.update_ready_requested = true;
@@ -1139,20 +1461,220 @@ impl eframe::App for App {
         }
     }
 }
-fn snapshot_values(frame: &Value, kind: &str) -> Vec<String> {
+fn current_api_time() -> String {
+    chrono::Utc::now()
+        .with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap())
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string()
+}
+
+fn centered_query_interval(time: &str, minutes: i64, now: i64) -> anyhow::Result<(i64, i64)> {
+    anyhow::ensure!(
+        (1..=10080).contains(&minutes),
+        "时间范围应为 1–10080 分钟（中心时间前后各取）"
+    );
+    let center = if time.trim().is_empty() {
+        now
+    } else {
+        signal_replay_core::history::parse_local_time(time)?
+    };
+    let radius = minutes * 60;
+    Ok((center - radius, center + radius))
+}
+
+// Some native IME backends anchor candidates to the supplied input rectangle.
+// Use the caret rather than the editor's layout extent (which can span a panel).
+fn anchor_input_method(ctx: &egui::Context) {
+    let caret = ctx.output_mut(|output| {
+        let ime = output.ime.as_mut()?;
+        ime.rect = ime.cursor_rect;
+        Some(ime.cursor_rect)
+    });
+    if let Some(caret) = caret {
+        ctx.send_viewport_cmd(egui::ViewportCommand::IMERect(caret));
+    }
+}
+
+fn replay_from_events(tables: &[Table], station: &str) -> Vec<Value> {
+    let mut events = std::collections::BTreeMap::<String, Vec<(String, Value)>>::new();
+    for (tab, kind) in [(3, "signal"), (4, "switch"), (5, "track")] {
+        let Some(table) = tables.get(tab) else {
+            continue;
+        };
+        let column = |name: &str| table.headers.iter().position(|header| header == name);
+        let (Some(time_column), Some(value_column)) = (column("time"), column("new_value")) else {
+            continue;
+        };
+        for row in table.rows.iter() {
+            let cell = |name: &str| {
+                column(name)
+                    .and_then(|column| row.get(column))
+                    .map(String::as_str)
+                    .unwrap_or("")
+            };
+            if !cell("station_code").is_empty() && !cell("station_code").starts_with(station) {
+                continue;
+            }
+            let Some(time) = row.get(time_column).filter(|time| !time.is_empty()) else {
+                continue;
+            };
+            let Some(value) = row
+                .get(value_column)
+                .and_then(|value| value.parse::<i64>().ok())
+            else {
+                continue;
+            };
+            let identity = if !cell("object_code").is_empty() {
+                cell("object_code").to_owned()
+            } else if !cell("object_name").is_empty() && !cell("station_code").is_empty() {
+                format!("{}|{}", cell("station_code"), cell("object_name"))
+            } else {
+                cell("object_name").to_owned()
+            };
+            if !identity.is_empty() {
+                events.entry(time.clone()).or_default().push((
+                    format!("{kind}:{identity}"),
+                    serde_json::json!({"code":value}),
+                ));
+            }
+        }
+    }
+    let mut states = serde_json::Map::new();
+    events.into_iter().map(|(time, changes)| {
+        states.extend(changes);
+        serde_json::json!({"time":time, "stationCode":station, "sourceFormat":"events", "states":states.clone()})
+    }).collect()
+}
+
+fn attach_replay_anomalies(frames: &mut Vec<Value>, table: &Table, station: &str) {
+    let Some(time_column) = table.headers.iter().position(|header| header == "time") else {
+        return;
+    };
+    let station_column = table
+        .headers
+        .iter()
+        .position(|header| header == "station_code");
+    frames.sort_by(|a, b| a["time"].as_str().cmp(&b["time"].as_str()));
+    for row in table.rows.iter() {
+        let Some(time) = row.get(time_column).filter(|time| !time.is_empty()) else {
+            continue;
+        };
+        if station_column
+            .and_then(|column| row.get(column))
+            .is_some_and(|code| !code.is_empty() && !code.starts_with(station))
+        {
+            continue;
+        }
+        let index =
+            match frames.binary_search_by(|frame| frame["time"].as_str().unwrap_or("").cmp(time)) {
+                Ok(index) => index,
+                Err(index) if index > 0 => {
+                    let mut frame = frames[index - 1].clone();
+                    frame["time"] = Value::String(time.clone());
+                    frame["anomalies"] = serde_json::json!([]);
+                    frames.insert(index, frame);
+                    index
+                }
+                _ => continue,
+            };
+        // replay.json already contains richer anomaly objects; avoid duplicating exports.
+        if frames[index]["anomalies"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.get("category").is_some() && item.get("object_name").is_none())
+        }) {
+            continue;
+        }
+        let item = Value::Object(
+            table
+                .headers
+                .iter()
+                .cloned()
+                .zip(row.iter().cloned().map(Value::String))
+                .collect(),
+        );
+        if !frames[index]["anomalies"].is_array() {
+            frames[index]["anomalies"] = serde_json::json!([]);
+        }
+        let items = frames[index]["anomalies"].as_array_mut().unwrap();
+        if !items.contains(&item) {
+            items.push(item);
+        }
+    }
+}
+
+fn snapshot_entries(frame: &Value, kind: &str) -> Vec<(String, String)> {
+    let prefix = if kind == "occupy" { "switch" } else { kind };
     frame["states"]
         .as_object()
         .into_iter()
         .flatten()
         .filter_map(|(id, state)| {
-            let name = id.strip_prefix(&format!("{kind}:"))?;
-            Some(format!(
-                "{name}={}",
-                state["code"]
+            let name = id.strip_prefix(&format!("{prefix}:"))?;
+            let value = &state[if kind == "occupy" { "occupy" } else { "code" }];
+            if kind == "occupy" && value.is_null() {
+                return None;
+            }
+            Some((
+                name.to_owned(),
+                value
                     .as_i64()
                     .map(|v| v.to_string())
-                    .unwrap_or_else(|| "未知".into())
+                    .unwrap_or_else(|| "未知".into()),
             ))
+        })
+        .collect()
+}
+fn anomaly_detail(item: &Value) -> String {
+    let text = |key: &str| item[key].as_str().unwrap_or("");
+    let name = ["object_name", "name", "device"]
+        .iter()
+        .map(|key| text(key))
+        .find(|value| !value.is_empty())
+        .unwrap_or("");
+    let detail = ["detail", "message"]
+        .iter()
+        .map(|key| text(key))
+        .find(|value| !value.is_empty())
+        .unwrap_or("");
+    format!(
+        "- {}｜{}｜{}:{}｜{}",
+        text("category"),
+        name,
+        text("source_ip"),
+        item["source_port"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| if item["source_port"].is_null() {
+                String::new()
+            } else {
+                item["source_port"].to_string()
+            }),
+        detail
+    )
+}
+fn changed_devices(frames: &[Value], index: usize, kind: &str) -> Vec<String> {
+    let Some(current) = frames.get(index) else {
+        return vec![];
+    };
+    current["states"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, state)| {
+            let name = id.strip_prefix(&format!("{kind}:"))?;
+            (index == 0 || frames[index - 1]["states"][id] != *state).then(|| name.to_owned())
+        })
+        .collect()
+}
+fn playback_nodes(frames: &[Value]) -> Vec<usize> {
+    (0..frames.len())
+        .filter(|&index| {
+            index == 0
+                || frame_changes(frames, index).iter().any(|&count| count > 0)
+                || frames[index]["anomalies"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty())
         })
         .collect()
 }
@@ -1162,7 +1684,7 @@ fn frame_changes(frames: &[Value], index: usize) -> [usize; 3] {
         return counts;
     };
     for (id, state) in current["states"].as_object().into_iter().flatten() {
-        if index == 0 || frames[index - 1]["states"][id]["code"] != state["code"] {
+        if index == 0 || frames[index - 1]["states"][id] != *state {
             if let Some(i) = ["signal:", "switch:", "track:"]
                 .iter()
                 .position(|prefix| id.starts_with(prefix))
@@ -1366,6 +1888,79 @@ fn main() -> eframe::Result {
 mod table_tests {
     use super::*;
     #[test]
+    fn legacy_event_exports_rebuild_snapshots_and_include_anomaly_nodes() {
+        let mut tables: Vec<Table> = (0..TABS.len()).map(|_| Table::default()).collect();
+        tables[3].headers = vec![
+            "time".into(),
+            "station_code".into(),
+            "object_code".into(),
+            "new_value".into(),
+        ];
+        tables[3].rows = Arc::new(vec![
+            vec![
+                "2026-11-03 12:00:00".into(),
+                "123456701".into(),
+                "123456701D1".into(),
+                "3".into(),
+            ],
+            vec![
+                "2026-11-03 12:01:00".into(),
+                "999999901".into(),
+                "999999901D1".into(),
+                "4".into(),
+            ],
+        ]);
+        let mut frames = replay_from_events(&tables, "1234567");
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["states"]["signal:123456701D1"]["code"], 3);
+        tables[7].headers = vec!["time".into(), "station_code".into(), "category".into()];
+        tables[7].rows = Arc::new(vec![vec![
+            "2026-11-03 12:02:00".into(),
+            "123456701".into(),
+            "持续开放".into(),
+        ]]);
+        attach_replay_anomalies(&mut frames, &tables[7], "1234567");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[1]["states"], frames[0]["states"]);
+        assert_eq!(playback_nodes(&frames), vec![0, 1]);
+    }
+    #[test]
+    fn query_interval_extends_both_sides_of_center() {
+        let center = signal_replay_core::history::parse_local_time("2026-11-03 12:00:00").unwrap();
+        let expected = (center - 360 * 60, center + 360 * 60);
+        assert_eq!(
+            centered_query_interval("2026-11-03 12:00:00", 360, 0).unwrap(),
+            expected
+        );
+        assert_eq!(
+            centered_query_interval("  ", 360, center).unwrap(),
+            expected
+        );
+        assert!(centered_query_interval("invalid", 360, center).is_err());
+        assert!(centered_query_interval("", 0, center).is_err());
+    }
+    #[test]
+    fn input_method_candidates_anchor_to_caret() {
+        let ctx = egui::Context::default();
+        let caret = egui::Rect::from_min_size(egui::pos2(138., 420.), egui::vec2(1., 18.));
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            ctx.output_mut(|output| {
+                output.ime = Some(egui::output::IMEOutput {
+                    rect: egui::Rect::from_min_max(egui::pos2(100., 400.), egui::pos2(380., 1200.)),
+                    cursor_rect: caret,
+                })
+            });
+            anchor_input_method(ctx);
+        });
+        assert_eq!(output.platform_output.ime.unwrap().rect, caret);
+        assert!(output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .iter()
+            .any(
+                |command| matches!(command, egui::ViewportCommand::IMERect(rect) if *rect == caret)
+            ));
+    }
+    #[test]
     fn playback_skips_identical_snapshots_and_keeps_anomalies() {
         let frames = vec![
             serde_json::json!({"states":{"switch:5":{"code":2}}}),
@@ -1375,8 +1970,21 @@ mod table_tests {
         ];
         assert_eq!(next_changed_frame(&frames, 0), Some(2));
         assert_eq!(next_changed_frame(&frames, 2), Some(3));
-        assert_eq!(snapshot_values(&frames[2], "switch"), vec!["5=3"]);
+        assert_eq!(
+            snapshot_entries(&frames[2], "switch"),
+            vec![("5".into(), "3".into())]
+        );
         assert_eq!(frame_changes(&frames, 2), [0, 1, 0]);
+        assert_eq!(playback_nodes(&frames), vec![0, 2, 3]);
+        let occupy_only = vec![
+            serde_json::json!({"states":{"switch:5":{"code":2,"occupy":0}}}),
+            serde_json::json!({"states":{"switch:5":{"code":2,"occupy":1}}}),
+        ];
+        assert_eq!(next_changed_frame(&occupy_only, 0), Some(1));
+        assert_eq!(
+            snapshot_entries(&occupy_only[1], "occupy"),
+            vec![("5".into(), "1".into())]
+        );
     }
     #[test]
     fn matrix_search_only_uses_metadata_and_respects_match_mode() {

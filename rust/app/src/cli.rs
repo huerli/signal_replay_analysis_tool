@@ -151,9 +151,15 @@ fn analyze(args: &[String]) -> Result<(), String> {
         return Err("指定地图时必须同时指定 --station-code".into());
     }
     let map = if !get("--map").is_empty() {
-        Some(PathBuf::from(get("--map")))
+        Some(
+            signal_replay_core::resolve_map_path(Path::new(&get("--map")), &station)
+                .map_err(|error| error.to_string())?,
+        )
     } else if !get("--map-dir").is_empty() {
-        Some(PathBuf::from(get("--map-dir")).join(format!("{station}.map")))
+        Some(
+            signal_replay_core::resolve_map_path(Path::new(&get("--map-dir")), &station)
+                .map_err(|error| error.to_string())?,
+        )
     } else {
         None
     };

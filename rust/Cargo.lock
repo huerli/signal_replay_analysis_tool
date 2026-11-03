@@ -1005,10 +1005,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "624659a2e972a46f4d5f646557906c55f1cd5a0836eddbe610fdf1afba1b4226"
 dependencies = [
  "ahash",
+ "chrono",
  "egui",
  "enum-map",
  "log",
  "profiling",
+ "serde",
 ]
 
 [[package]]

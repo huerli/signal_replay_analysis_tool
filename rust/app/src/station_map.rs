@@ -21,6 +21,7 @@ pub struct StationMap {
     text_size: f32,
     label_threshold: f32,
     track_requirements: HashMap<String, Vec<(String, i64)>>,
+    configured_tracks: HashSet<String>,
 }
 #[derive(Default)]
 struct Feature {
@@ -29,6 +30,7 @@ struct Feature {
     name: String,
     parts: Vec<Vec<[f64; 2]>>,
     location: String,
+    source_code: String,
     function_type: i64,
     angle: f64,
     posi_side: i64,
@@ -37,9 +39,40 @@ struct Feature {
     category: i64,
     surveying: bool,
 }
+fn table_exists(db: &rusqlite::Connection, name: &str) -> Result<bool, String> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [name],
+        |row| row.get(0),
+    )
+    .map_err(|error| format!("读取地图表结构失败：{error}"))
+}
+
+fn fitted_bounds(bounds: [f64; 4], route: bool, station: [f64; 4]) -> [f64; 4] {
+    let span = (bounds[2] - bounds[0])
+        .max(bounds[3] - bounds[1])
+        .max(0.001);
+    let padding = if route {
+        span.max((station[2] - station[0]).max(station[3] - station[1]) / 200.) * 0.25
+    } else {
+        span * 0.04
+    };
+    [
+        bounds[0] - padding,
+        bounds[1] - padding,
+        bounds[2] + padding,
+        bounds[3] + padding,
+    ]
+}
+
 fn columns(db: &rusqlite::Connection, table: &str) -> HashSet<String> {
     db.prepare(&format!("PRAGMA table_info({table})"))
-        .and_then(|mut s| s.query_map([], |r| r.get(1))?.collect())
+        .and_then(|mut s| {
+            s.query_map([], |r| {
+                r.get::<_, String>(1).map(|name| name.to_lowercase())
+            })?
+            .collect()
+        })
         .unwrap_or_default()
 }
 fn col(cols: &HashSet<String>, alias: &str, name: &str) -> String {
@@ -57,6 +90,86 @@ impl StationMap {
             self.title.clone()
         }
     }
+    pub fn display_name(&self, identity: &str) -> String {
+        self.features
+            .iter()
+            .find(|feature| {
+                feature.kind != "标签"
+                    && (feature.code == identity
+                        || feature.name == identity
+                        || identity.split_once('|').is_some_and(|(yard, name)| {
+                            feature.code.starts_with(yard) && feature.name == name
+                        }))
+            })
+            .map(|feature| {
+                if feature.name.is_empty() {
+                    identity.into()
+                } else {
+                    feature.name.clone()
+                }
+            })
+            .unwrap_or_else(|| identity.rsplit('|').next().unwrap_or(identity).into())
+    }
+    pub fn set_configured_devices(&mut self, devices: &[Value]) {
+        self.configured_tracks = devices
+            .iter()
+            .filter(|device| {
+                matches!(
+                    device["kind"].as_str(),
+                    Some("track" | "railway" | "轨道电路")
+                )
+            })
+            .flat_map(|device| {
+                ["code", "name"]
+                    .into_iter()
+                    .filter_map(|field| device[field].as_str().map(str::to_owned))
+            })
+            .collect();
+    }
+
+    fn displayed_track_state(&self, feature: &Feature, frame: Option<&Value>) -> Option<i64> {
+        let direct = device_state(frame, feature);
+        if direct == Some(2)
+            && frame
+                .and_then(|frame| frame["noWhiteBandStations"].as_array())
+                .is_some_and(|stations| {
+                    stations
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|station| feature.code.starts_with(station))
+                })
+        {
+            return Some(0);
+        }
+        if matches!(direct, Some(0 | 1 | 2 | 4)) {
+            return direct;
+        }
+        let mut locked = false;
+        for (switch_code, _) in self
+            .track_requirements
+            .get(&feature.code)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(switch) = self
+                .features
+                .iter()
+                .find(|candidate| candidate.kind == "道岔" && candidate.code == *switch_code)
+            {
+                match device_field(frame, switch, "occupy") {
+                    Some(1) => return Some(1),
+                    Some(2) => locked = true,
+                    _ => {}
+                }
+            }
+        }
+        if locked {
+            Some(2)
+        } else {
+            direct
+        }
+    }
+
     pub fn zoom_percent(&self) -> f32 {
         self.zoom.max(1e-3) * 100.
     }
@@ -65,7 +178,20 @@ impl StationMap {
         self.label_threshold = threshold_percent;
     }
     pub fn selected_details(&self, frame: Option<&Value>) -> Option<Value> {
-        let f = self.features.get(self.selected?)?;
+        let selected = self.features.get(self.selected?)?;
+        let f = if selected.kind == "标签" {
+            self.features
+                .iter()
+                .find(|feature| feature.kind != "标签" && feature.code == selected.code)
+                .unwrap_or(selected)
+        } else if selected.kind == "道岔股道" {
+            self.features
+                .iter()
+                .find(|feature| feature.kind == "道岔" && feature.code == selected.source_code)
+                .unwrap_or(selected)
+        } else {
+            selected
+        };
         let state = device_state(frame, f);
         Some(
             json!({"kind":f.kind,"name":f.name,"code":f.code,"state":state,"stateLabel":state_label(&f.kind,state),"functionType":f.function_type,"installType":f.install_type,"angle":f.angle,"positionSide":f.posi_side,"attach":f.attach}),
@@ -130,7 +256,17 @@ impl StationMap {
             rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .map_err(|e| e.to_string())?;
         let pattern = format!("{}%", station.get(..7).unwrap_or(station));
-        let station_name=db.prepare("SELECT name FROM t_station WHERE code LIKE ?1 ORDER BY CASE WHEN yard_code='00' THEN 0 ELSE 1 END,code LIMIT 1").and_then(|mut s|s.query_row([&pattern],|r|r.get::<_,String>(0))).unwrap_or_default();
+        let station_name = if table_exists(&db, "t_station")? {
+            db.prepare("SELECT name FROM t_station WHERE code LIKE ?1 ORDER BY CASE WHEN yard_code='00' THEN 0 ELSE 1 END,code LIMIT 1")
+                .and_then(|mut statement| {
+                    use rusqlite::OptionalExtension;
+                    statement.query_row([&pattern], |row| row.get::<_, String>(0)).optional()
+                })
+                .map_err(|error| format!("加载 t_station 失败：{error}"))?
+                .unwrap_or_else(|| station.get(..7).unwrap_or(station).into())
+        } else {
+            station.get(..7).unwrap_or(station).into()
+        };
         let mut out = Self {
             zoom: 1.,
             text_size: 8.,
@@ -157,7 +293,15 @@ impl StationMap {
                 col(&graph, "g", "angle"),
             ];
             let query=format!("SELECT c.code,COALESCE(c.name,''),g.geom,{} FROM t_{table}_graph g JOIN t_{table}_comm c ON c.code=g.code WHERE c.stcode LIKE ?1",extras.join(","));
-            if let Ok(mut stmt) = db.prepare(&query) {
+            let comm_exists = table_exists(&db, &format!("t_{table}_comm"))?;
+            let graph_exists = table_exists(&db, &format!("t_{table}_graph"))?;
+            if !comm_exists && !graph_exists {
+                continue;
+            }
+            {
+                let mut stmt = db.prepare(&query).map_err(|error| {
+                    format!("加载{kind}图元失败（t_{table}_comm / t_{table}_graph）：{error}")
+                })?;
                 let rows = stmt
                     .query_map([&pattern], |r| {
                         Ok(Feature {
@@ -183,48 +327,95 @@ impl StationMap {
                 }
             }
         }
-        if let Ok(mut stmt) = db.prepare(
-            "SELECT s_code,CAST(location AS TEXT),geom FROM t_switch_loc WHERE stcode LIKE ?1",
-        ) {
-            if let Ok(rows) = stmt.query_map([&pattern], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Vec<u8>>(2)?,
-                ))
-            }) {
-                for row in rows.flatten() {
-                    let (code, location, geom) = row;
-                    let name = out
-                        .features
-                        .iter()
-                        .find(|f| f.kind == "道岔" && f.code == code)
-                        .map(|f| f.name.clone())
-                        .unwrap_or_default();
+        if table_exists(&db, "t_switch_loc")? {
+            let loc_columns = columns(&db, "t_switch_loc");
+            let identity = if loc_columns.contains("id") {
+                "CAST(id AS TEXT)"
+            } else {
+                "CAST(rowid AS TEXT)"
+            };
+            let mut stmt = db.prepare(&format!(
+                "SELECT {identity},s_code,CAST(location AS TEXT),geom FROM t_switch_loc WHERE stcode LIKE ?1"
+            )).map_err(|error| format!("加载道岔股道失败：{error}"))?;
+            let rows = stmt
+                .query_map([&pattern], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Vec<u8>>(3)?,
+                    ))
+                })
+                .map_err(|error| format!("读取道岔股道失败：{error}"))?;
+            for row in rows {
+                let (code, source_code, location, geom) = row.map_err(|error| error.to_string())?;
+                let name = out
+                    .features
+                    .iter()
+                    .find(|feature| feature.kind == "道岔" && feature.code == source_code)
+                    .map(|feature| feature.name.clone())
+                    .unwrap_or_default();
+                let parts = parse_wkb(&geom);
+                if !parts.is_empty() {
                     out.features.push(Feature {
                         kind: "道岔股道".into(),
                         code,
+                        source_code,
                         name,
                         location,
-                        parts: parse_wkb(&geom),
+                        parts,
                         ..Default::default()
                     });
                 }
             }
         }
-        if let Ok(mut stmt)=db.prepare("SELECT COALESCE(code,''),COALESCE(name,''),COALESCE(category,0),geom FROM t_label_graph WHERE stcode LIKE ?1 AND category != 2"){
-            if let Ok(rows)=stmt.query_map([&pattern],|r|Ok(Feature{kind:"标签".into(),code:r.get(0)?,name:r.get(1)?,category:r.get(2)?,parts:parse_wkb(&r.get::<_,Vec<u8>>(3)?),..Default::default()})){out.features.extend(rows.flatten().filter(|f|!f.parts.is_empty()));}
+        if table_exists(&db, "t_label_graph")? {
+            let label_columns = columns(&db, "t_label_graph");
+            let linked_code = if label_columns.contains("lblcode") {
+                "COALESCE(NULLIF(CAST(lblcode AS TEXT),''),CAST(code AS TEXT),'')"
+            } else {
+                "COALESCE(CAST(code AS TEXT),'')"
+            };
+            let angle = col(&label_columns, "g", "angle");
+            let mut stmt = db.prepare(&format!(
+                "SELECT {linked_code},COALESCE(name,''),COALESCE(category,0),{angle},geom FROM t_label_graph g WHERE stcode LIKE ?1 AND category != 2"
+            )).map_err(|error| format!("加载站场标签失败：{error}"))?;
+            let rows = stmt
+                .query_map([&pattern], |row| {
+                    Ok(Feature {
+                        kind: "标签".into(),
+                        code: row.get(0)?,
+                        name: row.get(1)?,
+                        category: row.get(2)?,
+                        angle: row.get(3)?,
+                        parts: parse_wkb(&row.get::<_, Vec<u8>>(4)?),
+                        ..Default::default()
+                    })
+                })
+                .map_err(|error| format!("读取站场标签失败：{error}"))?;
+            for row in rows {
+                let feature = row.map_err(|error| error.to_string())?;
+                if !feature.parts.is_empty() {
+                    out.features.push(feature);
+                }
+            }
         }
         if let Ok(mut stmt)=db.prepare("SELECT code,COALESCE(switches,''),COALESCE(positions,'') FROM t_track_circuit_comm WHERE stcode LIKE ?1"){
             if let Ok(rows)=stmt.query_map([&pattern],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))){for(code,switches,positions)in rows.flatten(){let sw:Vec<_>=switches.split(',').filter(|v|!v.trim().is_empty()).collect();let pos:Vec<_>=positions.split(',').filter(|v|!v.trim().is_empty()).collect();if pos.len()==sw.len()*2{let req=sw.iter().enumerate().filter_map(|(i,c)|{let pair=[pos[i*2].trim(),pos[i*2+1].trim()];let state=if pair.contains(&"1")&&pair.contains(&"2"){2}else if pair.contains(&"1")&&pair.contains(&"3"){3}else{return None};Some((c.trim().into(),state))}).collect();out.track_requirements.insert(code,req);}}}
         }
-        let surveyed = db
-            .prepare("SELECT code FROM t_track_geom")
-            .and_then(|mut stmt| {
-                stmt.query_map([], |row| row.get::<_, String>(0))?
-                    .collect::<Result<HashSet<_>, _>>()
-            })
-            .ok();
+        let surveyed = if table_exists(&db, "t_track_geom")? {
+            Some(
+                db.prepare("SELECT code FROM t_track_geom")
+                    .and_then(|mut statement| {
+                        statement
+                            .query_map([], |row| row.get::<_, String>(0))?
+                            .collect::<Result<HashSet<_>, _>>()
+                    })
+                    .map_err(|error| format!("加载实测轨道索引失败：{error}"))?,
+            )
+        } else {
+            None
+        };
         for feature in &mut out.features {
             if feature.kind == "轨道" {
                 feature.surveying = surveyed
@@ -278,9 +469,13 @@ impl StationMap {
         if response.dragged() {
             self.pan += ui.input(|i| i.pointer.delta());
         }
-        let bounds = self.route_fit.unwrap_or(self.bounds);
-        let w = (bounds[2] - bounds[0]).max(1.);
-        let h = (bounds[3] - bounds[1]).max(1.);
+        let bounds = fitted_bounds(
+            self.route_fit.unwrap_or(self.bounds),
+            self.route_fit.is_some(),
+            self.bounds,
+        );
+        let w = (bounds[2] - bounds[0]).max(0.0001);
+        let h = (bounds[3] - bounds[1]).max(0.0001);
         let fit = ((rect.width() - 32.) as f64 / w).min((rect.height() - 32.) as f64 / h) as f32;
         if response.hovered() {
             let delta = ui.input(|i| i.smooth_scroll_delta.y).clamp(-360., 360.);
@@ -326,18 +521,30 @@ impl StationMap {
                     .map(|part| part.iter().map(|p| screen(*p)).collect())
                     .collect();
                 if f.kind == "轨道" {
-                    draw_parts(
-                        &painter,
-                        &parts,
-                        if f.surveying {
-                            TRACK
-                        } else {
-                            Color32::from_rgb(204, 204, 204)
-                        },
-                        2.0,
-                    );
+                    if f.surveying {
+                        draw_parts(&painter, &parts, TRACK, 2.);
+                    } else {
+                        for part in &parts {
+                            if part.len() > 1 {
+                                painter.add(egui::Shape::dashed_line(
+                                    part,
+                                    Stroke::new(2.0_f32, Color32::from_rgb(204, 204, 204)),
+                                    4.,
+                                    4.,
+                                ));
+                            }
+                        }
+                    }
                 } else if f.kind == "轨道电路" {
-                    draw_parts(&painter, &parts, TRACK, 2.);
+                    // The Qt scene shows configured circuit baselines before replay,
+                    // then hides them and uses only state overlays during playback.
+                    if frame.is_none()
+                        && (self.configured_tracks.contains(&f.code)
+                            || self.configured_tracks.contains(&f.name))
+                    {
+                        draw_parts(&painter, &parts, TRACK, 2.);
+                    }
+                    let state = self.displayed_track_state(f, frame);
                     if self.track_active(f, frame) {
                         let route = self.route.contains(&f.code);
                         let (color, width) = track_style(state, route, self.route_yd);
@@ -361,7 +568,7 @@ impl StationMap {
                     let native: Vec<_> = self
                         .features
                         .iter()
-                        .filter(|s| s.kind == "道岔股道" && s.code == f.code)
+                        .filter(|s| s.kind == "道岔股道" && s.source_code == f.code)
                         .collect();
                     let display = state.unwrap_or(-1);
                     let color = switch_color(display);
@@ -432,8 +639,12 @@ impl StationMap {
                                 _ => 0.,
                             };
                         painter.text(
-                            *p,
-                            egui::Align2::CENTER_BOTTOM,
+                            *p + egui::vec2(0., size * 0.5),
+                            if f.category == 3 {
+                                egui::Align2::LEFT_TOP
+                            } else {
+                                egui::Align2::CENTER_BOTTOM
+                            },
                             &f.name,
                             egui::FontId::proportional(size * 4. / 3.),
                             if f.category == 2 {
@@ -552,16 +763,43 @@ fn track_style(state: Option<i64>, route: bool, yd: bool) -> (Option<Color32>, f
     }
 }
 fn device_state(frame: Option<&Value>, f: &Feature) -> Option<i64> {
-    let states = frame?.get("states")?;
+    device_field(frame, f, "code")
+}
+fn device_field(frame: Option<&Value>, f: &Feature, field: &str) -> Option<i64> {
+    let states = frame?.get("states")?.as_object()?;
     let kind = match f.kind.as_str() {
         "信号机" => "signal",
+        "标签" if f.category == 3 => "signal",
         "道岔" | "道岔股道" => "switch",
         _ => "track",
     };
-    states
-        .get(format!("{kind}:{}", f.name))
-        .and_then(|v| v.get("code"))
-        .and_then(Value::as_i64)
+    let code = if f.kind == "道岔股道" {
+        &f.source_code
+    } else {
+        &f.code
+    };
+    let value = |state: &Value| state.get(field).and_then(Value::as_i64);
+    // Raw snapshots may identify devices by complete code, yard-qualified name,
+    // or an unqualified name. Preserve the most specific identity first.
+    if let Some(value) = states.get(&format!("{kind}:{code}")).and_then(value) {
+        return Some(value);
+    }
+    let prefix = format!("{kind}:");
+    if let Some((_, state)) = states
+        .iter()
+        .filter_map(|(identity, state)| {
+            let (yard, name) = identity.strip_prefix(&prefix)?.split_once('|')?;
+            if (name == f.name || name == code) && !yard.is_empty() && code.starts_with(yard) {
+                Some((yard.len(), value(state)?))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|(length, _)| *length)
+    {
+        return Some(state);
+    }
+    states.get(&format!("{kind}:{}", f.name)).and_then(value)
 }
 fn state_label(kind: &str, state: Option<i64>) -> &'static str {
     match (kind, state) {
@@ -845,6 +1083,39 @@ pub fn device_metadata(path: &Path, station: &str) -> Result<Vec<Value>, String>
 mod tests {
     use super::*;
     #[test]
+    fn repeated_signal_names_and_occupancy_bind_to_their_own_yard() {
+        let first = Feature {
+            kind: "信号机".into(),
+            code: "123456701001".into(),
+            name: "SL10".into(),
+            ..Default::default()
+        };
+        let second = Feature {
+            kind: "信号机".into(),
+            code: "123456702001".into(),
+            name: "SL10".into(),
+            ..Default::default()
+        };
+        let frame = json!({"states":{"signal:123456701|SL10":{"code":1}, "signal:123456702|SL10":{"code":3}}});
+        assert_eq!(device_state(Some(&frame), &first), Some(1));
+        assert_eq!(device_state(Some(&frame), &second), Some(3));
+        let fullcode = json!({"states":{"signal:123456701|123456701001":{"code":2}}});
+        assert_eq!(device_state(Some(&fullcode), &first), Some(2));
+    }
+    #[test]
+    fn depot_no_white_band_is_display_only() {
+        let map = StationMap::default();
+        let feature = Feature {
+            kind: "轨道电路".into(),
+            code: "123456701001".into(),
+            name: "1DG".into(),
+            ..Default::default()
+        };
+        let frame = json!({"noWhiteBandStations":["123456701"], "states":{"track:1DG":{"code":2}}});
+        assert_eq!(map.displayed_track_state(&feature, Some(&frame)), Some(0));
+        assert_eq!(frame["states"]["track:1DG"]["code"], 2);
+    }
+    #[test]
     fn native_switch_paths_keep_common_leg_and_select_position() {
         assert!(switch_leg_visible("1", 2));
         assert!(switch_leg_visible("1", 3));
@@ -941,6 +1212,154 @@ mod tests {
         assert_eq!(parse_wkb(&d), vec![vec![[3., -5.]]]);
         assert!(parse_wkb(&d[..10]).is_empty());
     }
+    #[test]
+    fn snapshot_identity_prefers_device_code_and_scopes_names_to_yard() {
+        let signal = Feature {
+            kind: "信号机".into(),
+            code: "123456701001".into(),
+            name: "D1".into(),
+            ..Default::default()
+        };
+        let frame = json!({"states": {
+            "signal:123456701001": {"code": 2},
+            "signal:123456701|D1": {"code": 3},
+            "signal:123456702|D1": {"code": 4},
+            "signal:D1": {"code": 1}
+        }});
+        assert_eq!(device_state(Some(&frame), &signal), Some(2));
+        let scoped = json!({"states": {"signal:123456701|D1": {"code": 3}, "signal:123456702|D1": {"code": 4}}});
+        assert_eq!(device_state(Some(&scoped), &signal), Some(3));
+        let other = Feature {
+            code: "123456703001".into(),
+            ..signal
+        };
+        assert_eq!(device_state(Some(&scoped), &other), None);
+    }
+
+    #[test]
+    fn turnout_occupancy_fills_only_missing_section_state() {
+        let map = StationMap {
+            features: vec![Feature {
+                kind: "道岔".into(),
+                code: "123456701001".into(),
+                name: "1".into(),
+                ..Default::default()
+            }],
+            track_requirements: HashMap::from([("T1".into(), vec![("123456701001".into(), 2)])]),
+            ..Default::default()
+        };
+        let track = Feature {
+            kind: "轨道电路".into(),
+            code: "T1".into(),
+            name: "1DG".into(),
+            ..Default::default()
+        };
+        let frame = json!({"states":{"switch:123456701|1":{"code":2,"occupy":1}}});
+        assert_eq!(map.displayed_track_state(&track, Some(&frame)), Some(1));
+        let explicit =
+            json!({"states":{"track:1DG":{"code":0},"switch:123456701|1":{"code":2,"occupy":1}}});
+        assert_eq!(map.displayed_track_state(&track, Some(&explicit)), Some(0));
+    }
+
+    #[test]
+    fn station_fit_uses_scene_padding_and_route_fit_keeps_context() {
+        assert_eq!(
+            fitted_bounds([0., 0., 100., 20.], false, [0.; 4]),
+            [-4., -4., 104., 24.]
+        );
+        assert_eq!(
+            fitted_bounds([10., 10., 12., 11.], true, [0., 0., 1000., 20.]),
+            [8.75, 8.75, 13.25, 12.25]
+        );
+    }
+
+    #[test]
+    fn linked_labels_and_switch_paths_retain_identity_across_yards() {
+        let path = std::env::temp_dir().join(format!(
+            "signal-map-linked-{}-{}.map",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE t_station(code TEXT,name TEXT,yard_code TEXT);
+            INSERT INTO t_station VALUES('123456701','测试一场','01'),('123456700','测试站','00');
+            CREATE TABLE t_switch_comm(code TEXT,name TEXT,stcode TEXT);
+            CREATE TABLE t_switch_graph(code TEXT,geom BLOB);
+            CREATE TABLE t_switch_loc(id INTEGER,s_code TEXT,location INTEGER,geom BLOB,stcode TEXT);
+            CREATE TABLE t_label_graph(code TEXT,lblcode TEXT,name TEXT,category INTEGER,angle REAL,geom BLOB,stcode TEXT);").unwrap();
+        let mut geom = vec![1, 1, 0, 0, 0];
+        geom.extend(5.0f64.to_le_bytes());
+        geom.extend(7.0f64.to_le_bytes());
+        for (code, station) in [
+            ("123456701001", "123456701"),
+            ("123456702001", "123456702"),
+            ("765432101001", "765432101"),
+        ] {
+            db.execute(
+                "INSERT INTO t_switch_comm VALUES(?1,'1',?2)",
+                [code, station],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO t_switch_graph VALUES(?1,?2)",
+                rusqlite::params![code, geom],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO t_switch_loc VALUES(42,'123456701001',2,?1,'123456701')",
+            [&geom],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO t_label_graph VALUES('label1','123456701001','1',3,90,?1,'123456701')",
+            [&geom],
+        )
+        .unwrap();
+        drop(db);
+        let map = StationMap::load(&path, "1234567").unwrap();
+        assert_eq!(map.station_title(), "测试站 · 1234567");
+        assert_eq!(map.features.iter().filter(|f| f.kind == "道岔").count(), 2);
+        let leg = map.features.iter().find(|f| f.kind == "道岔股道").unwrap();
+        assert_eq!(
+            (
+                leg.code.as_str(),
+                leg.source_code.as_str(),
+                leg.location.as_str()
+            ),
+            ("42", "123456701001", "2")
+        );
+        let label = map.features.iter().find(|f| f.kind == "标签").unwrap();
+        assert_eq!(label.code, "123456701001");
+        assert_eq!(label.angle, 90.);
+        assert_eq!(map.display_name("123456701001"), "1");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn malformed_existing_map_layer_is_reported_instead_of_silently_omitted() {
+        let path = std::env::temp_dir().join(format!(
+            "signal-map-bad-{}-{}.map",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE t_signal_comm(code TEXT,name TEXT,stcode TEXT); CREATE TABLE t_signal_graph(code TEXT);").unwrap();
+        drop(db);
+        let error = StationMap::load(&path, "1234567").err().unwrap();
+        assert!(
+            error.contains("信号机") && error.contains("geom"),
+            "{error}"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn sqlite_map_loads_geometry_and_device_metadata() {
         let path = std::env::temp_dir().join(format!(
