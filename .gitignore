@@ -37,3 +37,7 @@ Thumbs.db
 docs/
 tests/
 tmp/
+
+# Rust build outputs and release staging
+/rust/target/
+/release/

@@ -1,4 +1,4 @@
-name: Multi-platform build
+name: Legacy Python build (manual)
 
 on:
   workflow_dispatch:
@@ -12,18 +12,6 @@ on:
         type: choice
         options: [standalone, onefile, both]
         default: standalone
-  push:
-    tags: ['v*']
-  pull_request:
-    paths:
-      - '.github/workflows/build.yml'
-      - 'scripts/*.py'
-      - 'requirements-build.txt'
-      - 'requirements_signal_gui.txt'
-      - '*.py'
-      - 'assets/**'
-      - 'config.example.ini'
-      - 'his_common'
 
 permissions:
   contents: read
