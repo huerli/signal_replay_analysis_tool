@@ -88,17 +88,247 @@ enum Event {
         u64,
         Result<Vec<signal_replay_core::stations::Station>, String>,
     ),
-    Loaded(
-        Vec<Table>,
-        Vec<Value>,
-        Value,
-        Result<Box<station_map::StationMap>, String>,
-    ),
+    Loaded(Box<LoadedResults>),
     Csv(usize, Result<Table, String>),
     AnalysisProgress(String),
-    Analysis(Result<Value, String>),
+    Analysis(Result<Box<signal_replay_core::AnalysisResult>, String>),
     Update(Result<Option<signal_updater::UpdateInfo>, String>),
     Download(Result<PathBuf, String>),
+}
+// Build the full-history navigation index on the loader thread. Installing a
+// result in egui must only move ownership, regardless of the number of frames.
+struct LoadedResults {
+    tables: Vec<Table>,
+    replay: ReplayData,
+    index: ReplayIndex,
+    map: Result<Box<station_map::StationMap>, String>,
+}
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ReplayData {
+    frames: Vec<Value>,
+    devices: Vec<Value>,
+    summary: Value,
+}
+impl ReplayData {
+    fn read(path: &Path) -> Option<Self> {
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    }
+}
+impl From<signal_replay_core::AnalysisResult> for ReplayData {
+    fn from(result: signal_replay_core::AnalysisResult) -> Self {
+        Self {
+            frames: result.frames,
+            devices: result.devices,
+            summary: result.summary,
+        }
+    }
+}
+#[derive(Default)]
+struct ReplayIndex {
+    nodes: Vec<usize>,
+    signal_nodes: Vec<usize>,
+    changes: Vec<[usize; 3]>,
+}
+impl ReplayIndex {
+    fn build(frames: &[Value]) -> Self {
+        let mut index = Self {
+            changes: Vec::with_capacity(frames.len()),
+            ..Default::default()
+        };
+        for (i, frame) in frames.iter().enumerate() {
+            let changes = frame_changes(frames, i);
+            if changes[0] > 0 {
+                index.signal_nodes.push(i);
+            }
+            if i == 0
+                || changes.iter().any(|&count| count > 0)
+                || frame["anomalies"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty())
+            {
+                index.nodes.push(i);
+            }
+            index.changes.push(changes);
+        }
+        index
+    }
+}
+// Presentation is immutable while dragging or zooming the same replay frame.
+// Keep only the current frame so cache memory does not grow with the dataset.
+#[derive(Default)]
+struct ReplayDetailsCache {
+    prepared: Option<PreparedReplayDetails>,
+}
+impl ReplayDetailsCache {
+    fn prepare(&mut self, frame: usize, build: impl FnOnce() -> PreparedReplayDetails) {
+        if self
+            .prepared
+            .as_ref()
+            .is_none_or(|details| details.frame != frame)
+        {
+            self.prepared = Some(build());
+        }
+    }
+    fn invalidate(&mut self) {
+        self.prepared = None;
+    }
+}
+struct PreparedReplayDetails {
+    frame: usize,
+    title: String,
+    heading: String,
+    time: String,
+    node_index: String,
+    signal_index: String,
+    changed_signals: String,
+    snapshots: [String; 4],
+    // Station/route mode and playing/end status can change without a frame change.
+    statuses: [String; 4],
+}
+impl PreparedReplayDetails {
+    fn build(
+        frames: &[Value],
+        frame_index: usize,
+        nodes: &[usize],
+        signal_nodes: &[usize],
+        changes: &[[usize; 3]],
+        map: &station_map::StationMap,
+    ) -> Self {
+        let title = map.station_title();
+        let node_index = nodes
+            .partition_point(|&i| i <= frame_index)
+            .saturating_sub(1);
+        let current = frames.get(frame_index);
+        let signal_changes = changed_devices(frames, frame_index, "signal");
+        let changed_signals = format!(
+            "本帧变化信号：{}",
+            if signal_changes.is_empty() {
+                "无信号变化".into()
+            } else {
+                signal_changes
+                    .iter()
+                    .map(|id| map.display_name(id))
+                    .collect::<Vec<_>>()
+                    .join("、")
+            }
+        );
+        let snapshots = [
+            ("signal", "signalValueMap"),
+            ("switch", "switchValueMap"),
+            ("track", "railValueMap"),
+            ("occupy", "switchOccupyMap"),
+        ]
+        .map(|(kind, label)| {
+            let mut display_values = std::collections::BTreeMap::<String, String>::new();
+            if let Some(frame) = current {
+                for (identity, value) in snapshot_entries(frame, kind) {
+                    let name = map.display_name(&identity);
+                    let name = if display_values
+                        .get(&name)
+                        .is_some_and(|previous| previous != &value)
+                    {
+                        format!("{}({})", name, identity.chars().take(9).collect::<String>())
+                    } else {
+                        name
+                    };
+                    display_values.insert(name, value);
+                }
+            }
+            let values = display_values
+                .into_iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>();
+            format!("{label}: {{{}}}", values.join(", "))
+        });
+        let mut labels = Vec::new();
+        let mut total = 0;
+        for (kind, label) in [("signal", "信号"), ("track", "光带"), ("switch", "道岔")] {
+            let changes = if kind == "signal" {
+                signal_changes.clone()
+            } else {
+                changed_devices(frames, frame_index, kind)
+            };
+            for identity in changes {
+                total += 1;
+                if labels.len() < 8 {
+                    let value = current
+                        .map(|frame| &frame["states"][format!("{kind}:{identity}")]["code"])
+                        .and_then(Value::as_i64);
+                    let state = match (kind, value) {
+                        ("track", Some(0)) => "空闲".into(),
+                        ("track", Some(1)) => "占用".into(),
+                        ("track", Some(2)) => "锁闭".into(),
+                        ("switch", Some(2)) => "定位".into(),
+                        ("switch", Some(3)) => "反位".into(),
+                        ("switch", Some(4)) => "转换中".into(),
+                        ("signal", Some(1)) => "红灯".into(),
+                        ("signal", Some(2)) => "绿灯".into(),
+                        ("signal", Some(3)) => "白灯".into(),
+                        ("signal", Some(4)) => "蓝灯".into(),
+                        (_, Some(value)) => value.to_string(),
+                        _ => "未知".into(),
+                    };
+                    labels.push(format!("{label}{}={state}", map.display_name(&identity)));
+                }
+            }
+        }
+        let detail = if labels.is_empty() {
+            "无可识别设备".into()
+        } else {
+            labels.join("、")
+        };
+        let more = if total > labels.len() {
+            format!(" 等{total}项")
+        } else {
+            String::new()
+        };
+        let anomalies = current
+            .and_then(|frame| frame["anomalies"].as_array())
+            .map_or(0, Vec::len);
+        let anomaly_text = if anomalies > 0 {
+            format!("；异常记录 {anomalies}")
+        } else {
+            String::new()
+        };
+        let changes = changes.get(frame_index).copied().unwrap_or([0; 3]);
+        let statuses = std::array::from_fn(|variant| {
+            let ended = if variant % 2 == 1 {
+                "　全站设备回放已结束"
+            } else {
+                ""
+            };
+            format!("{}　状态时刻 {}　本帧变化：信号{}、光带{}、道岔{}；{detail}{more}{anomaly_text}　下一帧直接跳至下一次设备变化或异常{ended}",
+                if variant < 2 { "全站设备回放" } else { "进路回放" }, current.and_then(|frame| frame["time"].as_str()).unwrap_or("尚无变化时间点"), changes[0], changes[2], changes[1])
+        });
+        Self {
+            frame: frame_index,
+            heading: format!(
+                "{} · 回放帧 {}/{} · 原始设备状态快照",
+                title,
+                usize::from(!nodes.is_empty()) + node_index,
+                nodes.len()
+            ),
+            time: format!(
+                "状态时刻：{}",
+                current
+                    .and_then(|frame| frame["time"].as_str())
+                    .unwrap_or("")
+            ),
+            node_index: format!("回放帧索引：{}/{}", node_index + 1, nodes.len()),
+            signal_index: format!(
+                "信号变化时间点索引：{}/{}",
+                signal_nodes.partition_point(|&i| i <= frame_index),
+                signal_nodes.len()
+            ),
+            title,
+            changed_signals,
+            snapshots,
+            statuses,
+        }
+    }
 }
 #[derive(Clone, Default, PartialEq, Eq)]
 struct SearchKey {
@@ -142,6 +372,8 @@ struct App {
     frame: usize,
     playback_nodes: Vec<usize>,
     signal_playback_nodes: Vec<usize>,
+    playback_changes: Vec<[usize; 3]>,
+    replay_details_cache: ReplayDetailsCache,
     route_reference_frame: Option<usize>,
     playing: bool,
     tick: Instant,
@@ -207,6 +439,8 @@ impl App {
             frame: 0,
             playback_nodes: Vec::new(),
             signal_playback_nodes: Vec::new(),
+            playback_changes: Vec::new(),
+            replay_details_cache: ReplayDetailsCache::default(),
             route_reference_frame: None,
             playing: false,
             tick: Instant::now(),
@@ -356,7 +590,7 @@ impl App {
                         "查询及分析完成，总耗时 {:.1} 秒",
                         started.elapsed().as_secs_f64()
                     )));
-                    Ok::<_, anyhow::Error>(result.summary)
+                    Ok::<_, anyhow::Error>(Box::new(result))
                 })();
                 let _ = tx.send(Event::Analysis(result.map_err(|e| format!("{e:#}"))));
             });
@@ -427,12 +661,15 @@ impl App {
             opts.map_devices =
                 station_map::device_metadata(&map_path, &station).unwrap_or_default();
             let result = signal_replay_core::analyze(&opts)
-                .map(|r| r.summary)
+                .map(Box::new)
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(Event::Analysis(result));
         });
     }
     fn load_results(&mut self) {
+        self.load_results_from(None);
+    }
+    fn load_results_from(&mut self, analyzed: Option<Box<signal_replay_core::AnalysisResult>>) {
         let root = PathBuf::from(&self.settings.output);
         let map_path = PathBuf::from(&self.settings.map);
         let station = self.settings.station.clone();
@@ -451,48 +688,43 @@ impl App {
                     }
                 })
                 .collect();
-            let payload = std::fs::read(root.join("replay.json"))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-            let summary = payload
-                .as_ref()
-                .map(|p| p["summary"].clone())
-                .filter(|s| !s.is_null())
-                .or_else(|| {
-                    std::fs::read(root.join("summary.json"))
-                        .ok()
-                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                })
+            // Analysis already owns the snapshots. Pass them directly to the
+            // loader instead of dropping them, rereading replay.json and cloning
+            // its entire frames array. Standalone loads deserialize into the same
+            // owned payload without a second JSON tree.
+            let mut replay = analyzed
+                .map(|result| ReplayData::from(*result))
+                .or_else(|| ReplayData::read(&root.join("replay.json")))
                 .unwrap_or_default();
-            let station = summary["station_prefix"]
+            if replay.summary.is_null() {
+                replay.summary = std::fs::read(root.join("summary.json"))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                    .unwrap_or_default();
+            }
+            let station = replay.summary["station_prefix"]
                 .as_str()
                 .filter(|code| !code.is_empty())
                 .map(str::to_owned)
                 .unwrap_or(station);
-            let mut frames = if let Some(frames) =
-                payload.as_ref().and_then(|p| p["frames"].as_array())
-            {
-                frames.clone()
-            } else if root.join("frame_state_maps.csv").is_file() {
+            if replay.frames.is_empty() && root.join("frame_state_maps.csv").is_file() {
                 match signal_replay_core::history::load_frame_state_maps(
                     &root.join("frame_state_maps.csv"),
                     &station,
                 ) {
-                    Ok(frames) => frames,
+                    Ok(frames) => replay.frames = frames,
                     Err(error) => {
                         let _ = tx.send(Event::LoadWarning(format!("设备状态载入失败：{error}")));
-                        vec![]
                     }
                 }
-            } else {
-                vec![]
-            };
-            if frames.is_empty() {
-                frames = replay_from_events(&tables, &station);
             }
-            attach_replay_anomalies(&mut frames, &tables[7], &station);
+            if replay.frames.is_empty() {
+                replay.frames = replay_from_events(&tables, &station);
+            }
+            attach_replay_anomalies(&mut replay.frames, &tables[7], &station);
+            let index = ReplayIndex::build(&replay.frames);
             let map_path = if map_path.as_os_str().is_empty() {
-                PathBuf::from(summary["map"].as_str().unwrap_or(""))
+                PathBuf::from(replay.summary["map"].as_str().unwrap_or(""))
             } else {
                 map_path
             };
@@ -500,11 +732,7 @@ impl App {
                 .map_err(|error| error.to_string())
                 .and_then(|path| station_map::StationMap::load(&path, &station))
                 .map(|mut map| {
-                    let mut devices = payload
-                        .as_ref()
-                        .and_then(|p| p["devices"].as_array())
-                        .cloned()
-                        .unwrap_or_default();
+                    let mut devices = std::mem::take(&mut replay.devices);
                     if let Some(cache) = std::fs::read(root.join("code_map_cache.json"))
                         .ok()
                         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -525,27 +753,30 @@ impl App {
                     map.set_configured_devices(&devices);
                     map
                 });
-            let _ = tx.send(Event::Loaded(tables, frames, summary, map.map(Box::new)));
+            let _ = tx.send(Event::Loaded(Box::new(LoadedResults {
+                tables,
+                replay,
+                index,
+                map: map.map(Box::new),
+            })));
         });
     }
-    fn replay_details(
-        &self,
-        ui: &mut egui::Ui,
-        title: &str,
-        nodes: &[usize],
-        node_index: usize,
-        height: f32,
-    ) {
+    fn prepare_replay_details(&mut self) {
+        self.replay_details_cache.prepare(self.frame, || {
+            PreparedReplayDetails::build(
+                &self.frames,
+                self.frame,
+                &self.playback_nodes,
+                &self.signal_playback_nodes,
+                &self.playback_changes,
+                &self.map,
+            )
+        });
+    }
+    fn replay_details(&self, ui: &mut egui::Ui, height: f32) {
+        let details = self.replay_details_cache.prepared.as_ref().unwrap();
         ui.heading("信号详情");
-        ui.label(
-            RichText::new(format!(
-                "{} · 回放帧 {}/{} · 原始设备状态快照",
-                title,
-                usize::from(!nodes.is_empty()) + node_index,
-                nodes.len()
-            ))
-            .color(Color32::from_rgb(105, 127, 151)),
-        );
+        ui.label(RichText::new(&details.heading).color(Color32::from_rgb(105, 127, 151)));
         egui::Frame::group(ui.style())
             .fill(Color32::from_rgb(247, 249, 252))
             .show(ui, |ui| {
@@ -554,68 +785,17 @@ impl App {
                     .max_height((height - 100.).max(40.))
                     .show(ui, |ui| {
                         if let Some(frame) = self.frames.get(self.frame) {
-                            ui.label(format!(
-                                "状态时刻：{}",
-                                frame["time"].as_str().unwrap_or("")
-                            ));
+                            ui.label(&details.time);
                             if let Some(selected) = self.map.selected_details(Some(frame)) {
                                 ui.label(format!("选中设备：{}", selected));
                                 ui.separator();
                             }
-                            let changes = changed_devices(&self.frames, self.frame, "signal");
-                            ui.label(format!("回放帧索引：{}/{}", node_index + 1, nodes.len()));
-                            let signal_nodes = &self.signal_playback_nodes;
-                            ui.label(format!(
-                                "信号变化时间点索引：{}/{}",
-                                signal_nodes.partition_point(|&index| index <= self.frame),
-                                signal_nodes.len()
-                            ));
-                            ui.label(format!(
-                                "本帧变化信号：{}",
-                                if changes.is_empty() {
-                                    "无信号变化".to_owned()
-                                } else {
-                                    changes
-                                        .iter()
-                                        .map(|id| self.map.display_name(id))
-                                        .collect::<Vec<_>>()
-                                        .join("、")
-                                }
-                            ));
+                            ui.label(&details.node_index);
+                            ui.label(&details.signal_index);
+                            ui.label(&details.changed_signals);
                             ui.add_space(8.);
-                            for (kind, label) in [
-                                ("signal", "signalValueMap"),
-                                ("switch", "switchValueMap"),
-                                ("track", "railValueMap"),
-                                ("occupy", "switchOccupyMap"),
-                            ] {
-                                let mut display_values =
-                                    std::collections::BTreeMap::<String, String>::new();
-                                for (identity, value) in snapshot_entries(frame, kind) {
-                                    let name = self.map.display_name(&identity);
-                                    let name = if display_values
-                                        .get(&name)
-                                        .is_some_and(|previous| previous != &value)
-                                    {
-                                        format!(
-                                            "{}({})",
-                                            name,
-                                            identity.chars().take(9).collect::<String>()
-                                        )
-                                    } else {
-                                        name
-                                    };
-                                    display_values.insert(name, value);
-                                }
-                                let values = display_values
-                                    .into_iter()
-                                    .map(|(name, value)| format!("{name}={value}"))
-                                    .collect::<Vec<_>>();
-                                ui.add(
-                                    egui::Label::new(format!("{label}: {{{}}}", values.join(", ")))
-                                        .wrap()
-                                        .selectable(true),
-                                );
+                            for snapshot in &details.snapshots {
+                                ui.add(egui::Label::new(snapshot).wrap().selectable(true));
                                 ui.add_space(12.);
                             }
                         } else {
@@ -640,9 +820,9 @@ impl App {
                 });
             self.tick = Instant::now();
         }
-        let title = self.map.station_title();
-        let nodes = self.playback_nodes.clone();
-        let node_index = nodes
+        self.prepare_replay_details();
+        let node_index = self
+            .playback_nodes
             .partition_point(|&index| index <= self.frame)
             .saturating_sub(1);
         let station_mode = self.route_reference_frame.is_none();
@@ -652,7 +832,7 @@ impl App {
             ui.spacing_mut().button_padding = egui::vec2(8., 4.);
             ui.spacing_mut().interact_size.y = 28.;
             ui.horizontal_wrapped(|ui| {
-                ui.strong(&title)
+                ui.strong(&self.replay_details_cache.prepared.as_ref().unwrap().title)
                     .on_hover_text("红色：占用；紫色：YD进路；绿色：其他信号源进路；灰色：出清");
                 ui.label(format!("缩放 {:.0}%", self.map.zoom_percent()));
                 if ui.checkbox(&mut details, "信号详情").changed() {
@@ -664,7 +844,8 @@ impl App {
                     .clicked()
                 {
                     self.playing = false;
-                    self.frame = nodes
+                    self.frame = self
+                        .playback_nodes
                         .iter()
                         .copied()
                         .rev()
@@ -715,7 +896,7 @@ impl App {
                 }
                 if ui
                     .add_enabled(
-                        !nodes.is_empty(),
+                        !self.playback_nodes.is_empty(),
                         egui::Button::new(if self.playing && station_mode {
                             "Ⅱ 暂停全站回放"
                         } else {
@@ -738,7 +919,7 @@ impl App {
                             .copied()
                             .is_none()
                         {
-                            self.frame = nodes.first().copied().unwrap_or(0);
+                            self.frame = self.playback_nodes.first().copied().unwrap_or(0);
                         }
                         self.playing = true;
                     }
@@ -755,6 +936,7 @@ impl App {
                 }
             });
         });
+        self.prepare_replay_details();
         let height = (ui.available_height() - 64.).max(80.);
         let detail_width = if details && !narrow { 300. } else { 0. };
         ui.horizontal_top(|ui| {
@@ -762,7 +944,7 @@ impl App {
                 (ui.available_width() - detail_width - if detail_width > 0. { 10. } else { 0. })
                     .max(100.);
             ui.allocate_ui(egui::vec2(map_width, height), |ui| {
-                self.map.show(ui, self.frames.get(self.frame));
+                self.map.show(ui, self.frames.get(self.frame), self.frame);
             });
             if detail_width > 0. {
                 egui::Frame::group(ui.style())
@@ -774,7 +956,7 @@ impl App {
                             ui.set_width(detail_width - 22.);
                             ui.set_max_width(detail_width - 22.);
                             ui.set_min_height(height - 22.);
-                            self.replay_details(ui, &title, &nodes, node_index, height);
+                            self.replay_details(ui, height);
                         });
                     });
             }
@@ -785,7 +967,7 @@ impl App {
                 .open(&mut open)
                 .default_width(300.)
                 .show(ui.ctx(), |ui| {
-                    self.replay_details(ui, &title, &nodes, node_index, 360.);
+                    self.replay_details(ui, 360.);
                 });
             if !open {
                 self.map_details = Some(false);
@@ -807,19 +989,22 @@ impl App {
                 let mut position = node_index;
                 if ui
                     .add(
-                        egui::Slider::new(&mut position, 0..=nodes.len().saturating_sub(1))
-                            .show_value(false)
-                            .handle_shape(egui::style::HandleShape::Rect { aspect_ratio: 0.7 }),
+                        egui::Slider::new(
+                            &mut position,
+                            0..=self.playback_nodes.len().saturating_sub(1),
+                        )
+                        .show_value(false)
+                        .handle_shape(egui::style::HandleShape::Rect { aspect_ratio: 0.7 }),
                     )
                     .on_hover_text("拖动或使用方向键选择一个设备变化时间点")
                     .changed()
                 {
                     self.playing = false;
-                    if let Some(&index) = nodes.get(position) {
+                    if let Some(&index) = self.playback_nodes.get(position) {
                         self.frame = index;
                     }
                 }
-                ui.label(format!("{}/{}", position + 1, nodes.len()));
+                ui.label(format!("{}/{}", position + 1, self.playback_nodes.len()));
                 ui.label(self.frames[self.frame]["time"].as_str().unwrap_or(""));
             } else {
                 let mut empty_position = 0.;
@@ -833,75 +1018,21 @@ impl App {
                 ui.label("尚无变化时间点");
             }
         });
-        let changes = frame_changes(&self.frames, self.frame);
-        let current = self.frames.get(self.frame);
-        let mut labels = Vec::new();
-        let mut total = 0;
-        for (kind, label) in [("signal", "信号"), ("track", "光带"), ("switch", "道岔")] {
-            for identity in changed_devices(&self.frames, self.frame, kind) {
-                total += 1;
-                if labels.len() < 8 {
-                    let value = current
-                        .map(|frame| &frame["states"][format!("{kind}:{identity}")]["code"])
-                        .and_then(Value::as_i64);
-                    let state = match (kind, value) {
-                        ("track", Some(0)) => "空闲".into(),
-                        ("track", Some(1)) => "占用".into(),
-                        ("track", Some(2)) => "锁闭".into(),
-                        ("switch", Some(2)) => "定位".into(),
-                        ("switch", Some(3)) => "反位".into(),
-                        ("switch", Some(4)) => "转换中".into(),
-                        ("signal", Some(1)) => "红灯".into(),
-                        ("signal", Some(2)) => "绿灯".into(),
-                        ("signal", Some(3)) => "白灯".into(),
-                        ("signal", Some(4)) => "蓝灯".into(),
-                        (_, Some(value)) => value.to_string(),
-                        _ => "未知".into(),
-                    };
-                    labels.push(format!(
-                        "{label}{}={state}",
-                        self.map.display_name(&identity)
-                    ));
-                }
-            }
-        }
-        let detail = if labels.is_empty() {
-            "无可识别设备".into()
-        } else {
-            labels.join("、")
-        };
-        let more = if total > labels.len() {
-            format!(" 等{total}项")
-        } else {
-            String::new()
-        };
-        let anomalies = current
-            .and_then(|frame| frame["anomalies"].as_array())
-            .map_or(0, Vec::len);
-        let anomaly_text = if anomalies > 0 {
-            format!("；异常记录 {anomalies}")
-        } else {
-            String::new()
-        };
-        let ended = if !self.frames.is_empty()
+        self.prepare_replay_details();
+        let ended = !self.frames.is_empty()
             && self
                 .playback_nodes
-                .get(
-                    self.playback_nodes
-                        .partition_point(|&index| index <= self.frame),
-                )
-                .copied()
-                .is_none()
-            && !self.playing
-        {
-            "　全站设备回放已结束"
-        } else {
-            ""
-        };
-        let status = format!("{}　状态时刻 {}　本帧变化：信号{}、光带{}、道岔{}；{detail}{more}{anomaly_text}　下一帧直接跳至下一次设备变化或异常{ended}",
-            if station_mode { "全站设备回放" } else { "进路回放" }, current.and_then(|frame| frame["time"].as_str()).unwrap_or("尚无变化时间点"), changes[0], changes[2], changes[1]);
+                .partition_point(|&index| index <= self.frame)
+                == self.playback_nodes.len()
+            && !self.playing;
+        let status = &self
+            .replay_details_cache
+            .prepared
+            .as_ref()
+            .unwrap()
+            .statuses[usize::from(!station_mode) * 2 + usize::from(ended)];
         ui.add(
-            egui::Label::new(RichText::new(&status).color(Color32::from_rgb(105, 127, 151)))
+            egui::Label::new(RichText::new(status).color(Color32::from_rgb(105, 127, 151)))
                 .truncate(),
         )
         .on_hover_text(status);
@@ -980,20 +1111,29 @@ impl eframe::App for App {
                         Err(e) => self.log(e),
                     }
                 }
-                Event::Loaded(tables, frames, summary, map) => {
+                Event::Loaded(loaded) => {
+                    let LoadedResults {
+                        tables,
+                        replay,
+                        index,
+                        map,
+                    } = *loaded;
                     self.busy = false;
-                    self.tables = tables;
-                    self.summary = summary;
+                    // Releasing millions of JSON allocations also takes time.
+                    // Retire the previous dataset off the UI thread.
+                    let retired = (
+                        std::mem::replace(&mut self.tables, tables),
+                        std::mem::replace(&mut self.frames, replay.frames),
+                        std::mem::take(&mut self.map),
+                    );
+                    std::thread::spawn(move || drop(retired));
+                    self.replay_details_cache.invalidate();
+                    self.summary = replay.summary;
                     self.playing = false;
                     self.route_reference_frame = None;
-                    self.playback_nodes = playback_nodes(&frames);
-                    self.signal_playback_nodes = self
-                        .playback_nodes
-                        .iter()
-                        .copied()
-                        .filter(|&index| frame_changes(&frames, index)[0] > 0)
-                        .collect();
-                    self.frames = frames;
+                    self.playback_nodes = index.nodes;
+                    self.signal_playback_nodes = index.signal_nodes;
+                    self.playback_changes = index.changes;
                     self.frame = std::env::args()
                         .collect::<Vec<_>>()
                         .windows(2)
@@ -1036,10 +1176,9 @@ impl eframe::App for App {
                 Event::Analysis(result) => {
                     self.busy = false;
                     match result {
-                        Ok(summary) => {
-                            self.summary = summary;
+                        Ok(result) => {
                             self.log("分析完成，结果已写入输出目录".into());
-                            self.load_results();
+                            self.load_results_from(Some(result));
                         }
                         Err(e) => self.log(format!("分析失败：{e}")),
                     }
@@ -1695,6 +1834,7 @@ fn changed_devices(frames: &[Value], index: usize, kind: &str) -> Vec<String> {
         })
         .collect()
 }
+#[cfg(test)]
 fn playback_nodes(frames: &[Value]) -> Vec<usize> {
     (0..frames.len())
         .filter(|&index| {
@@ -1928,6 +2068,135 @@ fn main() -> eframe::Result {
 mod table_tests {
     use super::*;
     #[test]
+    fn replay_presentation_cache_reuses_frame_and_invalidates_replaced_data() {
+        let map = station_map::StationMap::default();
+        let mut frames = vec![
+            serde_json::json!({"time":"first", "states":{"signal:Y|S":{"code":1}, "switch:W":{"code":2,"occupy":0},"track:T":{"code":0}}}),
+            serde_json::json!({"time":"second", "states":{"signal:Y|S":{"code":2}, "switch:W":{"code":2,"occupy":1},"track:T":{"code":1}},"anomalies":[{}]}),
+        ];
+        let mut index = ReplayIndex::build(&frames);
+        let build = |frames: &[Value], frame, index: &ReplayIndex| {
+            PreparedReplayDetails::build(
+                frames,
+                frame,
+                &index.nodes,
+                &index.signal_nodes,
+                &index.changes,
+                &map,
+            )
+        };
+        let mut cache = ReplayDetailsCache::default();
+        cache.prepare(0, || build(&frames, 0, &index));
+        let first = cache.prepared.as_ref().unwrap();
+        assert_eq!(
+            first.snapshots,
+            [
+                "signalValueMap: {S=1}",
+                "switchValueMap: {W=2}",
+                "railValueMap: {T=0}",
+                "switchOccupyMap: {W=0}"
+            ]
+        );
+        assert_eq!(first.changed_signals, "本帧变化信号：S");
+        assert!(first.statuses[0].contains("信号S=红灯、光带T=空闲、道岔W=定位"));
+        cache.prepare(0, || {
+            panic!("dragging the same frame must reuse presentation")
+        });
+        cache.prepare(1, || build(&frames, 1, &index));
+        let second = cache.prepared.as_ref().unwrap();
+        assert_eq!(second.time, "状态时刻：second");
+        assert_eq!(second.node_index, "回放帧索引：2/2");
+        assert_eq!(second.signal_index, "信号变化时间点索引：2/2");
+        assert_eq!(second.snapshots[3], "switchOccupyMap: {W=1}");
+        assert!(second.statuses[0].contains("；异常记录 1"));
+        assert!(!second.statuses[0].contains("已结束"));
+        assert!(second.statuses[1].ends_with("全站设备回放已结束"));
+        assert!(second.statuses[2].starts_with("进路回放"));
+        cache.prepare(1, || {
+            panic!("playing/mode changes must reuse prepared variants")
+        });
+        // A newly loaded result may reuse the same numeric frame index.
+        frames[1]["time"] = "replacement".into();
+        frames[1]["states"]["signal:Y|S"]["code"] = 3.into();
+        index = ReplayIndex::build(&frames);
+        cache.invalidate();
+        cache.prepare(1, || build(&frames, 1, &index));
+        let replacement = cache.prepared.as_ref().unwrap();
+        assert_eq!(replacement.time, "状态时刻：replacement");
+        assert_eq!(replacement.snapshots[0], "signalValueMap: {S=3}");
+        cache.prepare(0, || build(&frames, 0, &index));
+        assert_eq!(cache.prepared.as_ref().unwrap().time, "状态时刻：first");
+    }
+
+    #[test]
+    #[ignore = "offline benchmark; set SIGNAL_DRAG_MAP and SIGNAL_DRAG_FRAME"]
+    fn benchmark_replay_drag() {
+        let path = std::env::var("SIGNAL_DRAG_MAP").expect("SIGNAL_DRAG_MAP");
+        let station = std::env::var("SIGNAL_DRAG_STATION").unwrap_or_else(|_| "1146036".into());
+        let frame: Value = serde_json::from_slice(
+            &std::fs::read(std::env::var("SIGNAL_DRAG_FRAME").expect("SIGNAL_DRAG_FRAME")).unwrap(),
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(&cc);
+        app.map = station_map::StationMap::load(Path::new(&path), &station).unwrap();
+        app.frames = vec![frame];
+        let index = ReplayIndex::build(&app.frames);
+        app.playback_nodes = index.nodes;
+        app.signal_playback_nodes = index.signal_nodes;
+        app.playback_changes = index.changes;
+        for details in [false, true] {
+            app.map_details = Some(details);
+            let mut timings = Vec::new();
+            let mut paints = Vec::new();
+            let mut vertices = 0;
+            for i in 0..130 {
+                let position = egui::pos2(400. + (i % 30) as f32 * 2., 400. + (i % 17) as f32);
+                let mut events = vec![egui::Event::PointerMoved(position)];
+                if i == 0 {
+                    events.push(egui::Event::PointerButton {
+                        pos: position,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Default::default(),
+                    });
+                }
+                let started = Instant::now();
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1280., 900.),
+                        )),
+                        time: Some(i as f64 / 120.),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| app.replay(ui));
+                    },
+                );
+                let paint = started.elapsed();
+                let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
+                vertices = primitives
+                    .iter()
+                    .map(|p| match &p.primitive {
+                        egui::epaint::Primitive::Mesh(mesh) => mesh.vertices.len(),
+                        _ => 0,
+                    })
+                    .sum::<usize>();
+                if i >= 10 {
+                    paints.push(paint.as_secs_f64() * 1000.);
+                    timings.push(started.elapsed().as_secs_f64() * 1000.);
+                }
+            }
+            timings.sort_by(f64::total_cmp);
+            println!("details={} states={} paint_mean_ms={:.3} total_mean_ms={:.3} p95_ms={:.3} vertices={}", details, app.frames[0]["states"].as_object().unwrap().len(), paints.iter().sum::<f64>() / paints.len() as f64, timings.iter().sum::<f64>() / timings.len() as f64, timings[timings.len() * 95 / 100], vertices);
+        }
+    }
+
+    #[test]
     fn compact_replay_keeps_canvas_and_timeline_inside_viewport() {
         for (width, height) in [(800., 320.), (1024., 400.), (1280., 450.)] {
             let ctx = egui::Context::default();
@@ -1958,6 +2227,69 @@ mod table_tests {
             }
         }
     }
+    #[test]
+    fn prepared_replay_index_keeps_occupancy_changes_and_anomaly_only_frames() {
+        let frames = vec![
+            serde_json::json!({"states": {"signal:S": {"code": 1}, "switch:W": {"code": 2, "occupy": 0}}}),
+            serde_json::json!({"states": {"signal:S": {"code": 1}, "switch:W": {"code": 2, "occupy": 0}}}),
+            serde_json::json!({"states": {"signal:S": {"code": 1}, "switch:W": {"code": 2, "occupy": 1}}}),
+            serde_json::json!({"states": {"signal:S": {"code": 1}, "switch:W": {"code": 2, "occupy": 1}}, "anomalies": [{"category": "持续占用"}]}),
+            serde_json::json!({"states": {"signal:S": {"code": 2}, "switch:W": {"code": 2, "occupy": 1}}}),
+        ];
+        let index = ReplayIndex::build(&frames);
+        assert_eq!(index.nodes, vec![0, 2, 3, 4]);
+        assert_eq!(index.signal_nodes, vec![0, 4]);
+        assert_eq!(
+            index.changes,
+            vec![[1, 1, 0], [0; 3], [0, 1, 0], [0; 3], [1, 0, 0]]
+        );
+        assert!(ReplayIndex::build(&[]).nodes.is_empty());
+    }
+
+    #[test]
+    fn analyzed_snapshots_transfer_without_copying() {
+        let result = signal_replay_core::AnalysisResult {
+            frames: vec![serde_json::json!({"states": {"signal:S": {"code": 1}}})],
+            devices: vec![serde_json::json!({"id": "signal:S"})],
+            summary: serde_json::json!({"frames": 1}),
+        };
+        let frames = result.frames.as_ptr();
+        let devices = result.devices.as_ptr();
+        let replay = ReplayData::from(result);
+        assert_eq!(replay.frames.as_ptr(), frames);
+        assert_eq!(replay.devices.as_ptr(), devices);
+        assert_eq!(replay.summary["frames"], 1);
+    }
+
+    #[test]
+    #[ignore = "offline benchmark; set SIGNAL_REPLAY_BENCH_PATH to a saved replay.json"]
+    fn benchmark_replay_loading() {
+        let path = std::env::var("SIGNAL_REPLAY_BENCH_PATH").expect("SIGNAL_REPLAY_BENCH_PATH");
+        let started = Instant::now();
+        let (replay, legacy) = if std::env::var_os("SIGNAL_REPLAY_BENCH_LEGACY").is_some() {
+            let payload: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let replay = ReplayData {
+                frames: payload["frames"].as_array().unwrap().clone(),
+                devices: payload["devices"].as_array().cloned().unwrap_or_default(),
+                summary: payload["summary"].clone(),
+            };
+            (replay, Some(payload))
+        } else {
+            (ReplayData::read(Path::new(&path)).unwrap(), None)
+        };
+        let load = started.elapsed();
+        let phase = Instant::now();
+        let index = ReplayIndex::build(&replay.frames);
+        println!(
+            "frames={} nodes={} load_seconds={:.3} index_seconds={:.3} legacy={}",
+            replay.frames.len(),
+            index.nodes.len(),
+            load.as_secs_f64(),
+            phase.elapsed().as_secs_f64(),
+            legacy.is_some()
+        );
+    }
+
     #[test]
     fn legacy_event_exports_rebuild_snapshots_and_include_anomaly_nodes() {
         let mut tables: Vec<Table> = (0..TABS.len()).map(|_| Table::default()).collect();

@@ -72,7 +72,7 @@ PostgreSQL 密码只从本次界面输入或 `SIGNAL_PG_PASSWORD` 读取，不�
 
 地图目录按原版先查找根目录的 `<7位站码>.map`，再递归查找；找到多份同名地图时提示缩小目录范围。Digit 配置按文件名和所在目录匹配本地站名，唯一匹配时自动回填站码；JSON 配置读取其站码。
 
-结果加载优先使用 `replay.json`，也支持原版 `frame_state_maps.csv` 四类状态 Map；缺少快照时可从设备事件 CSV 恢复。右侧信号详情包含帧索引、变化信号、异常说明和四类原始状态，时间轴及前后帧按钮按设备变化或异常节点导航。地图保留完整码及场码限定名称，避免不同场同名设备混用。
+结果加载优先使用 `replay.json`，也支持原版 `frame_state_maps.csv` 四类状态 Map；缺少快照时可从设备事件 CSV 恢复。分析完成后直接复用内存中的回放状态，变化时间点索引在后台建立，替换结果时也在后台释放旧快照，减少大数据量加载时的界面停顿。地图拖动和缩放复用当前帧的设备状态与详情缓存，换帧时更新，避免每次鼠标移动都重新解算全站设备。右侧信号详情包含帧索引、变化信号、异常说明和四类原始状态，时间轴及前后帧按钮按设备变化或异常节点导航。地图保留完整码及场码限定名称，避免不同场同名设备混用。
 
 ## 能力与迁移边界
 
@@ -102,7 +102,6 @@ python3 scripts/check_rust_updater.py --binary rust/target/release/signal-route-
 python3.12 -m unittest discover -s scripts -p 'test_release*.py' -v
 python3.12 scripts/rust_release.py version
 ```
-
 
 GitHub Actions 的 **Rust build and release** 对所有分支提交及 PR 执行验证、三平台构建和打包，包含当前 Rust 开发分支。先验证版本及发布脚本，再执行 Windows x64、Linux x64、macOS ARM64 的格式、Clippy、测试、构建和解压启动检查。手动运行默认仅构建；推送与 `rust/Cargo.toml` workspace version 一致的 `vMAJOR.MINOR.PATCH` 标签后，所有平台成功才进入发布任务。手动勾选 `publish` 时必须选择对应版本标签，选择分支会在验证阶段报错。
 

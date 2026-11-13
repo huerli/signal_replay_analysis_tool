@@ -22,6 +22,23 @@ pub struct StationMap {
     label_threshold: f32,
     track_requirements: HashMap<String, Vec<(String, i64)>>,
     configured_tracks: HashSet<String>,
+    geometry: Vec<FeatureGeometry>,
+    switches: HashMap<String, usize>,
+    display_names: HashMap<String, String>,
+    draw_order: Vec<usize>,
+    frame_key: Option<Option<usize>>,
+    frame_states: Vec<FeatureState>,
+}
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct FeatureState {
+    value: Option<i64>,
+    active: bool,
+}
+#[derive(Default)]
+struct FeatureGeometry {
+    bounds: [f64; 4],
+    switch_legs: Vec<usize>,
+    switch_vectors: Vec<Vec2>,
 }
 #[derive(Default)]
 struct Feature {
@@ -91,6 +108,19 @@ impl StationMap {
         }
     }
     pub fn display_name(&self, identity: &str) -> String {
+        if !self.display_names.is_empty() {
+            return self
+                .display_names
+                .get(identity)
+                .map(|name| {
+                    if name.is_empty() {
+                        identity.to_owned()
+                    } else {
+                        name.clone()
+                    }
+                })
+                .unwrap_or_else(|| identity.rsplit('|').next().unwrap_or(identity).into());
+        }
         self.features
             .iter()
             .find(|feature| {
@@ -151,11 +181,7 @@ impl StationMap {
             .into_iter()
             .flatten()
         {
-            if let Some(switch) = self
-                .features
-                .iter()
-                .find(|candidate| candidate.kind == "道岔" && candidate.code == *switch_code)
-            {
+            if let Some(switch) = self.switch_feature(switch_code) {
                 match device_field(frame, switch, "occupy") {
                     Some(1) => return Some(1),
                     Some(2) => locked = true,
@@ -435,20 +461,127 @@ impl StationMap {
         if out.features.is_empty() {
             return Err("地图没有可显示的站场图元，请检查站码".into());
         }
+        out.prepare_geometry();
         Ok(out)
+    }
+    fn prepare_geometry(&mut self) {
+        self.frame_key = None;
+        self.display_names.clear();
+        self.switches.clear();
+        self.draw_order = (0..self.features.len()).collect();
+        self.draw_order
+            .sort_by_key(|&index| feature_layer(&self.features[index]));
+        for feature in self.features.iter().filter(|f| f.kind != "标签") {
+            for identity in [&feature.code, &feature.name] {
+                self.display_names
+                    .entry(identity.clone())
+                    .or_insert_with(|| feature.name.clone());
+            }
+            for end in (1..=feature.code.len()).filter(|&end| feature.code.is_char_boundary(end)) {
+                self.display_names
+                    .entry(format!("{}|{}", &feature.code[..end], feature.name))
+                    .or_insert_with(|| feature.name.clone());
+            }
+        }
+        for (index, feature) in self.features.iter().enumerate() {
+            if feature.kind == "道岔" {
+                self.switches.entry(feature.code.clone()).or_insert(index);
+            }
+        }
+        self.geometry = self
+            .features
+            .iter()
+            .map(|feature| {
+                let mut bounds = [
+                    f64::INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                ];
+                extend_bounds(&mut bounds, &feature.parts);
+                let switch_legs: Vec<_> = if feature.kind == "道岔" {
+                    self.features
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, leg)| {
+                            leg.kind == "道岔股道" && leg.source_code == feature.code
+                        })
+                        .map(|(index, _)| index)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                // Include native legs: the switch anchor itself can be outside the viewport.
+                for &index in &switch_legs {
+                    extend_bounds(&mut bounds, &self.features[index].parts);
+                }
+                let switch_vectors = if feature.kind == "道岔" && switch_legs.is_empty() {
+                    switch_vectors(feature, &self.features)
+                } else {
+                    Vec::new()
+                };
+                FeatureGeometry {
+                    bounds,
+                    switch_legs,
+                    switch_vectors,
+                }
+            })
+            .collect();
+    }
+    fn prepare_frame(&mut self, frame: Option<&Value>, frame_index: usize) {
+        let key = frame.map(|_| frame_index);
+        if self.frame_key == Some(key) {
+            return;
+        }
+        // A drag only changes the view transform. Resolve raw device identities,
+        // turnout requirements and track occupancy once per selected snapshot.
+        self.frame_states = self
+            .features
+            .iter()
+            .map(|feature| {
+                if feature.kind == "轨道电路" {
+                    FeatureState {
+                        value: self.displayed_track_state(feature, frame),
+                        active: self.track_active(feature, frame),
+                    }
+                } else {
+                    FeatureState {
+                        value: if matches!(feature.kind.as_str(), "道岔" | "信号机") {
+                            device_state(frame, feature)
+                        } else {
+                            None
+                        },
+                        active: true,
+                    }
+                }
+            })
+            .collect();
+        self.frame_key = Some(key);
+    }
+    fn switch_feature(&self, code: &str) -> Option<&Feature> {
+        if let Some(&index) = self.switches.get(code) {
+            self.features.get(index)
+        } else {
+            // Also support maps assembled directly by tests.
+            self.features
+                .iter()
+                .find(|f| f.kind == "道岔" && f.code == code)
+        }
     }
     fn track_active(&self, f: &Feature, frame: Option<&Value>) -> bool {
         self.track_requirements.get(&f.code).is_none_or(|req| {
             req.iter().all(|(code, want)| {
-                self.features
-                    .iter()
-                    .find(|s| s.kind == "道岔" && s.code == *code)
+                self.switch_feature(code)
                     .and_then(|s| device_state(frame, s))
                     .is_none_or(|v| v == *want)
             })
         })
     }
-    pub fn show(&mut self, ui: &mut egui::Ui, frame: Option<&Value>) {
+    pub fn show(&mut self, ui: &mut egui::Ui, frame: Option<&Value>, frame_index: usize) {
+        if self.geometry.len() != self.features.len() {
+            self.prepare_geometry();
+        }
+        self.prepare_frame(frame, frame_index);
         let (rect, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         let painter = ui.painter_at(rect);
@@ -511,205 +644,207 @@ impl StationMap {
         };
         let mut nearest = None;
         let mut distance = 12.;
-        for layer in 0..7 {
-            for (index, f) in self.features.iter().enumerate() {
-                let target = match f.kind.as_str() {
-                    "轨道" => 0,
-                    "轨道电路" => 1,
-                    "道岔股道" => 2,
-                    "绝缘节" => 3,
-                    "道岔" => 4,
-                    "信号机" | "土挡" => 5,
-                    _ => 6,
-                };
-                if target != layer {
+        for &index in &self.draw_order {
+            let f = &self.features[index];
+            let geometry = self.geometry.get(index);
+            if let Some(geometry) = geometry {
+                // Symbols and labels use screen points, so retain a conservative margin.
+                let margin = 100. + f.name.chars().count() as f32 * self.text_size.max(8.) * 2.;
+                let feature_rect = egui::Rect::from_two_pos(
+                    screen([geometry.bounds[0], geometry.bounds[1]]),
+                    screen([geometry.bounds[2], geometry.bounds[3]]),
+                );
+                if !rect.expand(margin).intersects(feature_rect) {
                     continue;
                 }
-                let state = device_state(frame, f);
-                let parts: Vec<Vec<Pos2>> = f
-                    .parts
-                    .iter()
-                    .map(|part| part.iter().map(|p| screen(*p)).collect())
-                    .collect();
-                if f.kind == "轨道" {
-                    if f.surveying {
-                        draw_parts(&painter, &parts, TRACK, 2.);
-                    } else {
-                        for part in &parts {
-                            if part.len() > 1 {
-                                painter.add(egui::Shape::dashed_line(
-                                    part,
-                                    Stroke::new(2.0_f32, Color32::from_rgb(204, 204, 204)),
-                                    4.,
-                                    4.,
-                                ));
-                            }
-                        }
-                    }
-                } else if f.kind == "轨道电路" {
-                    // The Qt scene shows configured circuit baselines before replay,
-                    // then hides them and uses only state overlays during playback.
-                    if frame.is_none()
-                        && (self.configured_tracks.contains(&f.code)
-                            || self.configured_tracks.contains(&f.name))
-                    {
-                        draw_parts(&painter, &parts, TRACK, 2.);
-                    }
-                    let state = self.displayed_track_state(f, frame);
-                    if self.track_active(f, frame) {
-                        let route = self.route.contains(&f.code);
-                        let (color, width) = track_style(state, route, self.route_yd);
-                        if let Some(color) = color {
-                            draw_parts(&painter, &parts, color, (width * symbol_scale).max(1.));
-                        }
-                    }
-                } else if f.kind == "道岔股道" {
-                    draw_parts(&painter, &parts, Color32::BLACK, 5.);
-                } else if f.kind == "绝缘节" {
-                    if f.category != 2 {
-                        for p in parts.iter().filter_map(|p| p.first()) {
-                            painter.circle_stroke(
-                                *p,
-                                1.05,
-                                Stroke::new(1.2_f32, Color32::from_rgb(255, 187, 0)),
-                            );
-                        }
-                    }
-                } else if f.kind == "道岔" {
-                    let native: Vec<_> = self
-                        .features
-                        .iter()
-                        .filter(|s| s.kind == "道岔股道" && s.source_code == f.code)
-                        .collect();
-                    let display = state.unwrap_or(-1);
-                    let color = switch_color(display);
-                    if !native.is_empty() {
-                        for leg in native {
-                            if switch_leg_visible(&leg.location, display) {
-                                let p: Vec<_> = leg
-                                    .parts
-                                    .iter()
-                                    .map(|part| part.iter().map(|p| screen(*p)).collect())
-                                    .collect();
-                                draw_parts(&painter, &p, color, 4.);
-                            }
-                        }
-                    } else if let Some(p) = parts.first().and_then(|p| p.first()) {
-                        let vectors = switch_vectors(f, &self.features);
-                        let length = 7. * (self.zoom_percent() / 1200.).clamp(0.3, 1.);
-                        let points = switch_points(&vectors, display, length);
-                        painter.add(egui::Shape::line(
-                            points.into_iter().map(|v| *p + v).collect(),
-                            Stroke::new(
-                                (2.8 * (self.zoom_percent() / 1200.).clamp(0.3, 1.)).max(0.9),
-                                color,
-                            ),
-                        ));
-                    }
-                } else if f.kind == "信号机" {
-                    if let Some(p) = parts.first().and_then(|p| p.first()) {
-                        draw_signal(
-                            &painter,
-                            *p,
-                            f,
-                            state,
-                            self.zoom_percent(),
-                            symbol_scale,
-                            ui.input(|i| i.time) % 1. < 0.5,
-                        );
-                        if matches!(state, Some(7..=11)) {
-                            ui.ctx()
-                                .request_repaint_after(std::time::Duration::from_millis(100));
-                        }
-                    }
-                } else if f.kind == "土挡" {
-                    if let Some(p) = parts.first().and_then(|p| p.first()) {
-                        for (a, b) in [
-                            ([0., -18.], [13., -18.]),
-                            ([2., -18.], [2., 16.]),
-                            ([0., 16.], [13., 16.]),
-                        ] {
-                            let rot = |v: [f32; 2]| {
-                                let r = f.angle.to_radians() as f32;
-                                *p + egui::vec2(
-                                    v[0] * r.cos() - v[1] * r.sin(),
-                                    v[0] * r.sin() + v[1] * r.cos(),
-                                ) * 0.5
-                            };
-                            painter.line_segment([rot(a), rot(b)], Stroke::new(2.0_f32, BASE));
-                        }
-                    }
-                } else if !f.name.is_empty()
-                    && (matches!(f.category, 50 | 96)
-                        || self.zoom_percent() >= self.label_threshold.max(1.))
-                {
-                    if let Some(p) = parts.first().and_then(|p| p.first()) {
-                        let size = self.text_size.max(8.)
-                            + match f.category {
-                                50 => 3.,
-                                96 => 1.,
-                                _ => 0.,
-                            };
-                        painter.text(
-                            *p + egui::vec2(0., size * 0.5),
-                            if f.category == 3 {
-                                egui::Align2::LEFT_TOP
-                            } else {
-                                egui::Align2::CENTER_BOTTOM
-                            },
-                            &f.name,
-                            egui::FontId::proportional(size * 4. / 3.),
-                            if f.category == 2 {
-                                Color32::WHITE
-                            } else {
-                                Color32::YELLOW
-                            },
-                        );
-                    }
-                }
-                if f.kind == "道岔" && self.zoom_percent() >= self.label_threshold.max(1.) {
-                    if let Some(p) = parts.first().and_then(|p| p.first()) {
-                        painter.text(
-                            *p + egui::vec2(0., 4.),
-                            egui::Align2::CENTER_TOP,
-                            &f.name,
-                            egui::FontId::proportional(self.text_size.max(8.) * 4. / 3.),
-                            switch_color(state.unwrap_or(-1)),
-                        );
-                    }
-                }
-                if let Some(mouse) = response.interact_pointer_pos() {
-                    for part in &parts {
-                        for p in part {
-                            let d = mouse.distance(*p);
-                            if d < distance {
-                                distance = d;
-                                nearest = Some(index)
-                            }
-                        }
-                        for pair in part.windows(2) {
-                            let d = point_segment_distance(mouse, pair[0], pair[1]);
-                            if d < distance {
-                                distance = d;
-                                nearest = Some(index)
-                            }
-                        }
-                    }
-                }
-                if self.selected == Some(index) {
+            }
+            let state = self.frame_states[index].value;
+            let parts: Vec<Vec<Pos2>> = f
+                .parts
+                .iter()
+                .map(|part| part.iter().map(|p| screen(*p)).collect())
+                .collect();
+            if f.kind == "轨道" {
+                if f.surveying {
+                    draw_parts(&painter, &parts, TRACK, 2.);
+                } else {
                     for part in &parts {
                         if part.len() > 1 {
-                            painter.add(egui::Shape::line(
-                                part.clone(),
-                                Stroke::new(2.0_f32, Color32::from_rgb(255, 146, 43)),
+                            painter.add(egui::Shape::dashed_line(
+                                part,
+                                Stroke::new(2.0_f32, Color32::from_rgb(204, 204, 204)),
+                                4.,
+                                4.,
                             ));
-                        } else if let Some(p) = part.first() {
-                            painter.circle_stroke(
-                                *p,
-                                10.,
-                                Stroke::new(2.0_f32, Color32::from_rgb(255, 146, 43)),
-                            );
                         }
+                    }
+                }
+            } else if f.kind == "轨道电路" {
+                // The Qt scene shows configured circuit baselines before replay,
+                // then hides them and uses only state overlays during playback.
+                if frame.is_none()
+                    && (self.configured_tracks.contains(&f.code)
+                        || self.configured_tracks.contains(&f.name))
+                {
+                    draw_parts(&painter, &parts, TRACK, 2.);
+                }
+                if self.frame_states[index].active {
+                    let route = self.route.contains(&f.code);
+                    let (color, width) = track_style(state, route, self.route_yd);
+                    if let Some(color) = color {
+                        draw_parts(&painter, &parts, color, (width * symbol_scale).max(1.));
+                    }
+                }
+            } else if f.kind == "道岔股道" {
+                draw_parts(&painter, &parts, Color32::BLACK, 5.);
+            } else if f.kind == "绝缘节" {
+                if f.category != 2 {
+                    for p in parts.iter().filter_map(|p| p.first()) {
+                        painter.circle_stroke(
+                            *p,
+                            1.05,
+                            Stroke::new(1.2_f32, Color32::from_rgb(255, 187, 0)),
+                        );
+                    }
+                }
+            } else if f.kind == "道岔" {
+                let native = geometry
+                    .map(|g| g.switch_legs.as_slice())
+                    .unwrap_or_default();
+                let display = state.unwrap_or(-1);
+                let color = switch_color(display);
+                if !native.is_empty() {
+                    for &leg_index in native {
+                        let leg = &self.features[leg_index];
+                        if switch_leg_visible(&leg.location, display) {
+                            let p: Vec<_> = leg
+                                .parts
+                                .iter()
+                                .map(|part| part.iter().map(|p| screen(*p)).collect())
+                                .collect();
+                            draw_parts(&painter, &p, color, 4.);
+                        }
+                    }
+                } else if let Some(p) = parts.first().and_then(|p| p.first()) {
+                    let vectors = geometry
+                        .map(|g| g.switch_vectors.as_slice())
+                        .unwrap_or_default();
+                    let length = 7. * (self.zoom_percent() / 1200.).clamp(0.3, 1.);
+                    let points = switch_points(vectors, display, length);
+                    painter.add(egui::Shape::line(
+                        points.into_iter().map(|v| *p + v).collect(),
+                        Stroke::new(
+                            (2.8 * (self.zoom_percent() / 1200.).clamp(0.3, 1.)).max(0.9),
+                            color,
+                        ),
+                    ));
+                }
+            } else if f.kind == "信号机" {
+                if let Some(p) = parts.first().and_then(|p| p.first()) {
+                    draw_signal(
+                        &painter,
+                        *p,
+                        f,
+                        state,
+                        self.zoom_percent(),
+                        symbol_scale,
+                        ui.input(|i| i.time) % 1. < 0.5,
+                    );
+                    if matches!(state, Some(7..=11)) {
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(100));
+                    }
+                }
+            } else if f.kind == "土挡" {
+                if let Some(p) = parts.first().and_then(|p| p.first()) {
+                    for (a, b) in [
+                        ([0., -18.], [13., -18.]),
+                        ([2., -18.], [2., 16.]),
+                        ([0., 16.], [13., 16.]),
+                    ] {
+                        let rot = |v: [f32; 2]| {
+                            let r = f.angle.to_radians() as f32;
+                            *p + egui::vec2(
+                                v[0] * r.cos() - v[1] * r.sin(),
+                                v[0] * r.sin() + v[1] * r.cos(),
+                            ) * 0.5
+                        };
+                        painter.line_segment([rot(a), rot(b)], Stroke::new(2.0_f32, BASE));
+                    }
+                }
+            } else if !f.name.is_empty()
+                && (matches!(f.category, 50 | 96)
+                    || self.zoom_percent() >= self.label_threshold.max(1.))
+            {
+                if let Some(p) = parts.first().and_then(|p| p.first()) {
+                    let size = self.text_size.max(8.)
+                        + match f.category {
+                            50 => 3.,
+                            96 => 1.,
+                            _ => 0.,
+                        };
+                    painter.text(
+                        *p + egui::vec2(0., size * 0.5),
+                        if f.category == 3 {
+                            egui::Align2::LEFT_TOP
+                        } else {
+                            egui::Align2::CENTER_BOTTOM
+                        },
+                        &f.name,
+                        egui::FontId::proportional(size * 4. / 3.),
+                        if f.category == 2 {
+                            Color32::WHITE
+                        } else {
+                            Color32::YELLOW
+                        },
+                    );
+                }
+            }
+            if f.kind == "道岔" && self.zoom_percent() >= self.label_threshold.max(1.) {
+                if let Some(p) = parts.first().and_then(|p| p.first()) {
+                    painter.text(
+                        *p + egui::vec2(0., 4.),
+                        egui::Align2::CENTER_TOP,
+                        &f.name,
+                        egui::FontId::proportional(self.text_size.max(8.) * 4. / 3.),
+                        switch_color(state.unwrap_or(-1)),
+                    );
+                }
+            }
+            if let Some(mouse) = response
+                .interact_pointer_pos()
+                .filter(|_| response.clicked())
+            {
+                for part in &parts {
+                    for p in part {
+                        let d = mouse.distance(*p);
+                        if d < distance {
+                            distance = d;
+                            nearest = Some(index)
+                        }
+                    }
+                    for pair in part.windows(2) {
+                        let d = point_segment_distance(mouse, pair[0], pair[1]);
+                        if d < distance {
+                            distance = d;
+                            nearest = Some(index)
+                        }
+                    }
+                }
+            }
+            if self.selected == Some(index) {
+                for part in &parts {
+                    if part.len() > 1 {
+                        painter.add(egui::Shape::line(
+                            part.clone(),
+                            Stroke::new(2.0_f32, Color32::from_rgb(255, 146, 43)),
+                        ));
+                    } else if let Some(p) = part.first() {
+                        painter.circle_stroke(
+                            *p,
+                            10.,
+                            Stroke::new(2.0_f32, Color32::from_rgb(255, 146, 43)),
+                        );
                     }
                 }
             }
@@ -717,6 +852,17 @@ impl StationMap {
         if response.clicked() {
             self.selected = nearest;
         }
+    }
+}
+fn feature_layer(feature: &Feature) -> u8 {
+    match feature.kind.as_str() {
+        "轨道" => 0,
+        "轨道电路" => 1,
+        "道岔股道" => 2,
+        "绝缘节" => 3,
+        "道岔" => 4,
+        "信号机" | "土挡" => 5,
+        _ => 6,
     }
 }
 fn extend_bounds(b: &mut [f64; 4], parts: &[Vec<[f64; 2]>]) {
@@ -1101,6 +1247,175 @@ pub fn device_metadata(path: &Path, station: &str) -> Result<Vec<Value>, String>
 mod tests {
     use super::*;
     #[test]
+    fn cached_frame_retains_turnout_occupancy_and_refreshes_on_seek() {
+        let mut map = StationMap {
+            features: vec![
+                Feature {
+                    kind: "信号机".into(),
+                    code: "123456701S".into(),
+                    name: "S".into(),
+                    ..Default::default()
+                },
+                Feature {
+                    kind: "道岔".into(),
+                    code: "123456701W".into(),
+                    name: "W".into(),
+                    ..Default::default()
+                },
+                Feature {
+                    kind: "轨道电路".into(),
+                    code: "123456701T".into(),
+                    name: "T".into(),
+                    ..Default::default()
+                },
+            ],
+            track_requirements: HashMap::from([(
+                "123456701T".into(),
+                vec![("123456701W".into(), 2)],
+            )]),
+            ..Default::default()
+        };
+        map.prepare_geometry();
+        let frames = [
+            json!({"states": {"signal:S": {"code": 1}, "switch:W": {"code": 2, "occupy": 2}}}),
+            json!({"states": {"signal:S": {"code": 7}, "switch:W": {"code": 3, "occupy": 1}}}),
+            json!({"noWhiteBandStations": ["123456701"], "states": {"track:T": {"code": 2}, "switch:W": {"code": 2}}}),
+        ];
+        for index in [0, 1, 2, 0] {
+            map.prepare_frame(Some(&frames[index]), index);
+            assert_eq!(
+                map.frame_states[0].value,
+                device_state(Some(&frames[index]), &map.features[0])
+            );
+            assert_eq!(
+                map.frame_states[2].value,
+                map.displayed_track_state(&map.features[2], Some(&frames[index]))
+            );
+            assert_eq!(map.frame_states[2].active, index != 1);
+            let allocation = map.frame_states.as_ptr();
+            map.pan += egui::vec2(15., 10.);
+            map.prepare_frame(Some(&frames[index]), index);
+            assert_eq!(map.frame_states.as_ptr(), allocation);
+        }
+        map.prepare_frame(None, 0);
+        assert_eq!(map.frame_states[0].value, None);
+        assert_eq!(map.frame_states[2].value, None);
+    }
+
+    #[test]
+    fn indexed_names_preserve_first_feature_and_yard_scope() {
+        let mut map = StationMap {
+            features: vec![
+                Feature {
+                    kind: "标签".into(),
+                    code: "123456701S".into(),
+                    name: "label".into(),
+                    ..Default::default()
+                },
+                Feature {
+                    kind: "信号机".into(),
+                    code: "123456701S".into(),
+                    name: "S".into(),
+                    ..Default::default()
+                },
+                Feature {
+                    kind: "信号机".into(),
+                    code: "123456702S".into(),
+                    name: "S".into(),
+                    ..Default::default()
+                },
+                Feature {
+                    kind: "轨道电路".into(),
+                    code: "123456701T".into(),
+                    name: String::new(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let identities = [
+            "123456701S",
+            "S",
+            "123456701|S",
+            "123456702|S",
+            "1234567|S",
+            "unknown|X",
+            "123456701T",
+            "123456701|",
+        ];
+        let expected: Vec<_> = identities.iter().map(|id| map.display_name(id)).collect();
+        map.prepare_geometry();
+        assert_eq!(
+            identities
+                .iter()
+                .map(|id| map.display_name(id))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(map.draw_order, vec![3, 1, 2, 0]);
+    }
+
+    #[test]
+    #[ignore = "offline drag benchmark; set SIGNAL_DRAG_MAP and SIGNAL_DRAG_FRAME"]
+    fn benchmark_map_drag() {
+        use std::time::Instant;
+        let path = std::env::var("SIGNAL_DRAG_MAP").expect("SIGNAL_DRAG_MAP");
+        let station = std::env::var("SIGNAL_DRAG_STATION").unwrap_or_else(|_| "1146036".into());
+        let frame: Value = serde_json::from_slice(
+            &std::fs::read(std::env::var("SIGNAL_DRAG_FRAME").expect("SIGNAL_DRAG_FRAME")).unwrap(),
+        )
+        .unwrap();
+        let mut map = StationMap::load(Path::new(&path), &station).unwrap();
+        let ctx = egui::Context::default();
+        let mut timings = Vec::new();
+        let mut paints = Vec::new();
+        let mut vertices = 0;
+        for zoom in [1., 16.] {
+            map.zoom = zoom;
+            timings.clear();
+            paints.clear();
+            for i in 0..130 {
+                // Same data and scale, changing only the viewport translation.
+                map.pan = egui::vec2((i % 30) as f32 * 2., (i % 17) as f32);
+                let started = Instant::now();
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            Pos2::ZERO,
+                            egui::vec2(1280., 900.),
+                        )),
+                        time: Some(i as f64 / 120.),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            map.show(ui, Some(&frame), 0);
+                        });
+                    },
+                );
+                let paint = started.elapsed();
+                let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
+                vertices = primitives
+                    .iter()
+                    .map(|p| match &p.primitive {
+                        egui::epaint::Primitive::Mesh(mesh) => mesh.vertices.len(),
+                        _ => 0,
+                    })
+                    .sum::<usize>();
+                if i >= 10 {
+                    paints.push(paint.as_secs_f64() * 1000.);
+                    timings.push(started.elapsed().as_secs_f64() * 1000.);
+                }
+            }
+            timings.sort_by(f64::total_cmp);
+            println!("features={} zoom={} paint_mean_ms={:.3} total_mean_ms={:.3} p95_ms={:.3} vertices={}",
+                map.features.len(), zoom, paints.iter().sum::<f64>() / paints.len() as f64,
+                timings.iter().sum::<f64>() / timings.len() as f64,
+                timings[timings.len() * 95 / 100], vertices);
+        }
+    }
+
+    #[test]
     fn repeated_signal_names_and_occupancy_bind_to_their_own_yard() {
         let first = Feature {
             kind: "信号机".into(),
@@ -1378,6 +1693,14 @@ mod tests {
         let label = map.features.iter().find(|f| f.kind == "标签").unwrap();
         assert_eq!(label.code, "123456701001");
         assert_eq!(label.angle, 90.);
+        assert_eq!(map.geometry.len(), map.features.len());
+        let switch_index = map.switches["123456701001"];
+        let leg_index = map.geometry[switch_index].switch_legs[0];
+        assert_eq!(map.features[leg_index].source_code, "123456701001");
+        assert!(map.geometry[switch_index]
+            .bounds
+            .iter()
+            .all(|v| v.is_finite()));
         assert_eq!(map.display_name("123456701001"), "1");
         std::fs::remove_file(path).unwrap();
     }

@@ -27,6 +27,41 @@
 - 兼容原版四类 Map 的 frame_state_maps.csv 和 Rust 长表；无快照时从事件表恢复状态。原版机务段非原始报文的无白光带规则仅改变显示，不改原始状态。
 - 详情、330 像素面板、变化时间点导航、整站/进路适配边距已对照原版修正。本地旧版 277 帧导出已实际启动检查。
 
+## 分析与加载性能（2026-11-04）
+
+对照 `main` 分支的 Python 实现，将快照预处理、变化时间索引放到后台，复用分析完成后的内存结果；移除进路分析的全量 JSON 深拷贝、重复 replay 写入和设备码位表的重复规范化。进路区间时间预解析，诊断按时间索引关联帧；JSON 导出改为缓冲流式写入。保持进路判定和导出格式。
+
+本机离线样本为 429 MB、2902 帧、186 条进路。相同地图与快照下，进路处理从 12.378 秒降至 9.808 秒，基准进程峰值 RSS 从 10,605,600 KiB 降至 5,317,976 KiB；前后全部 CSV/JSON 导出逐字节一致。仅加载 JSON 的对比从 23.676 秒降至 5.315 秒，峰值 RSS 从 10,588,008 KiB 降至 5,716,320 KiB；加载后的导航索引约 0.98 秒，在后台计算。计时受同时运行的旧应用和内存压力影响，属于单次本地测量，不代表所有数据的加速比例。新分析完成后直接移交快照，无需再次加载 JSON。
+
+离线复测（不访问接口，进路基准输出目录必须不存在）：
+
+```bash
+cargo run --manifest-path rust/Cargo.toml --release --locked -p signal-replay-core \
+  --example bench_routes -- /path/to/replay.json /path/to/station.map 1234567 /tmp/new-route-benchmark
+SIGNAL_REPLAY_BENCH_PATH=/path/to/replay.json cargo test \
+  --manifest-path rust/Cargo.toml --release --locked -p signal-route-analyzer \
+  benchmark_replay_loading -- --ignored --nocapture
+```
+
+加载基准可额外设置 `SIGNAL_REPLAY_BENCH_LEGACY=1`，对照旧版通用 JSON 加载和整份快照复制路径。它会占用较多内存，适合单独运行。
+
+## 地图拖动性能（2026-11-04）
+
+将全站设备显示状态和道岔约束按当前回放帧缓存，图元绘制顺序与设备名称索引在载入地图时建立；详情快照、变化说明和底部状态文本也只在换帧时重建。拖动、缩放、进路高亮、选中设备与信号闪烁继续实时更新；重新载入结果会清除缓存。
+
+同一张 9226 图元地图、同一个 624 设备状态快照、1280×900 画布，120 次预热后的拖动重绘：全站地图平均 CPU 绘制与网格生成合计从 34.332 ms 降至 5.929 ms（约减少 83%），P95 从 37.278 ms 降至 6.119 ms；16 倍缩放从 1.331 ms 降至 0.180 ms。修改后的完整回放页面在隐藏/显示详情时分别为 6.398/6.218 ms。指标不含显卡渲染和窗口系统开销，不直接代表实际显示帧率。
+
+离线复测使用独立帧 JSON 对象（`replay.json` 的一个 `frames` 元素），不加载整段历史：
+
+```bash
+SIGNAL_DRAG_MAP=/path/to/station.map SIGNAL_DRAG_STATION=1234567 \
+SIGNAL_DRAG_FRAME=/path/to/frame.json cargo test \
+  --manifest-path rust/Cargo.toml --release --locked -p signal-route-analyzer \
+  drag -- --ignored --nocapture
+```
+
+回归覆盖缓存复用、前后跳帧、重载同帧号、无快照、道岔占用推导、无白光带规则及跨场同名设备名称优先级。
+
 ## 尚有限制
 
 - 使用 egui 重绘，保留分栏、配色、页签和操作结构；不声称与 Qt 逐像素一致。

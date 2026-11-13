@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
 };
 
@@ -118,10 +119,28 @@ fn text(path: &Path) -> Result<String> {
     if b.starts_with(&[0xfe, 0xff]) {
         return Ok(encoding_rs::UTF_16BE.decode(&b[2..]).0.into_owned());
     }
-    Ok(match String::from_utf8(b.clone()) {
-        Ok(s) => s.trim_start_matches('\u{feff}').into(),
-        Err(_) => encoding_rs::GB18030.decode(&b).0.into_owned(),
+    Ok(match String::from_utf8(b) {
+        Ok(mut s) => {
+            let prefix = s.len() - s.trim_start_matches('\u{feff}').len();
+            if prefix != 0 {
+                s.drain(..prefix);
+            }
+            s
+        }
+        Err(error) => encoding_rs::GB18030.decode(error.as_bytes()).0.into_owned(),
     })
+}
+/// Serialize directly to a buffered file instead of allocating another complete
+/// replay in memory. Explicit flushing also propagates final write failures.
+pub(crate) fn write_json(path: &Path, value: &impl Serialize, pretty: bool) -> Result<()> {
+    let mut writer = BufWriter::with_capacity(256 * 1024, fs::File::create(path)?);
+    if pretty {
+        serde_json::to_writer_pretty(&mut writer, value)?;
+    } else {
+        serde_json::to_writer(&mut writer, value)?;
+    }
+    writer.flush()?;
+    Ok(())
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DigitPoint {
@@ -714,10 +733,7 @@ pub fn analyze(options: &AnalysisOptions) -> Result<AnalysisResult> {
         devices,
     };
     routes::augment(options, &mut result)?;
-    fs::write(
-        options.output_dir.join("replay.json"),
-        serde_json::to_vec(&result)?,
-    )?;
+
     let mut writer = csv::Writer::from_path(options.output_dir.join("full_signal_by_time.csv"))?;
     let mut header = vec![
         "index".into(),
@@ -802,32 +818,37 @@ pub fn analyze(options: &AnalysisOptions) -> Result<AnalysisResult> {
     writer.flush()?;
     let mut writer = csv::Writer::from_path(options.output_dir.join("frame_state_maps.csv"))?;
     writer.write_record(["frame", "time", "device", "kind", "name", "state"])?;
+    let device_columns: Vec<_> = result
+        .devices
+        .iter()
+        .map(|device| {
+            (
+                device["id"].as_str().unwrap(),
+                device["kind"].as_str().unwrap(),
+                device["name"].as_str().unwrap(),
+            )
+        })
+        .collect();
     for (i, f) in result.frames.iter().enumerate() {
-        for d in &result.devices {
-            let unknown = if d["kind"] == "track" { 4 } else { -1 };
-            let code = f["states"][d["id"].as_str().unwrap()]["code"]
+        let index = i.to_string();
+        let time = f["time"].as_str().unwrap();
+        for &(id, kind, name) in &device_columns {
+            let unknown = if kind == "track" { 4 } else { -1 };
+            let code = f["states"][id]["code"]
                 .as_i64()
-                .unwrap_or(unknown);
-            writer.write_record([
-                i.to_string(),
-                f["time"].as_str().unwrap().into(),
-                d["id"].as_str().unwrap().into(),
-                d["kind"].as_str().unwrap().into(),
-                d["name"].as_str().unwrap().into(),
-                code.to_string(),
-            ])?
+                .unwrap_or(unknown)
+                .to_string();
+            writer.write_record([index.as_str(), time, id, kind, name, &code])?;
         }
     }
     writer.flush()?;
     mapping::export(options, &mut result, &points)?;
     duration_audit::augment(options, &mut result, options.track_occupied_timeout)?;
-    fs::write(
-        options.output_dir.join("replay.json"),
-        serde_json::to_vec(&result)?,
-    )?;
-    fs::write(
-        options.output_dir.join("summary.json"),
-        serde_json::to_vec_pretty(&result.summary)?,
+    write_json(&options.output_dir.join("replay.json"), &result, false)?;
+    write_json(
+        &options.output_dir.join("summary.json"),
+        &result.summary,
+        true,
     )?;
     Ok(result)
 }
@@ -835,6 +856,52 @@ pub fn analyze(options: &AnalysisOptions) -> Result<AnalysisResult> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn buffered_json_matches_existing_export_bytes() {
+        let directory =
+            std::env::temp_dir().join(format!("signal-json-writer-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let value =
+            json!({"设备":"S\n\"", "frames":[{"states":{"signal:S":{"code":null,"occupy":1}}}]});
+        for pretty in [false, true] {
+            let path = directory.join(if pretty {
+                "pretty.json"
+            } else {
+                "compact.json"
+            });
+            write_json(&path, &value, pretty).unwrap();
+            let expected = if pretty {
+                serde_json::to_vec_pretty(&value).unwrap()
+            } else {
+                serde_json::to_vec(&value).unwrap()
+            };
+            assert_eq!(fs::read(path).unwrap(), expected);
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn log_text_keeps_utf8_bom_utf16_and_gb18030_compatibility() {
+        let directory =
+            std::env::temp_dir().join(format!("signal-text-decoding-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let expected = "测试日志\n";
+        let utf16: Vec<u8> = [0xff, 0xfe]
+            .into_iter()
+            .chain(expected.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        let gb18030 = encoding_rs::GB18030.encode(expected).0.into_owned();
+        for (name, bytes) in [
+            ("utf8", expected.as_bytes().to_vec()),
+            ("bom", format!("\u{feff}{expected}").into_bytes()),
+            ("utf16", utf16),
+            ("gb18030", gb18030),
+        ] {
+            let path = directory.join(name);
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(text(&path).unwrap(), expected, "{name}");
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
     fn full() -> Vec<u8> {
         let mut p = vec![
             0x8f, b'A', b'B', b'C', b'T', b'Y', b'D', 0, 0, 0xe0, 0x17, 0x80, 9, 0, 0, 0, 0, 0,
@@ -1027,6 +1094,7 @@ pub fn analyze_state_logs(options: &AnalysisOptions) -> Result<AnalysisResult> {
     let mut frames = vec![];
     let mut stations = HashSet::new();
     let mut errors = vec![];
+    let mut normalized_mappings = BTreeMap::new();
     let cache = if options.config.is_file() {
         serde_json::from_str::<Value>(&text(&options.config)?).unwrap_or(Value::Null)
     } else {
@@ -1077,22 +1145,20 @@ pub fn analyze_state_logs(options: &AnalysisOptions) -> Result<AnalysisResult> {
                         continue;
                     }
                     Ok(sections) => {
-                        let mut mapping = cache.get(&station).unwrap_or(&cache);
-                        if mapping.get("code_map_data").is_some() {
-                            mapping = &mapping["code_map_data"]
+                        if !normalized_mappings.contains_key(&station) {
+                            let mut mapping = cache.get(&station).unwrap_or(&cache);
+                            if mapping.get("code_map_data").is_some() {
+                                mapping = &mapping["code_map_data"];
+                            }
+                            normalized_mappings
+                                .insert(station.clone(), code_map::normalize(mapping)?);
                         }
-                        let normalized_mapping =
-                            serde_json::to_value(code_map::normalize(mapping)?)?;
-                        let mapping = &normalized_mapping;
-                        for (n, (kind, type_id)) in
-                            [("signal", "3"), ("switch", "2"), ("track", "12")]
-                                .iter()
-                                .enumerate()
+                        let mapping = &normalized_mappings[&station];
+                        for (n, (kind, type_id)) in [("signal", 3), ("switch", 2), ("track", 12)]
+                            .iter()
+                            .enumerate()
                         {
-                            let names = mapping[*type_id]
-                                .as_array()
-                                .map(Vec::as_slice)
-                                .unwrap_or(&[]);
+                            let names = mapping.get(type_id).map(Vec::as_slice).unwrap_or(&[]);
                             if sections[n].len() != names.len() {
                                 errors.push(format!(
                                     "{}:{} 码位长度不一致 {}: 帧={}, 码位表={}",
@@ -1105,9 +1171,7 @@ pub fn analyze_state_logs(options: &AnalysisOptions) -> Result<AnalysisResult> {
                                 continue 'lines;
                             }
                             for (j, v) in sections[n].iter().enumerate() {
-                                if let Some(name) = names.get(j).and_then(Value::as_str) {
-                                    values.push((kind.to_string(), name.to_string(), *v as i64));
-                                }
+                                values.push((kind.to_string(), names[j].clone(), *v as i64));
                             }
                         }
                     }
@@ -1137,24 +1201,27 @@ pub fn analyze_state_logs(options: &AnalysisOptions) -> Result<AnalysisResult> {
         frames,
         devices: devices.into_values().collect(),
     };
-    fs::write(
-        options.output_dir.join("replay.json"),
-        serde_json::to_vec(&result)?,
-    )?;
+
     let mut writer = csv::Writer::from_path(options.output_dir.join("frame_state_maps.csv"))?;
     writer.write_record(["frame", "time", "device", "kind", "name", "state"])?;
+    let device_columns: Vec<_> = result
+        .devices
+        .iter()
+        .map(|device| {
+            (
+                device["id"].as_str().unwrap(),
+                device["kind"].as_str().unwrap(),
+                device["name"].as_str().unwrap(),
+            )
+        })
+        .collect();
     for (i, f) in result.frames.iter().enumerate() {
-        for d in &result.devices {
-            let id = d["id"].as_str().unwrap();
+        let index = i.to_string();
+        let time = f["time"].as_str().unwrap();
+        for &(id, kind, name) in &device_columns {
             if let Some(code) = f["states"][id]["code"].as_i64() {
-                writer.write_record([
-                    i.to_string(),
-                    f["time"].as_str().unwrap().into(),
-                    id.into(),
-                    d["kind"].as_str().unwrap().into(),
-                    d["name"].as_str().unwrap().into(),
-                    code.to_string(),
-                ])?
+                let code = code.to_string();
+                writer.write_record([index.as_str(), time, id, kind, name, &code])?;
             }
         }
     }
@@ -1168,13 +1235,11 @@ pub fn analyze_state_logs(options: &AnalysisOptions) -> Result<AnalysisResult> {
     drop(writer);
     routes::augment(options, &mut result)?;
     server_audit::augment(options, &mut result)?;
-    fs::write(
-        options.output_dir.join("replay.json"),
-        serde_json::to_vec(&result)?,
-    )?;
-    fs::write(
-        options.output_dir.join("summary.json"),
-        serde_json::to_vec_pretty(&result.summary)?,
+    write_json(&options.output_dir.join("replay.json"), &result, false)?;
+    write_json(
+        &options.output_dir.join("summary.json"),
+        &result.summary,
+        true,
     )?;
     Ok(result)
 }

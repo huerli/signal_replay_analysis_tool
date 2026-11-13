@@ -684,6 +684,7 @@ fn state_for_code(states: &Value, code: &str, id: &str) -> Option<i64> {
 fn state_for_signal(states: &Value, signal: &Signal) -> Option<i64> {
     state_for_code(states, &signal.code, &format!("signal:{}", signal.name))
 }
+#[cfg(test)]
 fn frame_matches(frame: &Value, code: &str) -> bool {
     if frame["states"]
         .as_object()
@@ -860,21 +861,15 @@ fn analyze_routes(options: &AnalysisOptions, result: &mut AnalysisResult) -> Res
             });
         }
     }
-    let mut frames = result.frames.clone();
     let fields: HashSet<_> = result
         .devices
         .iter()
         .filter_map(|d| d["station"].as_str())
         .collect();
-    if fields.len() == 1 {
-        let field = *fields.iter().next().unwrap();
-        for f in &mut frames {
-            if f["stationCode"].is_null() {
-                f["stationCode"] = json!(field)
-            }
-        }
-    }
-    let rows = infer_routes(&topo, options, &frames)?;
+    let default_yard = (fields.len() == 1).then(|| *fields.iter().next().unwrap());
+    // Supply the legacy single-yard envelope as context. Copying all snapshots
+    // just to fill one missing field can duplicate gigabytes of device states.
+    let rows = infer_routes_with_yard(&topo, options, &result.frames, default_yard)?;
     for record in &rows {
         output.write_record(headers.iter().map(|key| match &record.row[*key] {
             Value::String(v) => v.clone(),
@@ -997,23 +992,34 @@ fn analyze_routes(options: &AnalysisOptions, result: &mut AnalysisResult) -> Res
         options.output_dir.join("routes.json"),
         serde_json::to_vec_pretty(&public_rows)?,
     )?;
-    for frame in &mut result.frames {
+    attach_route_ids(&mut result.frames, &rows);
+    Ok(())
+}
+
+fn attach_route_ids(frames: &mut [Value], rows: &[RouteRecord]) {
+    // Route timestamps are invariant across snapshots. Parse them once rather
+    // than twice for every frame/route pair in a long history query.
+    let intervals: Vec<_> = rows
+        .iter()
+        .filter_map(|r| {
+            Some((
+                moment(r.row["route_set_start_time"].as_str().unwrap_or_default())
+                    .unwrap_or(r.attempt.opened),
+                moment(r.row["route_end_time"].as_str().unwrap_or_default()),
+                r.row["route_id"].as_str()?,
+            ))
+        })
+        .collect();
+    for frame in frames {
         let Some(t) = frame["time"].as_str().and_then(moment) else {
             continue;
         };
-        frame["routeIds"] = json!(rows
+        frame["routeIds"] = json!(intervals
             .iter()
-            .filter(
-                |r| moment(r.row["route_set_start_time"].as_str().unwrap_or_default())
-                    .unwrap_or(r.attempt.opened)
-                    <= t
-                    && moment(r.row["route_end_time"].as_str().unwrap_or_default())
-                        .is_none_or(|end| t <= end)
-            )
-            .filter_map(|r| r.row["route_id"].as_str())
+            .filter(|(start, end, _)| *start <= t && end.is_none_or(|end| t <= end))
+            .map(|(_, _, id)| *id)
             .collect::<Vec<_>>());
     }
-    Ok(())
 }
 /// A lookup compiled against all identities in this run. Missing identities
 /// can never resolve, so do not allocate and probe every possible yard prefix
@@ -1099,10 +1105,28 @@ impl CandidateCache {
     }
 }
 
+#[cfg(test)]
 fn infer_routes(
     topo: &Topology,
     options: &AnalysisOptions,
     frames: &[Value],
+) -> Result<Vec<RouteRecord>> {
+    infer_routes_with_yard(topo, options, frames, None)
+}
+
+fn frame_station_code<'a>(frame: &'a Value, default_yard: Option<&'a str>) -> Option<&'a str> {
+    if frame["stationCode"].is_null() {
+        default_yard
+    } else {
+        frame["stationCode"].as_str()
+    }
+}
+
+fn infer_routes_with_yard(
+    topo: &Topology,
+    options: &AnalysisOptions,
+    frames: &[Value],
+    default_yard: Option<&str>,
 ) -> Result<Vec<RouteRecord>> {
     let times: Vec<_> = frames
         .iter()
@@ -1124,8 +1148,7 @@ fn infer_routes(
             {
                 None
             } else {
-                frame["stationCode"]
-                    .as_str()
+                frame_station_code(frame, default_yard)
                     .or_else(|| frame["station"].as_str())
                     .filter(|s| s.len() >= 9)
             }
@@ -1247,7 +1270,7 @@ fn infer_routes(
         let frame = &frames[attempt.frame];
         let mut route_states = frame["states"].clone();
         route_states["__sourceFormat"] = frame["sourceFormat"].clone();
-        route_states["__station"] = frame["stationCode"].clone();
+        route_states["__station"] = json!(frame_station_code(frame, default_yard));
         let mut continuations = HashSet::new();
         let mut frontier = attempt.opened;
         for earlier in attempts[..ai].iter().rev() {
@@ -1350,7 +1373,7 @@ fn infer_routes(
                         .iter()
                         .skip(1)
                         .any(|n| s.nodes.iter().any(|(node, _)| node == n))
-                    && frame_matches(frame, &s.code)
+                    && matches(attempt.frame, &s.code)
                     && signal_state(frame, s) == Some(true)
             })
             .map(|s| s.code.clone())
@@ -1387,7 +1410,7 @@ fn infer_routes(
         };
         use sha2::{Digest, Sha256};
         let route_station = code_field(&signal.code)
-            .or_else(|| frame["stationCode"].as_str().filter(|s| s.len() >= 9))
+            .or_else(|| frame_station_code(frame, default_yard).filter(|s| s.len() >= 9))
             .unwrap_or(&options.station_code);
         let identity = format!(
             "{}|{}|{}",
@@ -1979,13 +2002,21 @@ fn export_route_diagnostics(
     result.summary["routeAudit"] = json!(issues.len());
     result.summary["anomalies"] =
         json!(result.summary["anomalies"].as_u64().unwrap_or(0) + issues.len() as u64);
+    let mut frames_by_time = HashMap::new();
+    if issues
+        .iter()
+        .any(|issue| issue["time"].as_str().is_some_and(|time| !time.is_empty()))
+    {
+        for (index, frame) in result.frames.iter().enumerate() {
+            frames_by_time
+                .entry(moment(frame["time"].as_str().unwrap_or_default()))
+                .or_insert(index);
+        }
+    }
     for issue in &issues {
         if let Some(time) = issue["time"].as_str().filter(|s| !s.is_empty()) {
-            if let Some(frame) = result
-                .frames
-                .iter_mut()
-                .find(|frame| moment(frame["time"].as_str().unwrap_or_default()) == moment(time))
-            {
+            if let Some(&index) = frames_by_time.get(&moment(time)) {
+                let frame = &mut result.frames[index];
                 if !frame["anomalies"].is_array() {
                     frame["anomalies"] = json!([])
                 }
@@ -2109,7 +2140,7 @@ mod tests {
         for signal in 2..100 {
             let mut k = key();
             k.signal = signal;
-            cache.get_or_search(k, || vec![]);
+            cache.get_or_search(k, Vec::new);
             assert!(cache.entries.len() <= 64);
         }
     }
@@ -2400,6 +2431,86 @@ mod lifecycle_regressions {
         assert_eq!(row["route_full_open_time"], format_moment(Some(5000)));
         assert_eq!(row["route_release_start_time"], format_moment(Some(10000)));
         assert_eq!(row["route_end_time"], format_moment(Some(50000)));
+    }
+    #[test]
+    fn borrowed_single_yard_context_matches_normalized_snapshots() {
+        let mut topo = super::tests::topology();
+        let yard = "123456701";
+        for (i, signal) in topo.signals.iter_mut().enumerate() {
+            signal.code = format!("{yard}03000{i}");
+        }
+        for (i, edge) in topo.edges.iter_mut().enumerate() {
+            edge.code = format!("{yard}12000{i}");
+        }
+        let mut foreign_signal = topo.signals[0].clone();
+        foreign_signal.code = "999999901030001".into();
+        foreign_signal.name = "foreign".into();
+        foreign_signal.nodes = vec![("B".into(), true)];
+        topo.signals.push(foreign_signal);
+        let mut frames = vec![
+            frame(1, 1, 0, 0),
+            frame(2, 1, 2, 2),
+            frame(5, 2, 2, 2),
+            frame(10, 1, 2, 2),
+            frame(40, 1, 1, 2),
+            frame(45, 1, 1, 1),
+            frame(50, 1, 0, 1),
+            frame(55, 1, 0, 0),
+        ];
+        frames[0]["station"] = json!("999999901");
+        frames[1]["stationCode"] = Value::Null;
+        frames[2]["station"] = json!("999999901");
+        frames[2]["states"]["signal:foreign"] = json!({"code":2});
+        frames[3]["stationCode"] = json!(yard);
+        frames[4]["stationCode"] = json!("999999901");
+        let unchanged = frames.clone();
+        let mut normalized = frames.clone();
+        for frame in &mut normalized {
+            if frame["stationCode"].is_null() {
+                frame["stationCode"] = json!(yard);
+            }
+        }
+        let expected = infer_routes(&topo, &opts(), &normalized).unwrap();
+        let actual = infer_routes_with_yard(&topo, &opts(), &frames, Some(yard)).unwrap();
+        assert!(!expected.is_empty());
+        assert_eq!(
+            actual.iter().map(|r| &r.row).collect::<Vec<_>>(),
+            expected.iter().map(|r| &r.row).collect::<Vec<_>>()
+        );
+        assert_eq!(frames, unchanged);
+    }
+    #[test]
+    fn route_frame_ids_preserve_inclusive_endpoints_and_row_order() {
+        let topo = super::tests::topology();
+        let source = vec![
+            frame(1, 1, 0, 0),
+            frame(2, 1, 2, 2),
+            frame(5, 2, 2, 2),
+            frame(10, 1, 2, 2),
+            frame(40, 1, 1, 2),
+            frame(45, 1, 1, 1),
+            frame(50, 1, 0, 1),
+        ];
+        let mut rows = infer_routes(&topo, &opts(), &source).unwrap();
+        let mut unbounded = rows[0].clone();
+        unbounded.row["route_id"] = json!("open-ended");
+        unbounded.row["route_set_start_time"] = json!("invalid");
+        unbounded.row["route_end_time"] = json!("");
+        rows.push(unbounded);
+        let mut frames = vec![
+            frame(50, 1, 0, 0),
+            frame(1, 1, 0, 0),
+            frame(2, 1, 0, 0),
+            frame(51, 1, 0, 0),
+        ];
+        frames.push(json!({"time":"invalid", "routeIds":["keep"]}));
+        let id = rows[0].row["route_id"].clone();
+        attach_route_ids(&mut frames, &rows);
+        assert_eq!(frames[0]["routeIds"], json!([id, "open-ended"]));
+        assert_eq!(frames[1]["routeIds"], json!([]));
+        assert_eq!(frames[2]["routeIds"], json!([id]));
+        assert_eq!(frames[3]["routeIds"], json!(["open-ended"]));
+        assert_eq!(frames[4]["routeIds"], json!(["keep"]));
     }
     #[test]
     fn shunting_lifecycle_does_not_wait_for_destination_to_clear() {

@@ -3,9 +3,11 @@ use eframe::egui::{self, Color32, CornerRadius, FontId, Stroke, TextStyle};
 
 pub fn apply(ctx: &egui::Context) {
     ctx.set_theme(egui::ThemePreference::Light);
-    let mut style = egui::Style::default();
-    style.visuals = egui::Visuals::light();
-    style.animation_time = 0.;
+    let mut style = egui::Style {
+        visuals: egui::Visuals::light(),
+        animation_time: 0.,
+        ..Default::default()
+    };
     style.spacing.item_spacing = egui::vec2(8., 8.);
     style.spacing.button_padding = egui::vec2(14., 8.);
     style.spacing.interact_size = egui::vec2(34., 34.);

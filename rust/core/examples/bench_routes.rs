@@ -14,8 +14,10 @@ fn main() -> Result<()> {
         !output_dir.exists(),
         "benchmark output directory must not already exist"
     );
+    let load_start = Instant::now();
     let mut result: AnalysisResult =
         serde_json::from_reader(std::io::BufReader::new(fs::File::open(&args[0])?))?;
+    let load_seconds = load_start.elapsed().as_secs_f64();
     let options = AnalysisOptions {
         logs: vec![],
         config: PathBuf::new(),
@@ -31,9 +33,10 @@ fn main() -> Result<()> {
     let start = Instant::now();
     routes::augment(&options, &mut result)?;
     println!(
-        "frames={} routes={} route_seconds={:.3}",
+        "frames={} routes={} load_seconds={:.3} route_seconds={:.3}",
         result.frames.len(),
         result.summary["routes"],
+        load_seconds,
         start.elapsed().as_secs_f64()
     );
     Ok(())
