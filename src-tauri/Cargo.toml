@@ -1,0 +1,29 @@
+[package]
+name = "signal-route-analyzer"
+version.workspace = true
+edition.workspace = true
+description = "铁路信号进路分析器（Rust + Tauri v2）"
+
+[lib]
+name = "signal_route_analyzer_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+signal-replay-core = { path = "../crates/core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+csv = "1"
+anyhow = "1"
+chrono = "0.4"
+dirs = "6"
+encoding_rs = "0.8"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+rfd = "0.16"

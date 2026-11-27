@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>铁路信号进路分析器</title>
+  <link rel="stylesheet" href="styles/app.css" />
+</head>
+<body>
+  <div id="root" class="app-root">
+    <!-- Top Bar (exact 76px #0f2744 Qt topBar) -->
+    <header id="topBar" class="top-bar">
+      <div class="brand-group">
+        <div id="brandMark" class="brand-mark">路</div>
+        <div class="title-box">
+          <div id="appTitle" class="app-title">铁路信号进路分析器</div>
+          <div id="appSubtitle" class="app-subtitle">日志状态检测 · 站场拓扑求解 · 轨道占用验证</div>
+        </div>
+      </div>
+      <div id="statusPill" class="status-pill status-idle">等待配置</div>
+    </header>
+
+    <!-- Main Body Splitter -->
+    <main id="mainSplitter" class="main-splitter">
+      <!-- Left Side Panel (430px) -->
+      <aside id="sidePanel" class="side-panel">
+        <div class="side-scroll">
+          <div class="side-inner">
+            <div class="side-header-row">
+              <span class="section-title">分析配置</span>
+              <button id="sideToggleBtn" class="tool-btn side-toggle-btn" title="收起分析配置栏">收起</button>
+            </div>
+
+            <!-- 信号来源（单选） -->
+            <fieldset class="group-box">
+              <legend>信号来源（单选）</legend>
+              <div class="radio-list">
+                <label class="radio-row" title="支持信号、道岔、区段回放和进路分析。选择局点与时间范围，无需本地日志或码位配置。">
+                  <input type="radio" name="signalSource" value="signal_api" checked />
+                  <span>信号回放接口 · 设备 / 进路回放</span>
+                </label>
+                <label class="radio-row" title="支持信号、道岔、区段回放和进路分析。读取 replayYDSignal 日志，需要数据库码位或离线码位缓存。">
+                  <input type="radio" name="signalSource" value="yd" />
+                  <span>信号服务日志 · 设备 / 进路回放</span>
+                </label>
+                <label class="radio-row" title="选择日志后自动识别格式。TDCS 支持设备及进路分析；互通报文、Record 支持设备回放和码位矩阵。">
+                  <input type="radio" name="signalSource" value="log_replay" />
+                  <span>日志回放 · TDCS / 互通报文 / Record</span>
+                </label>
+              </div>
+              <select id="logFormatSelect" class="control-select hidden">
+                <option value="auto">自动识别日志格式</option>
+                <option value="tdcs">TDCS 状态日志</option>
+                <option value="whole_pack_hex">互通完整报文</option>
+                <option value="record">Record 全量日志</option>
+              </select>
+              <div id="sourceCapability" class="capability-box"></div>
+            </fieldset>
+
+            <!-- Core Form Fields -->
+            <div class="form-grid">
+              <div id="logPathRow" class="form-row hidden">
+                <label id="logPathLabel" for="logPathInput">日志文件（可多选）</label>
+                <div class="path-row">
+                  <div class="clearable-input">
+                    <input id="logPathInput" type="text" placeholder="选择当前来源的日志" />
+                    <button class="clear-btn" data-clear="logPathInput" title="清除">×</button>
+                  </div>
+                  <button class="tool-btn browse-btn" data-pick="log" data-target="logPathInput" title="浏览">📄</button>
+                </div>
+              </div>
+
+              <div class="form-row">
+                <label for="mapPathInput">地图文件夹</label>
+                <div class="path-row">
+                  <div class="clearable-input">
+                    <input id="mapPathInput" type="text" placeholder="包含 &lt;7位站码&gt;.map 的文件夹" />
+                    <button class="clear-btn" data-clear="mapPathInput" title="清除">×</button>
+                  </div>
+                  <button class="tool-btn browse-btn" data-pick="map_dir" data-target="mapPathInput" title="浏览">📁</button>
+                </div>
+              </div>
+
+              <div class="form-row">
+                <label for="stationKeywordInput">站场名称/编码</label>
+                <div class="combobox-wrap">
+                  <input id="stationKeywordInput" type="text" placeholder="输入名称/编码自动搜索" autocomplete="off" />
+                  <button id="stationDropdownBtn" class="combo-arrow" title="展开候选站场">▾</button>
+                  <div id="stationPopup" class="combo-popup hidden"></div>
+                </div>
+              </div>
+
+              <div class="form-row">
+                <label for="stationCodeInput">7位站码</label>
+                <input id="stationCodeInput" type="text" maxlength="7" placeholder="如 0923483" />
+              </div>
+
+              <div class="form-row">
+                <label for="outputPathInput">输出目录</label>
+                <div class="path-row">
+                  <div class="clearable-input">
+                    <input id="outputPathInput" type="text" placeholder="结果输出目录" value="signal_route_output" />
+                    <button class="clear-btn" data-clear="outputPathInput" title="清除">×</button>
+                  </div>
+                  <button class="tool-btn browse-btn" data-pick="dir" data-target="outputPathInput" title="浏览">📁</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Conditional Checkboxes & Config Paths -->
+            <label id="stationFilterWrap" class="check-row hidden" title="筛选结果保存到输出目录的 .station_filtered_logs，不影响原始日志">
+              <input id="stationFilterCheck" type="checkbox" checked />
+              <span>分析前按 7 位站码预筛日志（推荐，更快）</span>
+            </label>
+
+            <label id="offlineCheckWrap" class="check-row hidden">
+              <input id="offlineCheck" type="checkbox" />
+              <span>使用离线码位缓存（不连接数据库）</span>
+            </label>
+            <div id="cachePathWrap" class="path-row hidden">
+              <div class="clearable-input">
+                <input id="cachePathInput" type="text" placeholder="code_map_cache.json" />
+                <button class="clear-btn" data-clear="cachePathInput" title="清除">×</button>
+              </div>
+              <button class="tool-btn browse-btn" data-pick="json" data-target="cachePathInput" title="浏览">📄</button>
+            </div>
+
+            <label id="rawFullOnlyWrap" class="check-row hidden" title="仅使用全量包更新信号、道岔和区段；两次全量之间保持上次状态。需重新分析生效。">
+              <input id="rawFullOnlyCheck" type="checkbox" />
+              <span>仅全量信号回放</span>
+            </label>
+            <div id="rawConfigPathWrap" class="path-row hidden">
+              <div class="clearable-input">
+                <input id="rawConfigPathInput" type="text" placeholder="原始信号配置 JSON（含 codeMapData）或 Digit INI" />
+                <button class="clear-btn" data-clear="rawConfigPathInput" title="清除">×</button>
+              </div>
+              <button class="tool-btn browse-btn" data-pick="json" data-target="rawConfigPathInput" title="浏览">📄</button>
+            </div>
+
+            <!-- 信号回放接口 Group -->
+            <fieldset id="signalApiGroup" class="group-box">
+              <legend>信号回放接口</legend>
+              <div class="form-grid compact">
+                <div class="form-row">
+                  <label for="apiEndpointSelect">局点</label>
+                  <select id="apiEndpointSelect" class="control-select"></select>
+                </div>
+                <div class="form-row">
+                  <label for="apiTimeInput">开始时间</label>
+                  <div class="datetime-wrap">
+                    <input id="apiTimeInput" type="text" placeholder="yyyy-MM-dd HH:mm:ss" />
+                    <button id="apiTimeNowBtn" class="clear-btn visible" title="清除并使用当前时间">×</button>
+                    <input id="apiDatePicker" type="datetime-local" step="1" class="native-dt-hidden" tabindex="-1" />
+                    <button id="apiTimeCalBtn" class="cal-btn" title="选择日期时间">📅</button>
+                  </div>
+                </div>
+                <div class="form-row">
+                  <label for="apiRangeInput">时间范围</label>
+                  <input id="apiRangeInput" type="number" min="1" max="10080" value="30"
+                         title="时间范围（分钟）：在所选时间前后各取此分钟数" placeholder="时间范围（分钟）" />
+                </div>
+                <div class="form-row">
+                  <label for="apiUserInput">接口用户</label>
+                  <input id="apiUserInput" type="text" placeholder="接口需要登录时填写" />
+                </div>
+                <div class="form-row">
+                  <label for="apiPasswordInput">接口密码</label>
+                  <input id="apiPasswordInput" type="password" placeholder="接口需要登录时填写" />
+                </div>
+              </div>
+            </fieldset>
+
+            <!-- 数据库连接 Group -->
+            <fieldset id="dbGroup" class="group-box hidden">
+              <legend>数据库连接</legend>
+              <div class="form-grid compact">
+                <div class="form-row">
+                  <label for="pgHostInput">主机</label>
+                  <input id="pgHostInput" type="text" value="10.0.1.187" />
+                </div>
+                <div class="form-row">
+                  <label for="pgPortInput">端口</label>
+                  <input id="pgPortInput" type="text" value="5432" />
+                </div>
+                <div class="form-row">
+                  <label for="pgDbInput">数据库</label>
+                  <input id="pgDbInput" type="text" value="teee_signal_dc" />
+                </div>
+                <div class="form-row">
+                  <label for="pgUserInput">用户</label>
+                  <input id="pgUserInput" type="text" value="postgres" />
+                </div>
+                <div class="form-row">
+                  <label for="pgPasswordInput">密码</label>
+                  <input id="pgPasswordInput" type="password" placeholder="仅本次运行使用，不保存" />
+                </div>
+              </div>
+            </fieldset>
+
+            <!-- 高级参数 (Checkable GroupBox) -->
+            <fieldset id="advancedGroup" class="group-box">
+              <legend>
+                <label class="legend-check">
+                  <input id="advancedCheck" type="checkbox" />
+                  <span>高级参数</span>
+                </label>
+              </legend>
+              <div id="advancedContent" class="form-grid compact hidden">
+                <div class="form-row">
+                  <label for="routeWindowInput">占用匹配窗口/秒</label>
+                  <input id="routeWindowInput" type="text" value="300" />
+                </div>
+                <div class="form-row">
+                  <label for="maxDepthInput">拓扑最大深度</label>
+                  <input id="maxDepthInput" type="text" value="128" />
+                </div>
+                <div class="form-row">
+                  <label for="signalTimeoutInput">信号开放超时/秒</label>
+                  <input id="signalTimeoutInput" type="text" value="300" />
+                </div>
+                <div class="form-row">
+                  <label for="switchTimeoutInput">道岔转换超时/秒</label>
+                  <input id="switchTimeoutInput" type="text" value="10" />
+                </div>
+                <div class="form-row">
+                  <label for="trackTimeoutInput">轨道占用超时/秒</label>
+                  <input id="trackTimeoutInput" type="text" value="600" />
+                </div>
+                <div class="form-row">
+                  <label for="mapTextSizeInput">平面图文字基准字号/磅</label>
+                  <input id="mapTextSizeInput" type="text" value="8" />
+                </div>
+                <div class="form-row">
+                  <label for="mapTextZoomInput">文字显隐缩放阈值/%</label>
+                  <input id="mapTextZoomInput" type="text" value="1500" />
+                </div>
+              </div>
+            </fieldset>
+          </div>
+        </div>
+
+        <!-- Pinned Side Footer -->
+        <div class="side-footer">
+          <button id="runButton" class="primary-button">▶ 开始分析</button>
+          <div id="progressBar" class="progress-bar">
+            <div id="progressChunk" class="progress-chunk"></div>
+          </div>
+          <div id="stageLabel" class="muted stage-label">准备就绪</div>
+        </div>
+      </aside>
+
+      <!-- Splitter Handle -->
+      <div id="splitterHandle" class="splitter-handle" title="拖动展开或收起配置栏"></div>
+
+      <!-- Right Content Area -->
+      <section class="content-area">
+        <!-- 4 Metric Cards -->
+        <div id="metricsPanel" class="metrics-panel">
+          <div class="metric-card">
+            <div class="metric-top">
+              <span class="metric-title">有效日志帧</span>
+              <span class="metric-dot" style="background:#168aad"></span>
+            </div>
+            <div id="metricFrames" class="metric-value">—</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-top">
+              <span class="metric-title">信号开放进路</span>
+              <span class="metric-dot" style="background:#13a6a6"></span>
+            </div>
+            <div id="metricRoutes" class="metric-value">—</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-top">
+              <span class="metric-title">有轨道占用证据</span>
+              <span class="metric-dot" style="background:#2b9348"></span>
+            </div>
+            <div id="metricActual" class="metric-value">—</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-top">
+              <span class="metric-title">检测异常</span>
+              <span class="metric-dot" style="background:#e07a5f"></span>
+            </div>
+            <div id="metricAnomalies" class="metric-value">—</div>
+          </div>
+        </div>
+
+        <!-- Result Card -->
+        <div id="contentCard" class="content-card">
+          <div class="card-header">
+            <div class="card-header-left">
+              <button id="sideExpandBtn" class="btn-secondary hidden" title="展开分析配置栏">展开配置</button>
+              <span class="section-title">分析结果</span>
+            </div>
+            <div class="card-header-right">
+              <button id="fullscreenBtn" class="btn-secondary" title="全屏显示分析结果（Esc 退出）">⛶ 全屏展示</button>
+              <button id="openOutputBtn" class="btn-secondary" disabled>📁 打开输出目录</button>
+            </div>
+          </div>
+
+          <!-- 12 Tabs Bar -->
+          <div id="tabBar" class="tab-bar" role="tablist"></div>
+
+          <!-- Tab Panes -->
+          <div id="tabPanes" class="tab-panes">
+            <!-- Map Tab Pane (tab index 1) -->
+            <div id="pane-map" class="tab-pane map-pane hidden">
+              <div class="map-toolbar">
+                <span id="mapTitle" class="section-title map-title">尚未载入站场平面图</span>
+                <div class="map-toolbar-right">
+                  <span class="legend-item"><i class="legend-dot" style="background:#e03131"></i>红光带/占用</span>
+                  <span class="legend-item"><i class="legend-dot" style="background:#9b6bdf"></i>YD进路（紫色）</span>
+                  <span class="legend-item"><i class="legend-dot" style="background:#20c760"></i>其他信号源进路（绿色）</span>
+                  <span class="legend-item"><i class="legend-dot" style="background:#62666b"></i>出清</span>
+                  <span id="zoomIndicator" class="muted zoom-indicator">缩放 --</span>
+                  <button id="mapBeforeBtn" class="btn-secondary btn-sm" disabled>前一帧</button>
+                  <button id="mapFullBtn" class="btn-secondary btn-sm" disabled>当前帧</button>
+                  <button id="mapAfterBtn" class="btn-secondary btn-sm" disabled>后一帧</button>
+                  <button id="mapPlayBtn" class="btn-secondary btn-sm" disabled title="按完整进路的状态变化自动播放，直至进路中止">▶ 自动播放</button>
+                  <button id="mapStationPlayBtn" class="btn-secondary btn-sm" disabled title="显示全站信号、轨道光带和道岔，并直接跳到下一次设备变化帧">▶ 全站设备回放</button>
+                  <button id="mapFitRouteBtn" class="btn-secondary btn-sm" disabled>适配进路</button>
+                  <button id="mapFitStationBtn" class="btn-secondary btn-sm">全站视图</button>
+                </div>
+              </div>
+
+              <div id="mapLocationNotice" class="location-notice hidden"></div>
+
+              <div class="map-body-split">
+                <div id="mapViewport" class="map-viewport">
+                  <canvas id="mapGlCanvas" class="map-canvas"></canvas>
+                  <canvas id="mapOverlayCanvas" class="map-canvas overlay"></canvas>
+                  <div id="mapEmptyHint" class="map-empty-hint">选择站场地图和日志后显示站场平面图与回放</div>
+                  <div id="mapTooltip" class="map-tooltip hidden"></div>
+                </div>
+                <div id="signalDetailPanel" class="signal-detail-panel hidden">
+                  <div class="section-title">信号详情</div>
+                  <div id="signalDetailTime" class="muted">等待全站回放</div>
+                  <pre id="signalDetailView" class="signal-detail-view"></pre>
+                </div>
+              </div>
+
+              <div class="map-timeline">
+                <span class="muted">变化时间点</span>
+                <input id="stationSlider" type="range" min="0" max="0" value="0" disabled
+                       title="拖动或使用方向键选择一个设备变化时间点" />
+                <span id="sliderIndex" class="muted slider-index">0/0</span>
+                <span id="sliderTime" class="muted slider-time">尚无变化时间点</span>
+              </div>
+
+              <div id="mapInfo" class="muted map-info">选择一条进路后，地图将高亮路径、占用证据、信号和道岔条件。</div>
+            </div>
+
+            <!-- Log View Pane (tab index 11) -->
+            <div id="pane-log" class="tab-pane log-pane hidden">
+              <div id="logView" class="text-browser log-view" data-placeholder="运行信息将在这里显示"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Modal Dialog (matching QMessageBox) -->
+  <div id="modalBackdrop" class="modal-backdrop hidden">
+    <div class="modal-dialog">
+      <div id="modalTitle" class="modal-title">提示</div>
+      <div id="modalBody" class="modal-body"></div>
+      <div class="modal-footer">
+        <button id="modalOkBtn" class="primary-button modal-ok">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
