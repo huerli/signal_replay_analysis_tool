@@ -10,3 +10,10 @@ edition = "2021"
 lto = "thin"
 strip = true
 opt-level = 3
+
+[profile.release-fast]
+inherits = "release"
+opt-level = 2
+lto = "off"
+codegen-units = 16
+incremental = true

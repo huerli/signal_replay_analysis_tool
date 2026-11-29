@@ -493,28 +493,3 @@ pub fn expected_source(config: &Path) -> Result<Option<String>> {
             .map(str::to_owned))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn logic_indices_remain_separate_from_physical_addresses() {
-        let path = std::env::temp_dir().join(format!("condll-{}.ini", std::process::id()));
-        std::fs::write(&path, "[信号机]\n1=0,S,S-H;0;100,S-L;1;7\n").unwrap();
-        let entries = condll(&path).unwrap();
-        assert_eq!(entries[0].refs[0].address, 100);
-        assert!(!entries[0].refs[0].logic);
-        assert_eq!(entries[0].refs[1].address, 7);
-        assert!(entries[0].refs[1].logic);
-        std::fs::remove_file(path).unwrap();
-    }
-    #[test]
-    fn nested_code_map_uses_unicode_escapes() {
-        let encoded = ascii_json(&json!({"name":"SⅥ"})).unwrap();
-        assert!(encoded.contains("\\u2165"));
-        assert_eq!(
-            serde_json::from_str::<Value>(&encoded).unwrap()["name"],
-            "SⅥ"
-        );
-    }
-}

@@ -6,6 +6,7 @@ import {
   ResultTableWidget,
 } from './tables.js';
 import { StationMapController } from './station_map.js';
+import { initUpdaterUI } from './updater.js';
 
 const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
 const listen = (ev, cb) => window.__TAURI__.event.listen(ev, cb);
@@ -40,6 +41,7 @@ class AppController {
       showModal: (t, b) => this.showModal(t, b),
     });
     this.bindEvents();
+    initUpdaterUI();
     this.init();
   }
 

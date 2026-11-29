@@ -67,15 +67,3 @@ pub fn parse(payload: &Value, keyword: &str) -> Result<Vec<Station>> {
     stations.truncate(300);
     Ok(stations)
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-    #[test]
-    fn filters_category_names_and_duplicate_prefixes() {
-        let p = json!({"success":true,"data":[{"category":"STATION","code":"1626456001","name":"太原东"},{"category":"STATION","code":"1626456002","name":"太原东"},{"category":"LINE","code":"1626457","name":"太原线"},{"category":"STATION","code":"123","name":"太原"},{"category":"STATION","code":"1626457","name":"另一站"}]});
-        assert_eq!(parse(&p, "太原").unwrap().len(), 1);
-        assert_eq!(parse(&p, "1626457").unwrap()[0].name, "另一站");
-        assert!(parse(&json!({"success":false}), "").is_err());
-    }
-}

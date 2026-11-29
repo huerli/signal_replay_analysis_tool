@@ -2,6 +2,7 @@
 //! station lookup, CSV table loading, FullSignalStore, and ReplaySession commands.
 mod full_signal;
 mod replay_store;
+mod updater;
 
 use full_signal::{ColumnFilter, FullSignalPage, FullSignalStore};
 use replay_store::{ReplaySession, RouteFramePayload, StationFramePayload, TimelineMeta};
@@ -829,6 +830,9 @@ pub fn run() {
             get_route_frame,
             start_analysis,
             set_window_fullscreen,
+            updater::check_update,
+            updater::download_update,
+            updater::install_update,
         ])
         .setup(|app| {
             if let Some(window) = app.get_webview_window("main") {
