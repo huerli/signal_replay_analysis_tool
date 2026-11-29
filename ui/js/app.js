@@ -23,7 +23,9 @@ class AppController {
     this.currentOutput = '';
     this.currentMapFile = '';
     this.busy = false;
-    this.activeTabIndex = 0;
+    this.activeTabIndex = null;
+    this.tabScrolls = new Map();
+    this.followLog = true;
     this.sideCollapsed = false;
     this.resultsFullscreen = false;
     this.stationLookupTimer = null;
@@ -177,9 +179,25 @@ class AppController {
   }
 
   switchTab(index) {
-    this.activeTabIndex = index;
-    this.tabButtons.forEach((b, i) => b.classList.toggle('active', i === index));
-    this.tabPanes.forEach((p, i) => p.classList.toggle('hidden', i !== index));
+    const changed = index !== this.activeTabIndex;
+    if (changed) {
+      const previousPane = this.tabPanes[this.activeTabIndex];
+      if (previousPane) {
+        const scrolls = [...previousPane.querySelectorAll('.table-wrap, .frozen-table-wrap, .text-browser, .signal-detail-view')]
+          .map(el => [el, el.scrollTop, el.scrollLeft]);
+        this.tabScrolls.set(previousPane, scrolls);
+        if (TABS[this.activeTabIndex].kind === 'log') this.followLog = this.logAtBottom();
+      }
+
+      this.activeTabIndex = index;
+      this.tabButtons.forEach((b, i) => b.classList.toggle('active', i === index));
+      this.tabPanes.forEach((p, i) => p.classList.toggle('hidden', i !== index));
+      for (const [el, top, left] of this.tabScrolls.get(this.tabPanes[index]) ?? []) {
+        el.scrollTop = top;
+        el.scrollLeft = left;
+      }
+      if (TABS[index].kind === 'log' && this.followLog) this.logView.scrollTop = this.logView.scrollHeight;
+    }
 
     const tab = TABS[index];
     if (tab.kind === 'table') {
@@ -627,11 +645,16 @@ class AppController {
     this.statusPill.className = `status-pill ${cls}`;
   }
 
+  logAtBottom() {
+    return this.logView.scrollHeight - this.logView.clientHeight - this.logView.scrollTop <= 1;
+  }
+
   appendLog(html) {
+    const showLatest = TABS[this.activeTabIndex]?.kind === 'log' && this.logAtBottom();
     const div = document.createElement('div');
     div.innerHTML = html;
     this.logView.appendChild(div);
-    this.logView.scrollTop = this.logView.scrollHeight;
+    if (showLatest) this.logView.scrollTop = this.logView.scrollHeight;
   }
 
   showModal(title, body) {
@@ -745,6 +768,8 @@ class AppController {
     this.progressChunk.style.width = '';
     this.setStatus('分析中', 'status-running');
     this.stageLabel.textContent = '正在启动分析任务…';
+    this.tabScrolls.delete(this.paneLog);
+    this.followLog = true;
     this.logView.innerHTML = '';
     this.appendLog('<b>任务已启动</b>');
     this.appendLog(`信号来源：${escapeHtml(SIGNAL_SOURCE_OPTIONS[req.signal_source]?.[0] || req.signal_source)}`);
@@ -788,7 +813,8 @@ class AppController {
     const sep = this.currentOutput.includes('\\') ? '\\' : '/';
     const join = (file) => `${this.currentOutput}${sep}${file}`;
 
-    for (const tab of TABS) {
+    for (const [index, tab] of TABS.entries()) {
+      if (tab.kind !== 'log') this.tabScrolls.delete(this.tabPanes[index]);
       if (tab.kind === 'table') {
         const tbl = this.resultTables[tab.title];
         if (tab.title === '进路分析') {

@@ -774,7 +774,11 @@ export class StationMapController {
     this.infoEl.textContent = frame.info_text;
     this.detailPanelEl.classList.remove('hidden');
     this.detailTimeEl.textContent = frame.detail_header;
+    const prevDetailTop = this.detailViewEl.scrollTop;
+    const prevDetailLeft = this.detailViewEl.scrollLeft;
     this.detailViewEl.textContent = frame.detail_text;
+    this.detailViewEl.scrollTop = prevDetailTop;
+    this.detailViewEl.scrollLeft = prevDetailLeft;
     this.updateSliderLabels(frame.index);
 
     this.beforeBtn.disabled = frame.index <= 0;

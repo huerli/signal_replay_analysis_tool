@@ -265,9 +265,12 @@ export class ResultTableWidget {
     this.detail.innerHTML = '';
     this.copyBtn.disabled = true;
 
+    const prevLeft = this.tableWrap.scrollLeft;
     this.renderHeader();
     this.tbody.innerHTML = '';
+    this.tableWrap.scrollTop = 0;
     this.loadMore();
+    this.tableWrap.scrollLeft = prevLeft;
   }
 
   renderHeader() {
@@ -432,7 +435,10 @@ export class ResultTableWidget {
         );
       }
     }
+    const { scrollTop, scrollLeft } = this.detail;
     this.detail.innerHTML = `<table class="detail-table">${htmlRows.join('')}</table>`;
+    this.detail.scrollTop = scrollTop;
+    this.detail.scrollLeft = scrollLeft;
   }
 
   updateCount() {
@@ -602,12 +608,15 @@ export class ElementSearchWidget {
       }
       this.filtered.push(i);
     }
+    const prevLeft = this.tableWrap.scrollLeft;
     this.thead.innerHTML = `<tr>${this.headers
       .map((h) => `<th>${escapeHtml(FIELD_TITLES[h] || h)}</th>`)
       .join('')}</tr>`;
     this.tbody.innerHTML = '';
+    this.tableWrap.scrollTop = 0;
     this.loadedCount = 0;
     this.loadMore();
+    this.tableWrap.scrollLeft = prevLeft;
   }
 
   loadMore() {
@@ -777,7 +786,7 @@ export class FullSignalTableWidget {
       this.loaded = true;
       this.headers = data.headers || [];
       this.refreshFilterHeaders();
-      this.renderPage(data);
+      this.renderPage(data, false);
     } catch (err) {
       this.loaded = false;
       this.thead.innerHTML = '';
@@ -876,7 +885,8 @@ export class FullSignalTableWidget {
     }
   }
 
-  renderPage(data) {
+  renderPage(data, preserveColumns = true) {
+    const previousLeft = preserveColumns ? this.tableWrap.scrollLeft : 0;
     this.page = data.page;
     this.pages = data.pages;
     const widths = [46, 62, 160, 66, 78, 68, 60]; // row# + first 6 frozen cols
@@ -916,6 +926,7 @@ export class FullSignalTableWidget {
     }
     this.tbody.innerHTML = bodyRows.join('');
     this.tableWrap.scrollTop = 0;
+    this.tableWrap.scrollLeft = previousLeft;
 
     this.prevBtn.disabled = this.page <= 0;
     this.nextBtn.disabled = this.page + 1 >= this.pages;
