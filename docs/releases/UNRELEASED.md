@@ -4,7 +4,7 @@
 
 ## 新增与改进
 
-- （待补充）
+- 将 Tauri 安装包产品名称（`productName`）改为英文 `signal-route-analyzer`（窗口标题保持「铁路信号进路分析器」），统一 Linux `.deb` / Windows `.msi` 安装包命名并避免非 ASCII 包名问题。
 
 ## 问题修复
 
