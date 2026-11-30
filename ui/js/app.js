@@ -43,6 +43,7 @@ class AppController {
       showModal: (t, b) => this.showModal(t, b),
     });
     this.bindEvents();
+    this.bindQueryResultExportModal();
     initUpdaterUI();
     this.init();
   }
@@ -881,6 +882,111 @@ class AppController {
     this.switchTab(1);
     requestAnimationFrame(() => {
       this.mapController.highlightFeature(code, name, featureType, stationCode);
+    });
+  }
+
+  bindQueryResultExportModal() {
+    const $ = (id) => document.getElementById(id);
+    const openBtn = $('exportQueryResultBtn');
+    const backdrop = $('qrModalBackdrop');
+    if (!openBtn || !backdrop) return;
+
+    const inputEl = $('qrInputPath');
+    const outputEl = $('qrOutputPath');
+    const stationEl = $('qrStationCode');
+    const offlineEl = $('qrOfflineCheck');
+    const cacheRow = $('qrCacheRow');
+    const cacheEl = $('qrCachePath');
+    const dbRow = $('qrDbRow');
+    const pgHostEl = $('qrPgHost');
+    const pgPortEl = $('qrPgPort');
+    const pgDbEl = $('qrPgDb');
+    const pgUserEl = $('qrPgUser');
+    const pgPassEl = $('qrPgPassword');
+    const unmappedEl = $('qrIncludeUnmapped');
+    const statusEl = $('qrStatusText');
+    const openDirBtn = $('qrOpenDirBtn');
+    const cancelBtn = $('qrCancelBtn');
+    const runBtn = $('qrRunBtn');
+    let lastOutputDir = '';
+
+    const syncCodeMapSource = () => {
+      const offline = offlineEl.checked;
+      cacheRow.classList.toggle('hidden', !offline);
+      dbRow.classList.toggle('hidden', offline);
+    };
+
+    const showQrStatus = (text, kind = '') => {
+      statusEl.textContent = text;
+      statusEl.className = `qr-status-text${kind ? ` ${kind}` : ''}`;
+      statusEl.classList.remove('hidden');
+    };
+
+    openBtn.addEventListener('click', () => {
+      offlineEl.checked = this.offlineCheck?.checked ?? false;
+      cacheEl.value = this.cachePathInput?.value || '';
+      pgHostEl.value = this.pgHostInput?.value || '10.0.1.187';
+      pgPortEl.value = this.pgPortInput?.value || '5432';
+      pgDbEl.value = this.pgDbInput?.value || 'teee_signal_dc';
+      pgUserEl.value = this.pgUserInput?.value || 'postgres';
+      if (!pgPassEl.value && this.pgPasswordInput?.value) {
+        pgPassEl.value = this.pgPasswordInput.value;
+      }
+      syncCodeMapSource();
+      statusEl.classList.add('hidden');
+      openDirBtn.classList.add('hidden');
+      backdrop.classList.remove('hidden');
+    });
+
+    offlineEl.addEventListener('change', syncCodeMapSource);
+    cancelBtn.addEventListener('click', () => backdrop.classList.add('hidden'));
+    backdrop.addEventListener('click', (e) => {
+      if (e.target === backdrop) backdrop.classList.add('hidden');
+    });
+
+    openDirBtn.addEventListener('click', () => {
+      if (lastOutputDir) {
+        invoke('open_output_dir', { path: lastOutputDir }).catch(() => {});
+      }
+    });
+
+    runBtn.addEventListener('click', async () => {
+      const inputPath = inputEl.value.trim();
+      if (!inputPath) {
+        showQrStatus('请先选择下载的信号数据文件。', 'error');
+        return;
+      }
+      runBtn.disabled = true;
+      openDirBtn.classList.add('hidden');
+      showQrStatus('正在读取码位并生成 query_result 文件…');
+      try {
+        const res = await invoke('export_query_result', {
+          req: {
+            input_path: inputPath,
+            output_path: outputEl.value.trim(),
+            station_code: stationEl.value.trim(),
+            use_offline_code_map: offlineEl.checked,
+            cache_path: cacheEl.value.trim(),
+            include_unmapped: unmappedEl.checked,
+            pg_host: pgHostEl.value.trim() || '10.0.1.187',
+            pg_port: Number(pgPortEl.value) || 5432,
+            pg_db: pgDbEl.value.trim() || 'teee_signal_dc',
+            pg_user: pgUserEl.value.trim() || 'postgres',
+            pg_password: pgPassEl.value,
+          },
+        });
+        const sepIdx = Math.max(res.output_path.lastIndexOf('/'), res.output_path.lastIndexOf('\\'));
+        lastOutputDir = sepIdx > 0 ? res.output_path.slice(0, sepIdx) : '.';
+        openDirBtn.classList.remove('hidden');
+        showQrStatus(
+          `导出成功：共 ${res.rows} 行（站码 ${res.stations.join('、')}，信号 ${res.signal_count} / 道岔 ${res.switch_count} / 区段 ${res.track_count}）\n输出路径：${res.output_path}`,
+          'ok'
+        );
+      } catch (err) {
+        showQrStatus(`导出失败：${err}`, 'error');
+      } finally {
+        runBtn.disabled = false;
+      }
     });
   }
 }

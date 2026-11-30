@@ -18,6 +18,7 @@
         </div>
       </div>
       <div class="top-bar-right">
+        <button id="exportQueryResultBtn" class="top-update-btn" title="将下载的信号 JSON 结合码位导出为 query_result 格式">导出 query_result</button>
         <button id="checkUpdateBtn" class="top-update-btn" title="检查在线更新">检查更新</button>
         <div id="statusPill" class="status-pill status-idle">等待配置</div>
       </div>
@@ -362,6 +363,81 @@
         </div>
       </section>
     </main>
+  </div>
+
+  <!-- Query Result Export Dialog -->
+  <div id="qrModalBackdrop" class="modal-backdrop hidden">
+    <div class="modal-dialog qr-modal-dialog">
+      <div class="modal-title">导出 query_result 格式</div>
+      <div class="modal-body qr-modal-body">
+        <div class="form-grid compact">
+          <div class="form-row">
+            <label for="qrInputPath">信号数据文件</label>
+            <div class="path-row">
+              <div class="clearable-input">
+                <input id="qrInputPath" type="text" placeholder="选择下载的 *_信号数据.txt 或 JSON 文件" />
+                <button class="clear-btn" data-clear="qrInputPath" title="清除">×</button>
+              </div>
+              <button class="tool-btn browse-btn" data-pick="signal_json" data-target="qrInputPath" title="浏览">📄</button>
+            </div>
+          </div>
+          <div class="form-row">
+            <label for="qrOutputPath">输出文件</label>
+            <div class="path-row">
+              <div class="clearable-input">
+                <input id="qrOutputPath" type="text" placeholder="留空自动输出到同目录 *_query_result.txt" />
+                <button class="clear-btn" data-clear="qrOutputPath" title="清除">×</button>
+              </div>
+            </div>
+          </div>
+          <div class="form-row">
+            <label for="qrStationCode">站码筛选</label>
+            <input id="qrStationCode" type="text" placeholder="可选：留空自动识别文件中全部站码" />
+          </div>
+        </div>
+        <label class="check-row">
+          <input id="qrOfflineCheck" type="checkbox" />
+          <span>使用离线码位缓存 JSON（不连接数据库）</span>
+        </label>
+        <div id="qrCacheRow" class="path-row hidden">
+          <div class="clearable-input">
+            <input id="qrCachePath" type="text" placeholder="code_map_cache.json" />
+            <button class="clear-btn" data-clear="qrCachePath" title="清除">×</button>
+          </div>
+          <button class="tool-btn browse-btn" data-pick="json" data-target="qrCachePath" title="浏览">📄</button>
+        </div>
+        <div id="qrDbRow" class="form-grid compact">
+          <div class="form-row">
+            <label for="qrPgHost">数据库主机</label>
+            <input id="qrPgHost" type="text" value="10.0.1.187" />
+          </div>
+          <div class="form-row">
+            <label for="qrPgPort">端口 / 库</label>
+            <div class="path-row">
+              <input id="qrPgPort" type="text" value="5432" style="width:76px;flex:0 0 76px" />
+              <input id="qrPgDb" type="text" value="teee_signal_dc" />
+            </div>
+          </div>
+          <div class="form-row">
+            <label for="qrPgUser">用户 / 密码</label>
+            <div class="path-row">
+              <input id="qrPgUser" type="text" value="postgres" style="width:110px;flex:0 0 110px" />
+              <input id="qrPgPassword" type="password" placeholder="数据库密码（不保存）" />
+            </div>
+          </div>
+        </div>
+        <label class="check-row">
+          <input id="qrIncludeUnmapped" type="checkbox" />
+          <span>追加未在码位表中的设备</span>
+        </label>
+        <div id="qrStatusText" class="qr-status-text hidden"></div>
+      </div>
+      <div class="modal-footer qr-modal-footer">
+        <button id="qrOpenDirBtn" class="btn-secondary hidden">📁 打开输出目录</button>
+        <button id="qrCancelBtn" class="btn-secondary">关闭</button>
+        <button id="qrRunBtn" class="primary-button">开始导出</button>
+      </div>
+    </div>
   </div>
 
   <!-- Modal Dialog (matching QMessageBox) -->

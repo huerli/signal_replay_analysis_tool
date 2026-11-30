@@ -7,6 +7,7 @@ pub mod map_data;
 mod map_path;
 pub mod mapping;
 pub use map_path::{config_stations, resolve_map_path, ConfigStation};
+pub mod query_result;
 pub mod routes;
 pub mod server_audit;
 pub mod stations;

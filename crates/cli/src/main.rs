@@ -11,8 +11,17 @@ const HELP: &str = r#"铁路信号进路分析器（Rust CLI）
   signal-route-cli --log FILE [--log FILE] --raw-signal-config Digit.ini --map STATION.map --station-code CODE --output-dir DIR
   signal-route-cli --raw-signal-config Digit.ini --map-dir DIR --station-code CODE --output-dir DIR
   signal-route-cli --endpoint NAME --start 'YYYY-MM-DD HH:MM:SS' --end 'YYYY-MM-DD HH:MM:SS' --map-dir DIR --station-code CODE --output-dir DIR
+  signal-route-cli --export-query-result SIGNAL.txt [--output-file OUT.txt] [--code-map CODE_MAP.json | --pg-host HOST --pg-password PWD]
 
 选项:
+  --export-query-result FILE          将下载的信号 JSON（*_信号数据.txt）结合码位导出为 query_result 格式
+  --output-file FILE                  --export-query-result 的输出路径（默认 <输入目录>/<原文件名>_query_result.txt）
+  --include-unmapped                  导出 query_result 时同时追加未在码位表中的设备
+  --pg-host HOST                      PostgreSQL 主机（默认 10.0.1.187）
+  --pg-port PORT                      PostgreSQL 端口（默认 5432）
+  --pg-db DB                          PostgreSQL 数据库名（默认 teee_signal_dc）
+  --pg-user USER                      PostgreSQL 用户名（默认 postgres）
+  --pg-password PWD                   PostgreSQL 密码（或通过 SIGNAL_PG_PASSWORD 传入）
   --log PATH                          信号日志（可多次指定或传目录；Digit INI 仅生成映射时可省略）
   --raw-signal-config FILE            互通/Record 配置文件（JSON 或 Digit INI）
   --code-map / --code-map-json FILE   TDCS/YD 离线码位缓存
@@ -83,13 +92,22 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut values = BTreeMap::new();
     let mut logs = Vec::new();
     let mut full_only = false;
+    let mut include_unmapped = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--analyze" => {}
             "--raw-signal-full-only" => full_only = true,
+            "--include-unmapped" => include_unmapped = true,
             "--log" => collect_logs(Path::new(&next_val(args, &mut i)?), &mut logs)?,
-            "--raw-signal-config"
+            "--export-query-result"
+            | "--output-file"
+            | "--pg-host"
+            | "--pg-port"
+            | "--pg-db"
+            | "--pg-user"
+            | "--pg-password"
+            | "--raw-signal-config"
             | "--code-map"
             | "--code-map-json"
             | "--output-dir"
@@ -118,6 +136,76 @@ fn run(args: &[String]) -> Result<(), String> {
     }
 
     let get = |k: &str| values.get(k).cloned().unwrap_or_default();
+    if !get("--export-query-result").is_empty() {
+        let input_path = PathBuf::from(get("--export-query-result"));
+        let output_path = if !get("--output-file").is_empty() {
+            PathBuf::from(get("--output-file"))
+        } else {
+            let stem = input_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("signal");
+            input_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(format!("{stem}_query_result.txt"))
+        };
+        let station_filter = {
+            let s = get("--station-code");
+            if s.is_empty() { None } else { Some(s) }
+        };
+        let stations = if let Some(ref s) = station_filter {
+            vec![s.clone()]
+        } else {
+            signal_replay_core::query_result::inspect_signal_json_stations(&input_path)
+                .map_err(|e| format!("{e:#}"))?
+        };
+        let code_map_file = if !get("--code-map").is_empty() {
+            get("--code-map")
+        } else {
+            get("--code-map-json")
+        };
+        let code_maps = if !code_map_file.is_empty() {
+            signal_replay_core::code_map::load_cache(Path::new(&code_map_file), &stations)
+                .map_err(|e| format!("{e:#}"))?
+        } else {
+            let mut pg = signal_replay_core::code_map::PgOptions::default();
+            if !get("--pg-host").is_empty() {
+                pg.host = get("--pg-host");
+            }
+            if !get("--pg-port").is_empty() {
+                pg.port = get("--pg-port")
+                    .parse::<u16>()
+                    .map_err(|_| "--pg-port 必须是有效端口号".to_owned())?;
+            }
+            if !get("--pg-db").is_empty() {
+                pg.database = get("--pg-db");
+            }
+            if !get("--pg-user").is_empty() {
+                pg.user = get("--pg-user");
+            }
+            if !get("--pg-password").is_empty() {
+                pg.password = get("--pg-password");
+            }
+            signal_replay_core::code_map::load_pg(&pg, &stations)
+                .map_err(|e| format!("{e:#}"))?
+        };
+        let stats = signal_replay_core::query_result::export_signal_json_to_query_result(
+            &input_path,
+            &output_path,
+            &code_maps,
+            &signal_replay_core::query_result::QueryResultExportOptions {
+                station_code: station_filter,
+                include_unmapped,
+            },
+        )
+        .map_err(|e| format!("{e:#}"))?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&stats).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
     let station = get("--station-code");
     if !station.is_empty()
         && (!matches!(station.len(), 7 | 9) || !station.bytes().all(|b| b.is_ascii_digit()))

@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use signal_replay_core::{
     code_map, history,
     map_data::{self, StationMapData},
+    query_result::{self, QueryResultExportOptions, QueryResultExportStats},
     stations, AnalysisOptions, AnalysisTuning, ConfigStation,
 };
 use std::{
@@ -286,6 +287,12 @@ async fn pick_path(
                         "打开",
                         false,
                     ),
+                    "signal_json" => (
+                        "选择下载的信号数据文件（*_信号数据.txt / *.json）",
+                        gtk::FileChooserAction::Open,
+                        "打开",
+                        false,
+                    ),
                     _ => (
                         "选择码位缓存或 Digit INI",
                         gtk::FileChooserAction::Open,
@@ -326,6 +333,14 @@ async fn pick_path(
                     }
                     "csv" => {
                         add_filter(&dialog, "CSV 文件 (*.csv)", &["*.csv", "*.CSV"]);
+                        add_filter(&dialog, "所有文件 (*)", &["*"]);
+                    }
+                    "signal_json" => {
+                        add_filter(
+                            &dialog,
+                            "信号数据文件 (*.txt, *.json)",
+                            &["*.txt", "*.json", "*.TXT", "*.JSON"],
+                        );
                         add_filter(&dialog, "所有文件 (*)", &["*"]);
                     }
                     "dir" | "map_dir" => {}
@@ -403,6 +418,12 @@ async fn pick_path(
                 "csv" => Ok(dialog
                     .set_title("打开全量信号结果")
                     .add_filter("CSV 文件", &["csv"])
+                    .pick_file()
+                    .map(|p| p.display().to_string())),
+                "signal_json" => Ok(dialog
+                    .set_title("选择下载的信号数据文件")
+                    .add_filter("信号数据文件", &["txt", "json"])
+                    .add_filter("所有文件", &["*"])
                     .pick_file()
                     .map(|p| p.display().to_string())),
                 _ => Ok(dialog
@@ -796,6 +817,93 @@ async fn start_analysis(
     Ok(response)
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct QueryResultExportRequest {
+    pub input_path: String,
+    pub output_path: String,
+    pub station_code: String,
+    pub use_offline_code_map: bool,
+    pub cache_path: String,
+    pub include_unmapped: bool,
+    pub pg_host: String,
+    pub pg_port: u16,
+    pub pg_db: String,
+    pub pg_user: String,
+    pub pg_password: String,
+}
+
+#[tauri::command]
+async fn export_query_result(req: QueryResultExportRequest) -> Result<QueryResultExportStats, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<QueryResultExportStats, String> {
+        let input_path = PathBuf::from(req.input_path.trim());
+        if !input_path.is_file() {
+            return Err("请选择有效的下载信号数据文件".into());
+        }
+        let output_path = if req.output_path.trim().is_empty() {
+            let stem = input_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("signal");
+            input_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(format!("{stem}_query_result.txt"))
+        } else {
+            PathBuf::from(req.output_path.trim())
+        };
+        let station_filter = {
+            let s = req.station_code.trim();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.to_owned())
+            }
+        };
+        let stations = if let Some(ref s) = station_filter {
+            vec![s.clone()]
+        } else {
+            query_result::inspect_signal_json_stations(&input_path).map_err(|e| format!("{e:#}"))?
+        };
+        let code_maps = if req.use_offline_code_map {
+            let cache_path = Path::new(req.cache_path.trim());
+            if !cache_path.is_file() {
+                return Err("请选择有效的离线码位缓存 JSON 文件".into());
+            }
+            code_map::load_cache(cache_path, &stations).map_err(|e| format!("{e:#}"))?
+        } else {
+            let pg_password = if req.pg_password.is_empty() {
+                std::env::var("SIGNAL_PG_PASSWORD").unwrap_or_default()
+            } else {
+                req.pg_password.clone()
+            };
+            if pg_password.is_empty() {
+                return Err("请输入数据库密码，或勾选使用离线码位缓存".into());
+            }
+            let pg_cfg = code_map::PgOptions {
+                host: req.pg_host.trim().to_owned(),
+                port: req.pg_port,
+                database: req.pg_db.trim().to_owned(),
+                user: req.pg_user.trim().to_owned(),
+                password: pg_password,
+                ..Default::default()
+            };
+            code_map::load_pg(&pg_cfg, &stations).map_err(|e| format!("{e:#}"))?
+        };
+        query_result::export_signal_json_to_query_result(
+            &input_path,
+            &output_path,
+            &code_maps,
+            &QueryResultExportOptions {
+                station_code: station_filter,
+                include_unmapped: req.include_unmapped,
+            },
+        )
+        .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 fn get_app_info() -> Value {
     json!({
@@ -834,6 +942,7 @@ pub fn run() {
             get_station_frame,
             get_route_frame,
             start_analysis,
+            export_query_result,
             set_window_fullscreen,
             updater::check_update,
             updater::download_update,
