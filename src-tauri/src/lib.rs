@@ -811,6 +811,11 @@ fn set_window_fullscreen(window: tauri::Window, fullscreen: bool) -> Result<(), 
 }
 
 pub fn run() {
+    toolbox_updater::ensure_linux_desktop_icon(
+        "signal-route-analyzer",
+        "铁路信号进路分析器",
+        include_bytes!("../icons/128x128@2x.png"),
+    );
     tauri::Builder::default()
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
@@ -836,6 +841,9 @@ pub fn run() {
         ])
         .setup(|app| {
             if let Some(window) = app.get_webview_window("main") {
+                if let Some(icon) = app.default_window_icon() {
+                    let _ = window.set_icon(icon.clone());
+                }
                 let _ = window.set_title("铁路信号进路分析器");
             }
             Ok(())
