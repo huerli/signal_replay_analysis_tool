@@ -22,6 +22,8 @@ class AppController {
     this.endpoints = [];
     this.currentOutput = '';
     this.currentMapFile = '';
+    this.lastRawSignalFile = '';
+    this.lastStationCode = '';
     this.busy = false;
     this.activeTabIndex = null;
     this.tabScrolls = new Map();
@@ -426,8 +428,16 @@ class AppController {
       );
       this.apiEndpointSelect.selectedIndex = Math.max(0, matchIdx);
       this.applySelectedEndpoint();
+      const activeEp = this.endpoints[this.apiEndpointSelect.selectedIndex];
+      if (
+        s.signal_api_user &&
+        (!activeEp?.username || activeEp.key === s.signal_api_endpoint_key)
+      ) {
+        this.apiUserInput.value = s.signal_api_user;
+      }
+    } else if (s.signal_api_user) {
+      this.apiUserInput.value = s.signal_api_user;
     }
-    if (s.signal_api_user) this.apiUserInput.value = s.signal_api_user;
     this.apiTimeInput.value = s.signal_api_time || formatNow();
     this.apiRangeInput.value = String(s.signal_api_range_minutes || 30);
 
@@ -799,6 +809,8 @@ class AppController {
   async onAnalysisSuccess(res) {
     this.currentOutput = res.output_dir;
     this.currentMapFile = res.map_file;
+    this.lastRawSignalFile = res.raw_signal_file || '';
+    this.lastStationCode = res.station_prefix || '';
     this.progressChunk.style.width = '100%';
     this.openOutputBtn.disabled = false;
     this.setStatus('分析完成', 'status-done');
@@ -933,8 +945,21 @@ class AppController {
         pgPassEl.value = this.pgPasswordInput.value;
       }
       syncCodeMapSource();
-      statusEl.classList.add('hidden');
       openDirBtn.classList.add('hidden');
+      if (this.lastRawSignalFile) {
+        inputEl.value = this.lastRawSignalFile;
+        inputEl.dispatchEvent(new Event('input'));
+        if (!outputEl.value.trim() && this.currentOutput) {
+          const sep = this.currentOutput.includes('\\') ? '\\' : '/';
+          const base = this.currentOutput.replace(/[\\/]+$/, '');
+          const prefix = this.lastStationCode || 'signal';
+          outputEl.value = `${base}${sep}${prefix}_query_result.txt`;
+          outputEl.dispatchEvent(new Event('input'));
+        }
+        showQrStatus('已自动关联本次「信号回放接口」查询结果，可直接导出，或浏览选择其他信号文件。');
+      } else {
+        statusEl.classList.add('hidden');
+      }
       backdrop.classList.remove('hidden');
     });
 

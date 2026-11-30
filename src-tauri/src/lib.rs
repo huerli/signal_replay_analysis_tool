@@ -160,6 +160,7 @@ pub struct AnalysisResponse {
     pub map_error: Option<String>,
     pub timeline: Option<TimelineMeta>,
     pub initial_frame: Option<StationFramePayload>,
+    pub raw_signal_file: Option<String>,
 }
 
 fn settings_file_path() -> PathBuf {
@@ -662,6 +663,7 @@ async fn start_analysis(
             tuning,
         };
 
+        let mut raw_signal_file: Option<String> = None;
         let analyzed = if api_mode {
             let center_ts = history::parse_local_time(&req.signal_api_time)
                 .map_err(|e| format!("开始时间无效：{e}"))?;
@@ -677,8 +679,19 @@ async fn start_analysis(
             };
             signal_replay_core::clear_outputs(&output_dir).map_err(|e| e.to_string())?;
             emit_stage("正在拉取历史信号回放接口数据…");
-            let mut res = history::fetch(&ep, &station, start_ts, end_ts)
+            let (mut res, raw_json) = history::fetch_with_raw(&ep, &station, start_ts, end_ts, |_| {})
                 .map_err(|e| format!("历史接口拉取失败：{e:#}"))?;
+            let raw_path = output_dir.join("history_signal_raw.json");
+            if let Ok(bytes) = serde_json::to_vec(&raw_json) {
+                if std::fs::write(&raw_path, bytes).is_ok() {
+                    raw_signal_file = Some(
+                        std::fs::canonicalize(&raw_path)
+                            .unwrap_or(raw_path)
+                            .display()
+                            .to_string(),
+                    );
+                }
+            }
             emit_stage("正在进行站场拓扑与进路生命周期求解…");
             signal_replay_core::routes::augment(&options, &mut res)
                 .map_err(|e| format!("进路求解失败：{e:#}"))?;
@@ -798,6 +811,7 @@ async fn start_analysis(
             map_error,
             timeline: timeline_opt,
             initial_frame,
+            raw_signal_file,
         };
         Ok((response, session_opt))
     })

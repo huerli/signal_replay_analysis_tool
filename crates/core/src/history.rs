@@ -14,6 +14,7 @@ use std::{
 };
 
 const HISTORY_PATH: &str = "/jdf/signal/getHistorySignalData";
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
 #[derive(Clone)]
 pub struct Endpoint {
     pub key: String,
@@ -205,13 +206,18 @@ fn transport_failure(stage: &str, error: reqwest::Error) -> anyhow::Error {
     };
     anyhow::anyhow!("信号接口{stage}失败：{reason}")
 }
-fn response_json(response: reqwest::blocking::Response) -> Result<Value> {
-    if !response.status().is_success() {
-        bail!("信号接口 HTTP {}", response.status().as_u16())
-    }
+fn response_json(stage: &str, response: reqwest::blocking::Response) -> Result<Value> {
+    let status = response.status();
     let body = response
         .text()
         .map_err(|error| transport_failure("响应读取", error))?;
+    if !status.is_success() {
+        let preview: String = body.trim().chars().take(180).collect();
+        if preview.is_empty() {
+            bail!("信号接口{stage} HTTP {}", status.as_u16())
+        }
+        bail!("信号接口{stage} HTTP {}（{preview}）", status.as_u16())
+    }
     serde_json::from_str(body.trim_start_matches('\u{feff}')).context("信号接口响应不是有效JSON")
 }
 /// Perform requests using the exact legacy signing rules; errors omit URLs and tokens.
@@ -225,13 +231,26 @@ pub fn fetch_with_progress(
     station: &str,
     start: i64,
     end: i64,
-    mut progress: impl FnMut(String),
+    progress: impl FnMut(String),
 ) -> Result<AnalysisResult> {
+    fetch_with_raw(endpoint, station, start, end, progress).map(|(result, _)| result)
+}
+
+/// Fetch historical signal snapshots and also return the merged raw JSON payload
+/// (`{"data": [...]}`) so callers can directly export it to `query_result` format.
+pub fn fetch_with_raw(
+    endpoint: &Endpoint,
+    station: &str,
+    start: i64,
+    end: i64,
+    mut progress: impl FnMut(String),
+) -> Result<(AnalysisResult, Value)> {
     if station.len() != 7 || !station.bytes().all(|b| b.is_ascii_digit()) {
         bail!("信号接口需要7位数字站码")
     }
     let chunks = time_chunks(start, end, 7200)?;
     let client = Client::builder()
+        .danger_accept_invalid_certs(true)
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
@@ -253,6 +272,9 @@ pub fn fetch_with_progress(
     base.set_fragment(None);
     let mut token = None;
     let mut tenant = None;
+    if !endpoint.username.is_empty() && endpoint.password.is_empty() {
+        bail!("已填写接口用户但缺少接口密码，请在界面或 config.ini 中补全密码");
+    }
     if !endpoint.username.is_empty() && !endpoint.password.is_empty() {
         let password = endpoint.password.trim();
         let normalized = if password.len() == 32 && password.bytes().all(|b| b.is_ascii_hexdigit())
@@ -271,8 +293,10 @@ pub fn fetch_with_progress(
         progress("正在登录信号接口…（连接超时5秒，请求超时30秒）".into());
         let started = Instant::now();
         let payload = response_json(
+            "登录",
             client
                 .post(login)
+                .header("User-Agent", BROWSER_USER_AGENT)
                 .header("Accept", "application/json")
                 .header("appCode", "teee")
                 .header("Signature", format!("{:x}", md5::compute(t.to_string())))
@@ -321,6 +345,7 @@ pub fn fetch_with_progress(
             .append_pair("endTs", &to.to_string());
         let mut request = client
             .get(url.clone())
+            .header("User-Agent", BROWSER_USER_AGENT)
             .header("Content-Type", "application/json")
             .header("appCode", "teee")
             .header("Signature", signature(url.as_str()));
@@ -338,6 +363,7 @@ pub fn fetch_with_progress(
         ));
         let started = Instant::now();
         let payload = response_json(
+            "拉取数据",
             request
                 .send()
                 .map_err(|error| transport_failure("分片请求", error))?,
@@ -361,7 +387,22 @@ pub fn fetch_with_progress(
         result.frames.len(),
         started.elapsed().as_secs_f64()
     ));
-    Ok(result)
+    let mut merged_data = Vec::new();
+    for payload in payloads {
+        if let Some(arr) = payload.get("data").and_then(Value::as_array) {
+            merged_data.extend(arr.iter().cloned());
+        } else if let Some(arr) = payload
+            .get("data")
+            .and_then(|d| {
+                ["records", "dataList", "list"]
+                    .iter()
+                    .find_map(|k| d.get(*k).and_then(Value::as_array))
+            })
+        {
+            merged_data.extend(arr.iter().cloned());
+        }
+    }
+    Ok((result, json!({ "data": merged_data })))
 }
 // Borrow snapshots from the response: cloning a grouped response duplicates every
 // device map before normalization has even started.
