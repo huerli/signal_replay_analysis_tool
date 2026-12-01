@@ -93,6 +93,7 @@
   function createDialogDom(appName) {
     var dlg = document.createElement('dialog');
     dlg.className = 'tbu-dialog';
+    dlg.tabIndex = -1;
     dlg.setAttribute('aria-label', '软件更新');
     dlg.innerHTML =
       '<header class="tbu-header">' +
@@ -685,7 +686,10 @@
 
     function open(openOpts) {
       var o = openOpts || {};
-      if (!dlg.open) dlg.showModal();
+      if (!dlg.open) {
+        dlg.showModal();
+        if (typeof dlg.focus === 'function') dlg.focus({ preventScroll: true });
+      }
       render();
       var shouldCheck = o.forceCheck || (!externalMode
         ? (state.status === 'idle' || state.status === 'up-to-date' || state.status === 'no_release' || state.status === 'error')

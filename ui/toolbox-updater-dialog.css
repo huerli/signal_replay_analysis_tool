@@ -2,7 +2,8 @@
  * Host apps can map their theme variables onto :root or .tbu-dialog via --tbu-* tokens.
  */
 
-dialog.tbu-dialog {
+/* Zero-specificity defaults so host app `dialog.tbu-dialog { --tbu-*: ... }` always wins regardless of load order. */
+:where(dialog.tbu-dialog) {
   --tbu-bg: #ffffff;
   --tbu-surface: #f5f7fa;
   --tbu-surface-alt: #edf1f6;
@@ -27,7 +28,9 @@ dialog.tbu-dialog {
   --tbu-shadow: 0 22px 54px rgba(15, 23, 42, 0.24), 0 2px 8px rgba(15, 23, 42, 0.08);
   --tbu-font: "Noto Sans CJK SC", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", system-ui, -apple-system, sans-serif;
   --tbu-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+}
 
+dialog.tbu-dialog {
   box-sizing: border-box;
   margin: auto;
   padding: 0;
@@ -44,6 +47,10 @@ dialog.tbu-dialog {
   line-height: 1.5;
   overflow: hidden;
   text-align: left;
+}
+
+dialog.tbu-dialog:focus {
+  outline: none;
 }
 
 dialog.tbu-dialog[open] {
@@ -124,6 +131,8 @@ dialog.tbu-dialog .tbu-hidden {
   justify-content: center;
   width: 28px;
   height: 28px;
+  min-width: 28px;
+  min-height: 28px;
   padding: 0;
   margin: 0;
   border: 1px solid transparent;
