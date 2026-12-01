@@ -141,7 +141,7 @@ impl ReplaySession {
     pub fn build(
         map_data: StationMapData,
         output_dir: &Path,
-        analyzed_frames: Option<&[Value]>,
+        analyzed_frames: Vec<Value>,
         first_full_time: Option<&str>,
     ) -> Result<(Self, TimelineMeta)> {
         let mut session = Self {
@@ -198,11 +198,7 @@ impl ReplaySession {
         session.load_frame_times(&output_dir.join("frame_times.csv"));
 
         // Load frame snapshots: prefer in-memory analyzed frames, else CSV
-        if let Some(frames) = analyzed_frames {
-            if !frames.is_empty() {
-                session.ingest_analyzed_frames(frames);
-            }
-        }
+        session.ingest_analyzed_frames(analyzed_frames);
         if session.snapshots.is_empty() {
             session.load_frame_state_maps_csv(&output_dir.join("frame_state_maps.csv"));
         }
@@ -240,7 +236,7 @@ impl ReplaySession {
         Ok((session, meta))
     }
 
-    fn ingest_analyzed_frames(&mut self, frames: &[Value]) {
+    fn ingest_analyzed_frames(&mut self, frames: Vec<Value>) {
         let prefix = self.station_code.clone();
         for frame in frames {
             let Some(time) = frame.get("time").and_then(Value::as_str) else {

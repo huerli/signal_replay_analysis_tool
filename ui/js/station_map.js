@@ -504,6 +504,7 @@ export class StationMapController {
 
   resize() {
     const rect = this.viewportEl.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
     const w = Math.max(1, Math.floor(rect.width));
     const h = Math.max(1, Math.floor(rect.height));
     const dpr = window.devicePixelRatio || 1;
@@ -1129,6 +1130,7 @@ export class StationMapController {
 
   renderNow() {
     const rect = this.viewportEl.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
     const w = Math.max(1, Math.floor(rect.width));
     const h = Math.max(1, Math.floor(rect.height));
     const dpr = window.devicePixelRatio || 1;

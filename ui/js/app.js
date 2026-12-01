@@ -30,6 +30,8 @@ class AppController {
     this.followLog = true;
     this.sideCollapsed = false;
     this.resultsFullscreen = false;
+    this.pendingStation = null;
+    this.pendingRoute = null;
     this.stationLookupTimer = null;
     this.stationCandidates = [];
     this.detectedLogSource = 'log_replay';
@@ -149,9 +151,9 @@ class AppController {
       } else if (tab.kind === 'log') {
         this.tabPanes.push(this.paneLog);
       } else if (tab.kind === 'element_search') {
-        this.elementSearch = new ElementSearchWidget(this.tabPanesHost, (routeId) => {
+        this.elementSearch = new ElementSearchWidget(this.tabPanesHost, async (routeId) => {
           const rt = this.resultTables['进路分析'];
-          if (rt && rt.selectRouteById(routeId)) {
+          if (rt && await rt.selectRouteById(routeId)) {
             this.switchTab(1);
           }
         });
@@ -163,13 +165,12 @@ class AppController {
         const widget = new ResultTableWidget(tab.title, this.tabPanesHost, {
           onRowSelected: (row) => {
             if (tab.title === '进路分析') {
-              this.mapController.highlightRoute(row);
+              this.pendingRoute = row;
             }
           },
           onRowActivated: (row) => {
             if (tab.title === '进路分析') {
               this.switchTab(1);
-              this.mapController.highlightRoute(row);
             }
           },
           onDeviceActivated: (row) => this.showAnomalyDevice(row),
@@ -210,6 +211,17 @@ class AppController {
     } else if (tab.kind === 'full_signal') {
       this.fullSignalTable?.loadPendingCsv();
     } else if (tab.kind === 'map') {
+      if (this.pendingStation) {
+        const { map_data, timeline, initial_frame, is_raw_replay } = this.pendingStation;
+        this.pendingStation = null;
+        this.mapController.loadStation(map_data, timeline, initial_frame);
+        if (is_raw_replay && initial_frame) this.mapController.enterStationMode(initial_frame);
+      }
+      if (this.pendingRoute) {
+        const row = this.pendingRoute;
+        this.pendingRoute = null;
+        this.mapController.highlightRoute(row);
+      }
       requestAnimationFrame(() => {
         this.mapController.resize();
         this.mapController.refitActive();
@@ -806,7 +818,7 @@ class AppController {
     }
   }
 
-  async onAnalysisSuccess(res) {
+  onAnalysisSuccess(res) {
     this.currentOutput = res.output_dir;
     this.currentMapFile = res.map_file;
     this.lastRawSignalFile = res.raw_signal_file || '';
@@ -816,7 +828,7 @@ class AppController {
     this.setStatus('分析完成', 'status-done');
     this.stageLabel.textContent = res.mapping_only && res.mapping_message
       ? res.mapping_message
-      : '分析完成，结果已载入';
+      : '分析完成，可浏览结果';
 
     this.metricFrames.textContent = Number(res.frames_metric || 0).toLocaleString();
     this.metricRoutes.textContent = Number(res.routes_metric || 0).toLocaleString();
@@ -829,20 +841,16 @@ class AppController {
     for (const [index, tab] of TABS.entries()) {
       if (tab.kind !== 'log') this.tabScrolls.delete(this.tabPanes[index]);
       if (tab.kind === 'table') {
-        const tbl = this.resultTables[tab.title];
-        if (tab.title === '进路分析') {
-          await tbl.loadCsv(join(tab.file));
-        } else {
-          tbl.deferCsv(join(tab.file));
-        }
+        this.resultTables[tab.title].deferCsv(join(tab.file));
       }
     }
     this.elementSearch.deferCsv(join('route_element_index.csv'));
     this.fullSignalTable.deferCsv(join('full_signal_by_time.csv'));
 
-    if (res.map_data) {
-      this.mapController.loadStation(res.map_data, res.timeline, res.initial_frame);
-    }
+    this.pendingStation = res.map_data ? res : null;
+    this.pendingRoute = null;
+    this.mapController.stopRoutePlayback();
+    this.mapController.stopStationPlayback();
     if (res.map_error) {
       this.appendLog(
         `<span style="color:#b26a00"><b>平面图载入失败：</b>${escapeHtml(res.map_error)}</span>`
@@ -857,7 +865,6 @@ class AppController {
 
     if (res.is_raw_replay && res.initial_frame) {
       this.switchTab(1);
-      this.mapController.enterStationMode(res.initial_frame);
     } else if (res.mapping_only) {
       this.switchTab(6); // 要素映射
     } else {
@@ -891,6 +898,7 @@ class AppController {
     const code = String(row.element_code || row.object_code || '');
     const name = String(row.element_name || row.object_name || row.map_name || row.device || '');
     const stationCode = String(row.station_code || '');
+    this.pendingRoute = null;
     this.switchTab(1);
     requestAnimationFrame(() => {
       this.mapController.highlightFeature(code, name, featureType, stationCode);

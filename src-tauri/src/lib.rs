@@ -768,7 +768,9 @@ async fn start_analysis(
             .frames
             .iter()
             .find(|f| f.get("kind").and_then(Value::as_str) == Some("full"))
-            .and_then(|f| f.get("time").and_then(Value::as_str));
+            .and_then(|f| f.get("time").and_then(Value::as_str))
+            .map(str::to_owned);
+        let frames = analyzed.frames;
 
         let (map_data_res, map_error, session_opt, timeline_opt, initial_frame) =
             match map_data::load_station_map(&map_file, &station) {
@@ -777,8 +779,8 @@ async fn start_analysis(
                     match ReplaySession::build(
                         md,
                         &output_dir,
-                        Some(&analyzed.frames),
-                        first_full_time,
+                        frames,
+                        first_full_time.as_deref(),
                     ) {
                         Ok((sess, meta)) => {
                             let init_frame = sess.get_station_frame(meta.initial_index);

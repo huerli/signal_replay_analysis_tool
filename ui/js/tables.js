@@ -1,7 +1,28 @@
 // ResultTable, ElementSearchPanel, and FullSignalTable (1:1 Qt widgets parity)
 import { FIELD_TITLES, ROUTE_TABLE_FIELDS, escapeHtml } from './fields.js';
 
-const PAGE_SIZE = 500;
+const RESULT_PAGE_SIZE = 100;
+
+function addResultPager(toolbar, table) {
+  const previous = document.createElement('button');
+  const next = document.createElement('button');
+  previous.className = next.className = 'btn-secondary btn-sm hidden';
+  previous.textContent = '上一页';
+  next.textContent = '下一页';
+  previous.onclick = () => table.renderPage(table.page - 1);
+  next.onclick = () => table.renderPage(table.page + 1);
+  toolbar.append(previous, next);
+  return (page, total) => {
+    const pages = Math.max(1, Math.ceil(total / RESULT_PAGE_SIZE));
+    previous.classList.toggle('hidden', pages === 1);
+    next.classList.toggle('hidden', pages === 1);
+    previous.disabled = page === 0;
+    next.disabled = page + 1 >= pages;
+    table.countLabel.textContent = pages === 1
+      ? `${total.toLocaleString()} 条`
+      : `${total.toLocaleString()} 条 · 第 ${page + 1}/${pages} 页`;
+  };
+}
 
 function invoke(cmd, args) {
   return window.__TAURI__.core.invoke(cmd, args);
@@ -15,9 +36,10 @@ export class ResultTableWidget {
     this.headers = [];
     this.tableHeaders = [];
     this.filtered = [];
-    this.loadedCount = 0;
+    this.page = 0;
     this.selectedRowIndex = -1;
     this.pendingPath = null;
+    this.loadVersion = 0;
     this.sortCol = -1;
     this.sortAsc = true;
 
@@ -79,11 +101,7 @@ export class ResultTableWidget {
     this.countLabel.textContent = '0 条';
     toolbar.appendChild(this.countLabel);
 
-    this.loadMoreBtn = document.createElement('button');
-    this.loadMoreBtn.className = 'btn-secondary btn-sm hidden';
-    this.loadMoreBtn.textContent = '加载更多';
-    this.loadMoreBtn.onclick = () => this.loadMore();
-    toolbar.appendChild(this.loadMoreBtn);
+    this.updatePager = addResultPager(toolbar, this);
 
     this.copyBtn = document.createElement('button');
     this.copyBtn.className = 'btn-secondary btn-sm';
@@ -102,15 +120,6 @@ export class ResultTableWidget {
 
     this.tableWrap = document.createElement('div');
     this.tableWrap.className = 'table-wrap';
-    this.tableWrap.addEventListener('scroll', () => {
-      if (
-        this.tableWrap.scrollTop + this.tableWrap.clientHeight >=
-        this.tableWrap.scrollHeight - 60
-      ) {
-        this.loadMore();
-      }
-    });
-
     this.table = document.createElement('table');
     this.table.className = 'data-table';
     this.thead = document.createElement('thead');
@@ -149,38 +158,41 @@ export class ResultTableWidget {
 
   deferCsv(path) {
     this.pendingPath = path;
+    this.currentLoad = null;
+    this.loadVersion++;
     this.rows = [];
     this.headers = [];
     this.tableHeaders = [];
     this.filtered = [];
-    this.loadedCount = 0;
+    this.page = 0;
     this.selectedRowIndex = -1;
     this.thead.innerHTML = '';
     this.tbody.innerHTML = '';
     this.detail.innerHTML = '';
+    this.updatePager(0, 0);
     this.countLabel.textContent = '等待打开此页后加载';
-    this.loadMoreBtn.classList.add('hidden');
     this.copyBtn.disabled = true;
   }
 
-  async loadPendingCsv() {
+  loadPendingCsv() {
     if (this.pendingPath) {
-      const p = this.pendingPath;
-      this.pendingPath = null;
-      await this.loadCsv(p);
+      this.currentLoad = this.loadCsv(this.pendingPath);
     }
+    return this.currentLoad;
   }
 
   async loadCsv(path) {
     this.pendingPath = null;
+    const version = ++this.loadVersion;
     this.countLabel.textContent = '正在加载…';
     try {
       const data = await invoke('load_csv_table', { path });
+      if (version !== this.loadVersion) return;
       this.headers = data.headers || [];
       this.rows = data.rows || [];
     } catch {
-      this.headers = [];
-      this.rows = [];
+      if (version === this.loadVersion) this.countLabel.textContent = '读取结果失败';
+      return;
     }
     if (this.name === '异常检测') {
       this.kindFilter.innerHTML = '';
@@ -260,16 +272,14 @@ export class ResultTableWidget {
     }
 
     this.filtered = selected;
-    this.loadedCount = 0;
+    this.page = 0;
     this.selectedRowIndex = -1;
     this.detail.innerHTML = '';
     this.copyBtn.disabled = true;
 
     const prevLeft = this.tableWrap.scrollLeft;
     this.renderHeader();
-    this.tbody.innerHTML = '';
-    this.tableWrap.scrollTop = 0;
-    this.loadMore();
+    this.renderPage(0);
     this.tableWrap.scrollLeft = prevLeft;
   }
 
@@ -301,12 +311,10 @@ export class ResultTableWidget {
     this.thead.appendChild(tr);
   }
 
-  loadMore() {
-    if (this.loadedCount >= this.filtered.length) {
-      this.updateCount();
-      return;
-    }
-    const end = Math.min(this.loadedCount + PAGE_SIZE, this.filtered.length);
+  renderPage(page) {
+    this.page = page;
+    const start = page * RESULT_PAGE_SIZE;
+    const end = Math.min(start + RESULT_PAGE_SIZE, this.filtered.length);
     const frag = document.createDocumentFragment();
     const fallbacks = {
       complete_signal_chain: 'signal_chain',
@@ -316,11 +324,11 @@ export class ResultTableWidget {
     const typeMap = { signal: '信号机', switch: '道岔', track: '轨道区段' };
     const sevMap = { warning: '警告', info: '提示', error: '错误' };
 
-    for (let pos = this.loadedCount; pos < end; pos++) {
+    for (let pos = start; pos < end; pos++) {
       const srcIdx = this.filtered[pos];
       const row = this.rows[srcIdx];
       const tr = document.createElement('tr');
-      tr.dataset.srcIdx = String(srcIdx);
+      if (srcIdx === this.selectedRowIndex) tr.classList.add('selected');
 
       for (const field of this.tableHeaders) {
         const td = document.createElement('td');
@@ -391,9 +399,9 @@ export class ResultTableWidget {
       frag.appendChild(tr);
     }
 
-    this.tbody.appendChild(frag);
-    this.loadedCount = end;
-    this.updateCount();
+    this.tbody.replaceChildren(frag);
+    this.tableWrap.scrollTop = 0;
+    this.updatePager(page, this.filtered.length);
   }
 
   selectRow(tr, srcIdx) {
@@ -441,16 +449,6 @@ export class ResultTableWidget {
     this.detail.scrollLeft = scrollLeft;
   }
 
-  updateCount() {
-    const total = this.filtered.length;
-    this.countLabel.textContent = `${total.toLocaleString()} 条（已加载 ${this.loadedCount.toLocaleString()} 条）`;
-    const remaining = total - this.loadedCount;
-    this.loadMoreBtn.classList.toggle('hidden', remaining <= 0);
-    if (remaining > 0) {
-      this.loadMoreBtn.textContent = `加载更多（剩余 ${remaining.toLocaleString()} 条）`;
-    }
-  }
-
   copyCurrentRow() {
     if (this.selectedRowIndex < 0 || !this.rows[this.selectedRowIndex]) return;
     const text = JSON.stringify(this.rows[this.selectedRowIndex], null, 2);
@@ -461,14 +459,18 @@ export class ResultTableWidget {
     }, 1500);
   }
 
-  selectRouteById(routeId) {
+  async selectRouteById(routeId) {
+    const load = this.loadPendingCsv();
+    const version = this.loadVersion;
+    await load;
+    if (this.loadVersion !== version) return false;
     this.searchInput.value = '';
     if (this.name === '进路分析') this.kindFilter.selectedIndex = 0;
     this.applyFilter();
     const pos = this.filtered.findIndex((idx) => this.rows[idx].route_id === routeId);
     if (pos < 0) return false;
-    while (this.loadedCount <= pos) this.loadMore();
-    const tr = this.tbody.children[pos];
+    this.renderPage(Math.floor(pos / RESULT_PAGE_SIZE));
+    const tr = this.tbody.children[pos % RESULT_PAGE_SIZE];
     if (!tr) return false;
     this.selectRow(tr, this.filtered[pos]);
     tr.scrollIntoView({ block: 'center' });
@@ -481,8 +483,9 @@ export class ElementSearchWidget {
     this.onRouteActivated = onRouteActivated;
     this.rows = [];
     this.filtered = [];
-    this.loadedCount = 0;
+    this.page = 0;
     this.pendingPath = null;
+    this.loadVersion = 0;
     this.headers = [
       'route_id',
       'open_time',
@@ -541,6 +544,7 @@ export class ElementSearchWidget {
     this.typeFilter.addEventListener('change', () => this.applyFilter());
     this.roleFilter.addEventListener('change', () => this.applyFilter());
     toolbar.append(this.typeFilter, this.roleFilter, kwWrap, this.countLabel);
+    this.updatePager = addResultPager(toolbar, this);
     this.el.appendChild(toolbar);
 
     const tip = document.createElement('div');
@@ -557,22 +561,17 @@ export class ElementSearchWidget {
     this.table.append(this.thead, this.tbody);
     this.tableWrap.appendChild(this.table);
     this.el.appendChild(this.tableWrap);
-
-    this.loadMoreBtn = document.createElement('button');
-    this.loadMoreBtn.className = 'btn-secondary btn-sm hidden';
-    this.loadMoreBtn.textContent = '加载更多';
-    this.loadMoreBtn.onclick = () => this.loadMore();
-    this.el.appendChild(this.loadMoreBtn);
   }
 
   deferCsv(path) {
     this.pendingPath = path;
+    this.loadVersion++;
     this.rows = [];
     this.filtered = [];
-    this.loadedCount = 0;
+    this.page = 0;
     this.tbody.innerHTML = '';
+    this.updatePager(0, 0);
     this.countLabel.textContent = '等待打开此页后加载';
-    this.loadMoreBtn.classList.add('hidden');
   }
 
   async loadPendingCsv() {
@@ -585,11 +584,15 @@ export class ElementSearchWidget {
 
   async loadCsv(path) {
     this.pendingPath = null;
+    const version = ++this.loadVersion;
+    this.countLabel.textContent = '正在加载…';
     try {
       const data = await invoke('load_csv_table', { path });
+      if (version !== this.loadVersion) return;
       this.rows = data.rows || [];
     } catch {
-      this.rows = [];
+      if (version === this.loadVersion) this.countLabel.textContent = '读取结果失败';
+      return;
     }
     this.applyFilter();
   }
@@ -612,17 +615,16 @@ export class ElementSearchWidget {
     this.thead.innerHTML = `<tr>${this.headers
       .map((h) => `<th>${escapeHtml(FIELD_TITLES[h] || h)}</th>`)
       .join('')}</tr>`;
-    this.tbody.innerHTML = '';
-    this.tableWrap.scrollTop = 0;
-    this.loadedCount = 0;
-    this.loadMore();
+    this.renderPage(0);
     this.tableWrap.scrollLeft = prevLeft;
   }
 
-  loadMore() {
-    const end = Math.min(this.loadedCount + PAGE_SIZE, this.filtered.length);
+  renderPage(page) {
+    this.page = page;
+    const start = page * RESULT_PAGE_SIZE;
+    const end = Math.min(start + RESULT_PAGE_SIZE, this.filtered.length);
     const frag = document.createDocumentFragment();
-    for (let pos = this.loadedCount; pos < end; pos++) {
+    for (let pos = start; pos < end; pos++) {
       const row = this.rows[this.filtered[pos]];
       const tr = document.createElement('tr');
       for (const field of this.headers) {
@@ -641,12 +643,9 @@ export class ElementSearchWidget {
       };
       frag.appendChild(tr);
     }
-    this.tbody.appendChild(frag);
-    this.loadedCount = end;
-    const rem = this.filtered.length - this.loadedCount;
-    this.countLabel.textContent = `${this.filtered.length.toLocaleString()} 条，已载入 ${this.loadedCount.toLocaleString()} 条`;
-    this.loadMoreBtn.classList.toggle('hidden', rem <= 0);
-    if (rem > 0) this.loadMoreBtn.textContent = `加载更多（剩余 ${rem.toLocaleString()} 条）`;
+    this.tbody.replaceChildren(frag);
+    this.tableWrap.scrollTop = 0;
+    this.updatePager(page, this.filtered.length);
   }
 }
 
