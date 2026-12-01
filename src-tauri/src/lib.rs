@@ -970,6 +970,7 @@ pub fn run() {
             set_window_fullscreen,
             updater::check_update,
             updater::download_update,
+            updater::cancel_update,
             updater::install_update,
         ])
         .setup(|app| {

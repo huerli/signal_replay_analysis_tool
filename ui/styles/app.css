@@ -1356,128 +1356,15 @@ input[type="number"]::-webkit-outer-spin-button {
   background: rgba(255, 255, 255, 0.22);
 }
 
-.updater-backdrop {
-  position: fixed;
-  inset: 0;
-  background: rgba(15, 39, 68, 0.45);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 1200;
-}
-
-.updater-modal {
-  width: min(560px, 92vw);
-  max-height: 82vh;
-  background: var(--card);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 16px 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  box-shadow: 0 18px 42px rgba(15, 23, 42, 0.28);
-}
-
-.updater-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 12px;
-}
-
-.updater-title {
-  font-size: 16px;
-  font-weight: 700;
-  color: var(--navy);
-}
-
-.updater-subtitle {
-  font-size: 12px;
-  color: var(--muted);
-  margin-top: 2px;
-}
-
-.updater-close {
-  border: none;
-  background: transparent;
-  font-size: 20px;
-  color: var(--muted);
-  cursor: pointer;
-  line-height: 1;
-}
-
-.updater-status {
-  padding: 8px 10px;
-  border-radius: 6px;
-  background: var(--header-bg);
-  color: var(--ink);
-  font-size: 13px;
-}
-
-.updater-status.updater-ok {
-  background: #e6f7f2;
-  color: #0b6b53;
-}
-
-.updater-status.updater-err {
-  background: #fdecec;
-  color: #a61d24;
-}
-
-.updater-progress-wrap {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.updater-progress-bar {
-  height: 8px;
-  border-radius: 999px;
-  background: #e2e8f0;
-  overflow: hidden;
-}
-
-.updater-progress-fill {
-  height: 100%;
-  width: 0%;
-  background: var(--teal);
-  transition: width 0.15s ease;
-}
-
-.updater-progress-text {
-  font-size: 12px;
-  color: var(--muted);
-}
-
-.updater-notes {
-  margin: 6px 0 0;
-  padding: 14px 18px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--input-bg);
-  max-height: 45vh;
-  overflow-y: auto;
-  white-space: normal;
-  font-family: var(--font-sans);
-  font-size: 13px;
-  line-height: 1.7;
-  overflow-wrap: anywhere;
-  user-select: text;
-}
-.updater-notes :is(h2,h3,h4,h5,h6) { font-size: 14px; margin: 18px 0 8px; }
-.updater-notes h1 { font-size: 17px; margin: 0 0 8px; }
-.updater-notes > :first-child { margin-top: 0; }
-
-
-.updater-footer {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 10px;
-}
-
-.updater-footer-right {
-  display: flex;
-  gap: 8px;
+/* Unified update dialog theme token mapping */
+dialog.tbu-dialog {
+  --tbu-bg: var(--card);
+  --tbu-surface: var(--input-bg);
+  --tbu-surface-alt: var(--header-bg);
+  --tbu-border: var(--border);
+  --tbu-border-strong: var(--input-border);
+  --tbu-text: var(--ink);
+  --tbu-muted: var(--muted);
+  --tbu-accent: var(--teal-dark);
+  --tbu-accent-hover: var(--teal-hover);
 }

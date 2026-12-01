@@ -1,7 +1,10 @@
 use serde_json::Value;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::Emitter;
 use toolbox_updater::{InstallOutcome, UpdaterConfig};
+
+static CANCEL_FLAG: AtomicBool = AtomicBool::new(false);
 
 pub const UPDATER_CONFIG: UpdaterConfig = UpdaterConfig {
     slug: "signal-route-analyzer",
@@ -14,6 +17,14 @@ pub const UPDATER_CONFIG: UpdaterConfig = UpdaterConfig {
     macos_ext: "dmg",
 };
 
+fn check_cancelled() -> Result<(), String> {
+    if CANCEL_FLAG.load(Ordering::Relaxed) {
+        Err("已取消下载。".into())
+    } else {
+        Ok(())
+    }
+}
+
 fn update_root() -> PathBuf {
     dirs::data_local_dir()
         .or_else(dirs::home_dir)
@@ -23,10 +34,16 @@ fn update_root() -> PathBuf {
 }
 
 #[tauri::command]
+pub fn cancel_update() {
+    CANCEL_FLAG.store(true, Ordering::Relaxed);
+}
+
+#[tauri::command]
 pub async fn check_update() -> Result<Value, String> {
     let current = env!("CARGO_PKG_VERSION").to_string();
+    CANCEL_FLAG.store(false, Ordering::Relaxed);
     tauri::async_runtime::spawn_blocking(move || {
-        toolbox_updater::check_update(&UPDATER_CONFIG, &current, &|| Ok(()))
+        toolbox_updater::check_update(&UPDATER_CONFIG, &current, &check_cancelled)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -34,13 +51,14 @@ pub async fn check_update() -> Result<Value, String> {
 
 #[tauri::command]
 pub async fn download_update(app: tauri::AppHandle, version: String) -> Result<Value, String> {
+    CANCEL_FLAG.store(false, Ordering::Relaxed);
     tauri::async_runtime::spawn_blocking(move || {
         let root = update_root();
         toolbox_updater::download_update(
             &UPDATER_CONFIG,
             &root,
             &version,
-            &|| Ok(()),
+            &check_cancelled,
             &|progress| {
                 let _ = app.emit("update-progress", progress);
             },
