@@ -110,28 +110,25 @@
         '<button type="button" class="tbu-close" data-tbu="close" aria-label="关闭软件更新" title="关闭">×</button>' +
       '</header>' +
       '<div class="tbu-body">' +
-        '<section class="tbu-hero">' +
-          '<div class="tbu-hero-top">' +
+        '<section class="tbu-summary" data-tbu="summary">' +
+          '<div class="tbu-summary-top">' +
             '<div class="tbu-versions">' +
-              '<span class="tbu-ver-item"><span class="tbu-ver-label">当前版本</span><span class="tbu-ver-num" data-tbu="cur-ver">—</span></span>' +
+              '<span class="tbu-ver-num" data-tbu="cur-ver">—</span>' +
               '<span class="tbu-ver-arrow tbu-hidden" data-tbu="ver-arrow">→</span>' +
-              '<span class="tbu-ver-item tbu-hidden" data-tbu="latest-wrap"><span class="tbu-ver-label">最新版本</span><span class="tbu-ver-num tbu-ver-latest" data-tbu="latest-ver">—</span></span>' +
-            '</div>' +
-            '<div class="tbu-badges">' +
+              '<span class="tbu-ver-num tbu-ver-latest tbu-hidden" data-tbu="latest-ver">—</span>' +
               '<span class="tbu-pill tbu-hidden" data-tbu="platform-pill"></span>' +
               '<span class="tbu-pill" data-tbu="status-pill">待检查</span>' +
             '</div>' +
+            '<div class="tbu-badges">' +
+              '<span class="tbu-published tbu-hidden" data-tbu="published-at"></span>' +
+            '</div>' +
           '</div>' +
-          '<div class="tbu-hero-meta tbu-hidden" data-tbu="hero-meta">' +
-            '<span data-tbu="published-at"></span>' +
-            '<span class="tbu-asset-name" data-tbu="asset-name"></span>' +
+          '<div class="tbu-status-line" role="status" data-tbu="banner">' +
+            '<span class="tbu-dot" data-tbu="banner-dot"></span>' +
+            '<span class="tbu-spinner tbu-hidden" data-tbu="banner-spinner"></span>' +
+            '<p class="tbu-banner-text" data-tbu="banner-text">点击「重新检查」获取最新版本信息。</p>' +
           '</div>' +
         '</section>' +
-        '<div class="tbu-banner" role="status" data-tbu="banner">' +
-          '<span class="tbu-dot" data-tbu="banner-dot"></span>' +
-          '<span class="tbu-spinner tbu-hidden" data-tbu="banner-spinner"></span>' +
-          '<p class="tbu-banner-text" data-tbu="banner-text">点击「重新检查」获取最新版本信息。</p>' +
-        '</div>' +
         '<section class="tbu-progress-panel tbu-hidden" data-tbu="progress-panel">' +
           '<div class="tbu-progress-head">' +
             '<span class="tbu-progress-phase" data-tbu="progress-phase">准备下载…</span>' +
@@ -146,7 +143,10 @@
           '</div>' +
         '</section>' +
         '<section class="tbu-notes-wrap tbu-hidden" data-tbu="notes-wrap">' +
-          '<div class="tbu-notes-label">更新说明</div>' +
+          '<div class="tbu-notes-head">' +
+            '<span class="tbu-notes-label">更新说明</span>' +
+            '<span class="tbu-asset-name tbu-hidden" data-tbu="asset-name"></span>' +
+          '</div>' +
           '<div class="tbu-notes" data-tbu="notes"></div>' +
         '</section>' +
         '<div class="tbu-hints tbu-hidden" data-tbu="hints"></div>' +
@@ -186,13 +186,12 @@
 
     var el = {
       closeX: q('close'),
+      summary: q('summary'),
       curVer: q('cur-ver'),
       verArrow: q('ver-arrow'),
-      latestWrap: q('latest-wrap'),
       latestVer: q('latest-ver'),
       platformPill: q('platform-pill'),
       statusPill: q('status-pill'),
-      heroMeta: q('hero-meta'),
       publishedAt: q('published-at'),
       assetName: q('asset-name'),
       banner: q('banner'),
@@ -262,7 +261,7 @@
     }
 
     function setBanner(tone, text, spinning) {
-      el.banner.className = 'tbu-banner' + (tone ? ' tbu-tone-' + tone : '');
+      el.summary.className = 'tbu-summary' + (tone ? ' tbu-tone-' + tone : '');
       el.banner.setAttribute('role', tone === 'danger' ? 'alert' : 'status');
       el.bannerDot.classList.toggle('tbu-hidden', Boolean(spinning));
       el.bannerSpinner.classList.toggle('tbu-hidden', !spinning);
@@ -407,22 +406,23 @@
     }
 
     function render() {
-      // Version hero strip
+      // Compact summary strip
       el.curVer.textContent = state.currentVersion ? 'v' + state.currentVersion : '—';
       var showLatest = Boolean(state.latestVersion && state.latestVersion !== state.currentVersion);
       el.verArrow.classList.toggle('tbu-hidden', !showLatest);
-      el.latestWrap.classList.toggle('tbu-hidden', !showLatest);
+      el.latestVer.classList.toggle('tbu-hidden', !showLatest);
       el.latestVer.textContent = state.latestVersion ? 'v' + state.latestVersion : '—';
 
       var platText = formatPlatform(state.platform, state.arch);
       el.platformPill.classList.toggle('tbu-hidden', !platText);
       el.platformPill.textContent = platText;
 
-      var pubText = state.publishedAt ? '发布时间 ' + formatDateTime(state.publishedAt) : '';
+      var pubText = state.publishedAt ? formatDateTime(state.publishedAt) : '';
       el.publishedAt.textContent = pubText;
+      el.publishedAt.classList.toggle('tbu-hidden', !pubText);
       el.assetName.textContent = state.assetName || '';
       el.assetName.title = state.assetName || '';
-      el.heroMeta.classList.toggle('tbu-hidden', !pubText && !state.assetName);
+      el.assetName.classList.toggle('tbu-hidden', !state.assetName);
 
       // Status pill + banner
       switch (state.status) {
