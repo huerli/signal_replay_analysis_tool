@@ -196,6 +196,7 @@ class AppController {
       this.activeTabIndex = index;
       this.tabButtons.forEach((b, i) => b.classList.toggle('active', i === index));
       this.tabPanes.forEach((p, i) => p.classList.toggle('hidden', i !== index));
+      this.mapController?.setVisible(TABS[index].kind === 'map');
       for (const [el, top, left] of this.tabScrolls.get(this.tabPanes[index]) ?? []) {
         el.scrollTop = top;
         el.scrollLeft = left;

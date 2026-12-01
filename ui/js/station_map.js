@@ -1,5 +1,4 @@
-// Hardware-accelerated WebGL2 + culled 2D Overlay Station Map Renderer.
-// Exact visual and behavioral parity with signal_route_map.py at locked 60-120fps.
+// WebGL2 track renderer with Canvas 2D overlays and a software fallback.
 import { SIGNAL_ASPECT_COLORS, SIGNAL_ASPECT_LABELS } from './fields.js';
 
 const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
@@ -14,6 +13,9 @@ const SWITCH_INDICATOR_MIN_SCALE = 0.3;
 const SWITCH_INDICATOR_FULL_SIZE_ZOOM = 1200.0;
 const MOUSE_WHEEL_ZOOM_STEP = 1.18;
 const PLAYBACK_INTERVAL_MS = 800;
+const SEEK_INTERVAL_MS = 100;
+const MAP_RENDER_INTERVAL_MS = 1000 / 30;
+const FLASHING_ASPECTS = new Set([7, 8, 9, 10, 11]);
 
 function hexToRgba(hex) {
   const clean = hex.replace('#', '');
@@ -331,22 +333,23 @@ export class StationMapController {
     this.stationMode = false;
     this.currentStationFrame = null;
     this.stationIndex = 0;
-    this.stationPlayTimer = null;
+    this.seekTimer = null;
+    this.requestedStationIndex = null;
 
     this.currentRouteRow = null;
     this.currentRouteFrame = null;
-    this.routePlayTimer = null;
+    this.playback = null;
+    this.frameBusy = false;
+    this.pendingFrame = null;
+    this.frameVersion = 0;
 
     this.locatedFeature = null;
     this.routeBounds = null;
 
-    // 500ms flashing aspects
-    this.flashOn = true;
-    this.hasFlashing = false;
-    setInterval(() => {
-      this.flashOn = !this.flashOn;
-      if (this.hasFlashing && this.mapData) this.scheduleRender();
-    }, 500);
+    this.flashTimer = null;
+    this.lastRenderTime = -Infinity;
+    this.renderTimer = null;
+    this.visible = false;
 
     // Cached arrays for 2D fallback / overlay
     this.staticSegments = [];
@@ -387,6 +390,12 @@ export class StationMapController {
     this.viewportEl = $('mapViewport');
     this.glCanvas = $('mapGlCanvas');
     this.overlayCanvas = $('mapOverlayCanvas');
+    this.flashCanvas = document.createElement('canvas');
+    this.flashCanvas.className = 'map-canvas overlay';
+    this.flashCanvas.setAttribute('aria-hidden', 'true');
+    this.flashCanvas.classList.add('flash-off');
+    this.overlayCanvas.after(this.flashCanvas);
+    this.flashContext = this.flashCanvas.getContext('2d');
     this.emptyHintEl = $('mapEmptyHint');
     this.tooltipEl = $('mapTooltip');
     this.detailPanelEl = $('signalDetailPanel');
@@ -490,9 +499,16 @@ export class StationMapController {
     this.stationPlayBtn.onclick = () => this.toggleStationPlayback();
 
     // Timeline slider
-    this.sliderEl.addEventListener('input', () => {
-      const idx = parseInt(this.sliderEl.value, 10) || 0;
-      this.seekStationFrame(idx);
+    this.sliderEl.addEventListener('input', () => this.queueStationSeek());
+    this.sliderEl.addEventListener('change', () => {
+      if (this.seekTimer === null) return;
+      clearTimeout(this.seekTimer);
+      this.seekTimer = null;
+      this.seekStationFrame(this.requestedStationIndex);
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) this.pauseMap();
+      else if (this.visible) this.scheduleRender();
     });
   }
 
@@ -508,9 +524,11 @@ export class StationMapController {
     const w = Math.max(1, Math.floor(rect.width));
     const h = Math.max(1, Math.floor(rect.height));
     const dpr = window.devicePixelRatio || 1;
-    if (this.overlayCanvas.width !== Math.round(w * dpr) || this.overlayCanvas.height !== Math.round(h * dpr)) {
-      this.overlayCanvas.width = Math.round(w * dpr);
-      this.overlayCanvas.height = Math.round(h * dpr);
+    for (const canvas of [this.overlayCanvas, this.flashCanvas]) {
+      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
+      }
     }
     this.scheduleRender();
   }
@@ -778,8 +796,8 @@ export class StationMapController {
     const prevDetailTop = this.detailViewEl.scrollTop;
     const prevDetailLeft = this.detailViewEl.scrollLeft;
     this.detailViewEl.textContent = frame.detail_text;
-    this.detailViewEl.scrollTop = prevDetailTop;
-    this.detailViewEl.scrollLeft = prevDetailLeft;
+    if (prevDetailTop) this.detailViewEl.scrollTop = prevDetailTop;
+    if (prevDetailLeft) this.detailViewEl.scrollLeft = prevDetailLeft;
     this.updateSliderLabels(frame.index);
 
     this.beforeBtn.disabled = frame.index <= 0;
@@ -793,10 +811,88 @@ export class StationMapController {
     this.scheduleRender();
   }
 
-  async seekStationFrame(index) {
-    if (!this.timeline || !this.timeline.frame_count) return;
+  setVisible(visible) {
+    if (this.visible === visible) return;
+    this.visible = visible;
+    if (visible) this.scheduleRender();
+    else this.pauseMap();
+  }
+
+  pauseMap() {
     this.stopRoutePlayback();
-    this.stopStationPlayback(false);
+    this.stopStationPlayback();
+    if (this.stationMode && this.currentStationFrame) {
+      this.updateSliderLabels(this.stationIndex);
+    }
+    this.stopFlashing();
+    clearTimeout(this.renderTimer);
+    this.renderTimer = null;
+    if (this.rafId !== null) cancelAnimationFrame(this.rafId);
+    this.rafId = null;
+  }
+
+  cancelFrameRequest() {
+    this.frameVersion++;
+    this.pendingFrame?.resolve(false);
+    this.pendingFrame = null;
+    clearTimeout(this.seekTimer);
+    this.seekTimer = null;
+  }
+
+  // One Rust request at a time. While it runs, retain only the newest destination.
+  requestFrame(command, args, apply) {
+    this.pendingFrame?.resolve(false);
+    const version = ++this.frameVersion;
+    return new Promise(resolve => {
+      this.pendingFrame = { command, args, apply, version, resolve };
+      this.loadPendingFrame();
+    });
+  }
+
+  async loadPendingFrame() {
+    if (this.frameBusy || !this.pendingFrame) return;
+    const { command, args, apply, version, resolve } = this.pendingFrame;
+    this.pendingFrame = null;
+    this.frameBusy = true;
+    let applied = false;
+    try {
+      const payload = await invoke(command, args);
+      if (payload && version === this.frameVersion && this.visible && !document.hidden) {
+        applied = apply(payload) !== false;
+      }
+    } catch (error) {
+      if (version === this.frameVersion) this.infoEl.textContent = `回放帧读取失败：${error}`;
+    } finally {
+      this.frameBusy = false;
+      resolve(applied);
+      this.loadPendingFrame();
+    }
+  }
+
+  queueStationSeek() {
+    const index = Number(this.sliderEl.value);
+    if (this.playback) {
+      this.stopRoutePlayback();
+      this.stopStationPlayback();
+    }
+    this.requestedStationIndex = index;
+    this.updateSliderLabels(index);
+    if (this.seekTimer !== null) return;
+    this.cancelFrameRequest();
+    this.seekTimer = setTimeout(() => {
+      this.seekTimer = null;
+      this.seekStationFrame(this.requestedStationIndex);
+    }, SEEK_INTERVAL_MS);
+  }
+
+  loadStationFrame(index, fit = false) {
+    return this.requestFrame('get_station_frame', { index }, frame => {
+      this.applyStationFrame(frame);
+      if (fit) this.fitStation();
+    });
+  }
+
+  prepareStationReplay() {
     const entering = !this.stationMode;
     this.stationMode = true;
     this.currentRouteFrame = null;
@@ -804,52 +900,66 @@ export class StationMapController {
     this.routeBounds = null;
     this.fitRouteBtn.disabled = true;
     this.locationNoticeEl.classList.add('hidden');
-    const frame = await invoke('get_station_frame', { index });
-    if (frame) {
-      this.applyStationFrame(frame);
-      if (entering) this.fitStation();
-    }
+    return entering;
   }
 
-  async toggleStationPlayback() {
-    if (this.stationPlayTimer) {
-      this.stopStationPlayback(false);
+  seekStationFrame(index) {
+    this.stopRoutePlayback();
+    this.stopStationPlayback();
+    const entering = this.prepareStationReplay();
+    return this.loadStationFrame(index, entering || !this.currentStationFrame);
+  }
+
+  toggleStationPlayback() {
+    if (this.playback?.mode === 'station') {
+      this.stopStationPlayback();
       return;
     }
     const count = this.timeline?.frame_count || 0;
     if (!count) return;
     this.stopRoutePlayback();
-    const entering = !this.stationMode;
-    this.stationMode = true;
-    this.currentRouteFrame = null;
-    this.locatedFeature = null;
-    this.routeBounds = null;
-    this.fitRouteBtn.disabled = true;
-    this.locationNoticeEl.classList.add('hidden');
-
-    if (entering || !this.currentStationFrame || this.stationIndex >= count - 1) {
-      const f = await invoke('get_station_frame', { index: 0 });
-      if (f) this.applyStationFrame(f);
-      if (entering) this.fitStation();
-    }
+    this.cancelFrameRequest();
+    const entering = this.prepareStationReplay();
+    const restart = entering || !this.currentStationFrame || this.stationIndex >= count - 1;
     this.stationPlayBtn.textContent = 'Ⅱ 暂停全站回放';
     this.stationPlayBtn.classList.add('checked');
-    this.stationPlayTimer = setInterval(async () => {
+    this.startPlayback('station', async () => {
       if (this.stationIndex + 1 >= count) {
-        this.stopStationPlayback(false);
         this.infoEl.textContent += '　全站设备回放已结束';
-        return;
+        return false;
       }
-      const f = await invoke('get_station_frame', { index: this.stationIndex + 1 });
-      if (f) this.applyStationFrame(f);
-    }, PLAYBACK_INTERVAL_MS);
+      return this.loadStationFrame(this.stationIndex + 1);
+    }, restart ? () => this.loadStationFrame(0, entering) : null);
+  }
+
+  startPlayback(mode, step, firstStep) {
+    const playback = { mode, timer: null };
+    this.playback = playback;
+    const run = async action => {
+      if (this.playback !== playback) return;
+      const advanced = await action();
+      if (this.playback !== playback) return;
+      if (advanced) {
+        playback.timer = setTimeout(() => run(step), PLAYBACK_INTERVAL_MS);
+      } else if (mode === 'station') {
+        this.stopStationPlayback();
+      } else {
+        this.stopRoutePlayback();
+      }
+    };
+    if (firstStep) run(firstStep);
+    else playback.timer = setTimeout(() => run(step), PLAYBACK_INTERVAL_MS);
+  }
+
+  stopPlayback(mode) {
+    if (this.playback?.mode !== mode) return;
+    clearTimeout(this.playback.timer);
+    this.playback = null;
   }
 
   stopStationPlayback(exitMode = false) {
-    if (this.stationPlayTimer) {
-      clearInterval(this.stationPlayTimer);
-      this.stationPlayTimer = null;
-    }
+    this.stopPlayback('station');
+    this.cancelFrameRequest();
     this.stationPlayBtn.textContent = '▶ 全站设备回放';
     this.stationPlayBtn.classList.remove('checked');
     if (exitMode) {
@@ -874,20 +984,22 @@ export class StationMapController {
     await this.showRoutePhase('full', '');
   }
 
-  async showRoutePhase(phase, currentTime) {
+  showRoutePhase(phase, currentTime) {
     if (!this.currentRouteRow) return;
-    const res = await invoke('get_route_frame', {
+    return this.requestFrame('get_route_frame', {
       row: this.currentRouteRow,
       phase,
       currentTime: currentTime || '',
-    });
-    if (!res) return;
+    }, res => this.applyRouteFrame(res, phase));
+  }
+
+  applyRouteFrame(res, phase) {
     if (res.boundary_alert) {
       this.callbacks.showModal?.(
         phase === 'before' ? '已到进路开始' : '已到进路结束',
         res.boundary_alert
       );
-      return;
+      return false;
     }
     this.currentRouteFrame = res;
     this.titleEl.textContent = res.title;
@@ -920,41 +1032,34 @@ export class StationMapController {
       let next = this.stationIndex;
       if (phase === 'before') next = Math.max(0, next - 1);
       else if (phase === 'after') next = Math.min(total - 1, next + 1);
-      const f = await invoke('get_station_frame', { index: next });
-      if (f) this.applyStationFrame(f);
-      return;
+      return this.loadStationFrame(next);
     }
     this.stopStationPlayback(true);
     await this.showRoutePhase(phase, this.currentRouteFrame?.display_time || '');
   }
 
-  async toggleRoutePlayback() {
-    if (this.routePlayTimer) {
+  toggleRoutePlayback() {
+    if (this.playback?.mode === 'route') {
       this.stopRoutePlayback();
       return;
     }
     if (!this.currentRouteRow) return;
     this.stopStationPlayback(true);
-    if (!this.currentRouteFrame || !this.currentRouteFrame.has_next) {
-      await this.showRoutePhase('full', '');
-    }
+    const restart = !this.currentRouteFrame?.has_next;
     this.playBtn.textContent = 'Ⅱ 暂停播放';
     this.playBtn.classList.add('checked');
-    this.routePlayTimer = setInterval(async () => {
-      if (!this.currentRouteFrame || !this.currentRouteFrame.has_next) {
-        this.stopRoutePlayback();
+    this.startPlayback('route', () => {
+      if (!this.currentRouteFrame?.has_next) {
         this.infoEl.textContent += '　自动播放已到进路中止';
-        return;
+        return false;
       }
-      await this.showRoutePhase('after', this.currentRouteFrame.display_time);
-    }, PLAYBACK_INTERVAL_MS);
+      return this.showRoutePhase('after', this.currentRouteFrame.display_time);
+    }, restart ? () => this.showRoutePhase('full', '') : null);
   }
 
   stopRoutePlayback() {
-    if (this.routePlayTimer) {
-      clearInterval(this.routePlayTimer);
-      this.routePlayTimer = null;
-    }
+    this.stopPlayback('route');
+    this.cancelFrameRequest();
     this.playBtn.textContent = '▶ 自动播放';
     this.playBtn.classList.remove('checked');
   }
@@ -1119,13 +1224,37 @@ export class StationMapController {
     this.glRenderer.uploadSegments(this.glRenderer.dynamicBatch, segs);
   }
 
-  // ---- Master RAF Render Loop ----
+  stopFlashing() {
+    clearInterval(this.flashTimer);
+    this.flashTimer = null;
+    this.flashCanvas.classList.add('flash-off');
+  }
+
+  updateFlashing(active) {
+    if (!active) {
+      this.stopFlashing();
+    } else if (this.flashTimer === null) {
+      this.flashCanvas.classList.remove('flash-off');
+      this.flashTimer = setInterval(() => {
+        this.flashCanvas.classList.toggle('flash-off');
+      }, 500);
+    }
+  }
+
+  // Limit redraws during pan and zoom, always drawing the most recent view.
   scheduleRender() {
-    if (this.rafId !== null) return;
-    this.rafId = requestAnimationFrame(() => {
-      this.rafId = null;
-      this.renderNow();
-    });
+    if (!this.visible || document.hidden || this.rafId !== null || this.renderTimer !== null) return;
+    const render = () => {
+      this.renderTimer = null;
+      this.rafId = requestAnimationFrame(now => {
+        this.rafId = null;
+        this.lastRenderTime = now;
+        this.renderNow();
+      });
+    };
+    const wait = this.lastRenderTime + MAP_RENDER_INTERVAL_MS - performance.now();
+    if (wait > 0) this.renderTimer = setTimeout(render, wait);
+    else render();
   }
 
   renderNow() {
@@ -1152,7 +1281,15 @@ export class StationMapController {
       this.drawFallbackLines2D(ctx, w, h, showCfg);
     }
 
-    if (!this.mapData) return;
+    const flash = this.flashContext;
+    if (flash) {
+      flash.setTransform(dpr, 0, 0, dpr, 0, 0);
+      flash.clearRect(0, 0, w, h);
+    }
+    if (!this.mapData) {
+      this.stopFlashing();
+      return;
+    }
 
     const panX = this.panX;
     const panY = this.panY;
@@ -1276,7 +1413,8 @@ export class StationMapController {
       const hr = 18.0 * sc;
       let fill = 'transparent';
       let border = MAP_BASE_COLOR;
-      let state = sigStateMap ? sigStateMap[f.code] : undefined;
+      const state = sigStateMap?.[f.code];
+      const flashing = !!flash && usesRaw && FLASHING_ASPECTS.has(state);
 
       if (state !== undefined) {
         if (usesRaw) {
@@ -1291,9 +1429,6 @@ export class StationMapController {
             if (state === 8 && f.function_type === 5) color = '#0000ff';
             fill = color;
             border = color === 'transparent' ? MAP_BASE_COLOR : color;
-          }
-          if ([7, 8, 9, 10, 11].includes(state)) {
-            anyFlashing = true;
           }
         } else {
           // Non-raw route mode: 3=open, 4=closed
@@ -1310,18 +1445,13 @@ export class StationMapController {
       ctx.beginPath();
       ctx.arc(hx, hy, hr, 0, Math.PI * 2);
 
-      // Dual-color gradient & flashing support
-      if (usesRaw && [6, 7, 12, 13].includes(state)) {
+      if (usesRaw && (state === 6 || state === 7 || state === 12 || state === 13)) {
         const grad = ctx.createLinearGradient(hx - hr, hy - hr, hx + hr, hy + hr);
-        const pair =
-          state === 12
-            ? ['#99ff33', '#ffff00']
-            : state === 13
-              ? ['#ff0000', '#ffffff']
-              : ['#ffff00', '#ffff00'];
-        if (state === 7 && !this.flashOn) {
-          grad.addColorStop(0, 'rgba(0,0,0,0)');
-          grad.addColorStop(0.5, 'rgba(0,0,0,0)');
+        const pair = state === 12 ? ['#99ff33', '#ffff00']
+          : state === 13 ? ['#ff0000', '#ffffff'] : ['#ffff00', '#ffff00'];
+        if (state === 7 && flashing) {
+          grad.addColorStop(0, 'transparent');
+          grad.addColorStop(0.5, 'transparent');
           grad.addColorStop(0.55, '#ffff00');
           grad.addColorStop(1, '#ffff00');
         } else {
@@ -1333,18 +1463,33 @@ export class StationMapController {
         }
         ctx.fillStyle = grad;
         ctx.fill();
-      } else if (fill !== 'transparent') {
-        const showFill = !(usesRaw && [8, 9, 10, 11].includes(state) && !this.flashOn);
-        if (showFill) {
-          ctx.fillStyle = fill;
-          ctx.fill();
+      } else if (fill !== 'transparent' && !flashing) {
+        ctx.fillStyle = fill;
+        ctx.fill();
+      }
+
+      if (flashing && fill !== 'transparent') {
+        anyFlashing = true;
+        flash.beginPath();
+        flash.arc(hx, hy, hr, 0, Math.PI * 2);
+        if (state === 7) {
+          const grad = flash.createLinearGradient(hx - hr, hy - hr, hx + hr, hy + hr);
+          grad.addColorStop(0, '#ffff00');
+          grad.addColorStop(0.45, '#ffff00');
+          grad.addColorStop(0.5, '#202020');
+          grad.addColorStop(0.55, '#ffff00');
+          grad.addColorStop(1, '#ffff00');
+          flash.fillStyle = grad;
+        } else {
+          flash.fillStyle = fill;
         }
+        flash.fill();
       }
       ctx.strokeStyle = border;
       ctx.lineWidth = Math.max(1.0, 4.0 * sc);
       ctx.stroke();
     }
-    this.hasFlashing = anyFlashing;
+    this.updateFlashing(anyFlashing);
 
     // 2e. Route Point Highlights (start/via/end signals & required switches)
     if (this.currentRouteFrame?.point_overlays?.length) {
@@ -1443,6 +1588,8 @@ export class StationMapController {
 
   drawFallbackLines2D(ctx, w, h, showCfg) {
     const drawBatch = (segs) => {
+      let style = null;
+      let width = 0;
       for (const s of segs) {
         const x0 = s.x0 * this.scale + this.panX;
         const y0 = s.y0 * this.scale + this.panY;
@@ -1453,16 +1600,19 @@ export class StationMapController {
           Math.min(x0, x1) > w + 10 ||
           Math.max(y0, y1) < -10 ||
           Math.min(y0, y1) > h + 10
-        ) {
-          continue;
+        ) continue;
+        if (s.hex !== style || s.w !== width) {
+          if (style !== null) ctx.stroke();
+          style = s.hex;
+          width = s.w;
+          ctx.strokeStyle = style;
+          ctx.lineWidth = width;
+          ctx.beginPath();
         }
-        ctx.strokeStyle = s.hex;
-        ctx.lineWidth = s.w;
-        ctx.beginPath();
         ctx.moveTo(x0, y0);
         ctx.lineTo(x1, y1);
-        ctx.stroke();
       }
+      if (style !== null) ctx.stroke();
     };
     ctx.lineCap = 'round';
     drawBatch(this.staticSegments);

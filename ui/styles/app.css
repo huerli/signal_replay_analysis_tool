@@ -1109,6 +1109,10 @@ input[type="number"]::-webkit-outer-spin-button {
   pointer-events: none;
 }
 
+.map-canvas.flash-off {
+  opacity: 0;
+}
+
 .map-empty-hint {
   position: absolute;
   inset: 0;

@@ -666,26 +666,23 @@ impl ReplaySession {
         self.signal_change_times = sig_times.into_iter().collect();
     }
 
+    fn event_value_at<'a>(events: &'a [EventEntry], time: &str) -> Option<(i64, &'a str, bool)> {
+        let split = events.partition_point(|event| event.time.as_str() <= time);
+        if split > 0 {
+            let event = &events[split - 1];
+            return Some((event.value, &event.time, false));
+        }
+        events.iter().find_map(|event| {
+            event.old_value.map(|value| (value, event.time.as_str(), true))
+        })
+    }
+
     fn event_state_at(events: &[EventEntry], time: &str) -> (Option<i64>, String) {
-        let mut state = None;
-        let mut source = "无直接状态".to_owned();
-        for ev in events {
-            if ev.time.as_str() > time {
-                break;
-            }
-            state = Some(ev.value);
-            source = format!("日志保持值 {}", ev.time);
+        match Self::event_value_at(events, time) {
+            Some((value, source, true)) => (Some(value), format!("后续变化前值反推 {source}")),
+            Some((value, source, false)) => (Some(value), format!("日志保持值 {source}")),
+            None => (None, "无直接状态".to_owned()),
         }
-        if state.is_none() {
-            for ev in events {
-                if ev.time.as_str() > time {
-                    if let Some(old) = ev.old_value {
-                        return (Some(old), format!("后续变化前值反推 {}", ev.time));
-                    }
-                }
-            }
-        }
-        (state, source)
     }
 
     fn displayed_track_state(&self, code: &str, raw: Option<i64>) -> Option<i64> {
@@ -716,7 +713,7 @@ impl ReplaySession {
             } else {
                 self.switch_events
                     .get(sw_code)
-                    .and_then(|evs| Self::event_state_at(evs, time).0)
+                    .and_then(|evs| Self::event_value_at(evs, time).map(|(value, _, _)| value))
             };
             if let Some(v) = st {
                 if v != *req_val {
@@ -750,7 +747,7 @@ impl ReplaySession {
             let mut sig = HashMap::new();
             for (c, evs) in &self.signal_events {
                 if c.starts_with(prefix) {
-                    if let Some(v) = Self::event_state_at(evs, time).0 {
+                    if let Some((v, _, _)) = Self::event_value_at(evs, time) {
                         sig.insert(c.clone(), v);
                     }
                 }
@@ -758,7 +755,7 @@ impl ReplaySession {
             let mut sw = HashMap::new();
             for (c, evs) in &self.switch_events {
                 if c.starts_with(prefix) {
-                    if let Some(v) = Self::event_state_at(evs, time).0 {
+                    if let Some((v, _, _)) = Self::event_value_at(evs, time) {
                         sw.insert(c.clone(), v);
                     }
                 }
@@ -766,7 +763,7 @@ impl ReplaySession {
             let mut tr = HashMap::new();
             for (c, evs) in &self.track_events {
                 if c.starts_with(prefix) {
-                    if let Some(v) = Self::event_state_at(evs, time).0 {
+                    if let Some((v, _, _)) = Self::event_value_at(evs, time) {
                         tr.insert(c.clone(), v);
                     }
                 }

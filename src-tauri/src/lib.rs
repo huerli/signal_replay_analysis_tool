@@ -17,13 +17,13 @@ use signal_replay_core::{
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::RwLock,
+    sync::{Arc, RwLock},
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 
 #[derive(Default)]
 pub struct AppState {
-    pub replay: RwLock<Option<ReplaySession>>,
+    pub replay: RwLock<Option<Arc<ReplaySession>>>,
     pub full_signal: RwLock<FullSignalStore>,
     pub busy: RwLock<bool>,
 }
@@ -543,25 +543,31 @@ fn full_signal_query(
 }
 
 #[tauri::command]
-fn get_station_frame(
+async fn get_station_frame(
     index: usize,
     state: State<'_, AppState>,
 ) -> Result<Option<StationFramePayload>, String> {
-    let guard = state.replay.read().map_err(|e| e.to_string())?;
-    Ok(guard.as_ref().and_then(|s| s.get_station_frame(index)))
+    let replay = state.replay.read().map_err(|e| e.to_string())?.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        replay.and_then(|session| session.get_station_frame(index))
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn get_route_frame(
+async fn get_route_frame(
     row: HashMap<String, String>,
     phase: String,
     current_time: String,
     state: State<'_, AppState>,
 ) -> Result<Option<RouteFramePayload>, String> {
-    let guard = state.replay.read().map_err(|e| e.to_string())?;
-    Ok(guard
-        .as_ref()
-        .map(|s| s.get_route_frame(&row, &phase, &current_time)))
+    let replay = state.replay.read().map_err(|e| e.to_string())?.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        replay.map(|session| session.get_route_frame(&row, &phase, &current_time))
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -825,10 +831,12 @@ async fn start_analysis(
     }
 
     let (response, session_opt) = result??;
-    if let Some(sess) = session_opt {
-        if let Ok(mut guard) = state.replay.write() {
-            *guard = Some(sess);
-        }
+    let previous = {
+        let mut replay = state.replay.write().map_err(|e| e.to_string())?;
+        std::mem::replace(&mut *replay, session_opt.map(Arc::new))
+    };
+    if let Some(previous) = previous {
+        tauri::async_runtime::spawn_blocking(move || drop(previous));
     }
     Ok(response)
 }
