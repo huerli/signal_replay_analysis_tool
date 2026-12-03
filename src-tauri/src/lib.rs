@@ -934,6 +934,9 @@ fn get_app_info() -> Value {
         "title": "铁路信号进路分析器",
         "version": env!("CARGO_PKG_VERSION"),
         "now": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        "software_rendering": cfg!(target_os = "linux")
+            && std::env::var_os("WEBKIT_SKIA_ENABLE_CPU_RENDERING")
+                .is_some_and(|value| !value.is_empty() && value != "0"),
     })
 }
 
@@ -943,6 +946,18 @@ fn set_window_fullscreen(window: tauri::Window, fullscreen: bool) -> Result<(), 
 }
 
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    if Path::new("/sys/module/nvidia").is_dir() {
+        // Apply before WebKit starts. NVIDIA's EGL driver can crash Skia's GPU worker.
+        for name in [
+            "WEBKIT_SKIA_ENABLE_CPU_RENDERING",
+            "WEBKIT_DISABLE_COMPOSITING_MODE",
+        ] {
+            if std::env::var_os(name).is_none() {
+                std::env::set_var(name, "1");
+            }
+        }
+    }
     toolbox_updater::ensure_linux_desktop_icon(
         "signal-route-analyzer",
         "铁路信号进路分析器",

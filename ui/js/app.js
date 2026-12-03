@@ -18,7 +18,7 @@ function formatNow() {
 }
 
 class AppController {
-  constructor() {
+  constructor({ software_rendering: softwareRendering } = {}) {
     this.endpoints = [];
     this.currentOutput = '';
     this.currentMapFile = '';
@@ -45,7 +45,7 @@ class AppController {
     this.buildTabs();
     this.mapController = new StationMapController({
       showModal: (t, b) => this.showModal(t, b),
-    });
+    }, { softwareRendering });
     this.bindEvents();
     this.bindQueryResultExportModal();
     initUpdaterUI();
@@ -1025,6 +1025,7 @@ class AppController {
   }
 }
 
-window.addEventListener('DOMContentLoaded', () => {
-  window.__APP__ = new AppController();
+window.addEventListener('DOMContentLoaded', async () => {
+  const info = await invoke('get_app_info').catch(() => ({}));
+  window.__APP__ = new AppController(info);
 });

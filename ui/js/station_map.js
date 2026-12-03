@@ -169,15 +169,16 @@ void main() {
 `;
 
 class WebGLLineRenderer {
-  constructor(canvas) {
+  constructor(canvas, softwareRendering) {
     this.canvas = canvas;
+    this.ready = false;
+    if (softwareRendering) return;
     this.gl = canvas.getContext('webgl2', {
       antialias: true,
       alpha: false,
       desynchronized: true,
       powerPreference: 'high-performance',
     });
-    this.ready = false;
     if (!this.gl) return;
     this.initProgram();
   }
@@ -306,7 +307,7 @@ class WebGLLineRenderer {
 }
 
 export class StationMapController {
-  constructor(callbacks) {
+  constructor(callbacks, { softwareRendering = false } = {}) {
     this.callbacks = callbacks || {};
     this.mapData = null;
     this.timeline = null;
@@ -370,7 +371,7 @@ export class StationMapController {
     this.dragLastY = 0;
 
     this.bindDom();
-    this.glRenderer = new WebGLLineRenderer(this.glCanvas);
+    this.glRenderer = new WebGLLineRenderer(this.glCanvas, softwareRendering);
     this.ctx2d = this.overlayCanvas.getContext('2d');
     this.bindInteractions();
   }
