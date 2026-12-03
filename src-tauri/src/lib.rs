@@ -17,14 +17,18 @@ use signal_replay_core::{
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, RwLock,
+    },
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 
 #[derive(Default)]
 pub struct AppState {
     pub replay: RwLock<Option<Arc<ReplaySession>>>,
-    pub full_signal: RwLock<FullSignalStore>,
+    pub full_signal: RwLock<Arc<FullSignalStore>>,
+    full_signal_load_id: AtomicU64,
     pub busy: RwLock<bool>,
 }
 
@@ -515,31 +519,38 @@ async fn full_signal_load(
     path: String,
     state: State<'_, AppState>,
 ) -> Result<FullSignalPage, String> {
+    let load_id = state.full_signal_load_id.fetch_add(1, Ordering::Relaxed) + 1;
     let mut store = FullSignalStore::default();
     let p = PathBuf::from(&path);
     let loaded = tauri::async_runtime::spawn_blocking(move || {
         store.load_csv(&p).map_err(|e| e.to_string())?;
-        let page = store.query("", false, &[], 0);
+        let page = store.query("", false, &[], 0, 0);
         Ok::<_, String>((store, page))
     })
     .await
     .map_err(|e| e.to_string())??;
-    if let Ok(mut guard) = state.full_signal.write() {
-        *guard = loaded.0;
+    let mut guard = state.full_signal.write().map_err(|e| e.to_string())?;
+    if state.full_signal_load_id.load(Ordering::Relaxed) == load_id {
+        *guard = Arc::new(loaded.0);
     }
     Ok(loaded.1)
 }
 
 #[tauri::command]
-fn full_signal_query(
+async fn full_signal_query(
     query: String,
     exact: bool,
     filters: Vec<ColumnFilter>,
     page: usize,
+    column_page: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<FullSignalPage, String> {
-    let guard = state.full_signal.read().map_err(|e| e.to_string())?;
-    Ok(guard.query(&query, exact, &filters, page))
+    let store = state.full_signal.read().map_err(|e| e.to_string())?.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store.query(&query, exact, &filters, page, column_page.unwrap_or(0))
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

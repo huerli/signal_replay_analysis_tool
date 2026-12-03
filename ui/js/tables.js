@@ -656,6 +656,8 @@ export class FullSignalTableWidget {
     this.headers = [];
     this.page = 0;
     this.pages = 1;
+    this.columnPage = 0;
+    this.requestVersion = 0;
     this.filterRows = [];
     this.searchTimer = null;
 
@@ -714,6 +716,22 @@ export class FullSignalTableWidget {
       '搜索范围：前六列信号配置；JSON 来源缺失的配置字段留空。时间列显示原始 0/1。按住 Shift 滚动鼠标滚轮可左右移动时间列；前六列固定。';
     this.el.appendChild(scopeTip);
 
+    this.columnControls = document.createElement('div');
+    this.columnControls.className = 'table-toolbar hidden';
+    this.prevColumnBtn = document.createElement('button');
+    this.nextColumnBtn = document.createElement('button');
+    this.prevColumnBtn.className = this.nextColumnBtn.className = 'btn-secondary btn-sm';
+    this.prevColumnBtn.textContent = '上一组时间列';
+    this.nextColumnBtn.textContent = '下一组时间列';
+    this.prevColumnBtn.onclick = () => this.runQuery(this.page, this.columnPage - 1);
+    this.nextColumnBtn.onclick = () => this.runQuery(this.page, this.columnPage + 1);
+    this.columnSelect = document.createElement('select');
+    this.columnSelect.className = 'control-select';
+    this.columnSelect.setAttribute('aria-label', '跳转到一组时间列');
+    this.columnSelect.onchange = () => this.runQuery(this.page, Number(this.columnSelect.value));
+    this.columnControls.append(this.prevColumnBtn, this.columnSelect, this.nextColumnBtn);
+    this.el.appendChild(this.columnControls);
+
     this.tableWrap = document.createElement('div');
     this.tableWrap.className = 'frozen-table-wrap';
     this.tableWrap.addEventListener(
@@ -759,13 +777,15 @@ export class FullSignalTableWidget {
   }
 
   deferCsv(path) {
-    this.clearFilters();
     this.loaded = false;
+    this.requestVersion++;
+    this.clearFilters();
     this.pendingPath = path;
     this.thead.innerHTML = '';
     this.tbody.innerHTML = '';
     this.prevBtn.disabled = true;
     this.nextBtn.disabled = true;
+    this.columnControls.classList.add('hidden');
     this.statusLabel.textContent = '切换至本页后加载全量信号结果';
   }
 
@@ -779,14 +799,27 @@ export class FullSignalTableWidget {
 
   async loadCsv(path) {
     this.pendingPath = null;
+    clearTimeout(this.searchTimer);
+    this.loaded = false;
+    this.columnControls.classList.add('hidden');
+    const version = ++this.requestVersion;
     this.statusLabel.textContent = '正在后台加载 CSV…';
     try {
       const data = await invoke('full_signal_load', { path });
+      if (version !== this.requestVersion) return;
       this.loaded = true;
       this.headers = data.headers || [];
       this.refreshFilterHeaders();
+      this.columnSelect.replaceChildren();
+      for (let i = 0; i < data.column_pages && data.column_pages > 1; i++) {
+        const start = 6 + i * data.column_page_size;
+        const end = Math.min(start + data.column_page_size, this.headers.length) - 1;
+        const range = start === end ? this.headers[start] : `${this.headers[start]} – ${this.headers[end]}`;
+        this.columnSelect.add(new Option(`${i + 1}/${data.column_pages} · ${range}`, String(i)));
+      }
       this.renderPage(data, false);
     } catch (err) {
+      if (version !== this.requestVersion) return;
       this.loaded = false;
       this.thead.innerHTML = '';
       this.tbody.innerHTML = '';
@@ -855,11 +888,14 @@ export class FullSignalTableWidget {
   scheduleSearch() {
     clearTimeout(this.searchTimer);
     if (!this.loaded) return;
+    this.requestVersion++;
     this.searchTimer = setTimeout(() => this.runQuery(0), 220);
   }
 
-  async runQuery(page) {
+  async runQuery(page, columnPage = this.columnPage) {
     if (!this.loaded) return;
+    clearTimeout(this.searchTimer);
+    const version = ++this.requestVersion;
     const filters = this.filterRows
       .map((e) => ({
         column: Number(e.colSel.value) || 0,
@@ -877,17 +913,22 @@ export class FullSignalTableWidget {
         exact: this.modeSelect.value === 'exact',
         filters,
         page: Math.max(0, page),
+        columnPage: Math.max(0, columnPage),
       });
+      if (version !== this.requestVersion) return;
       this.renderPage(data);
     } catch (err) {
+      if (version !== this.requestVersion) return;
       this.statusLabel.textContent = '搜索失败：' + err;
     }
   }
 
   renderPage(data, preserveColumns = true) {
-    const previousLeft = preserveColumns ? this.tableWrap.scrollLeft : 0;
+    const previousLeft = preserveColumns && data.column_page === this.columnPage ? this.tableWrap.scrollLeft : 0;
     this.page = data.page;
     this.pages = data.pages;
+    this.columnPage = data.column_page;
+    const headers = data.visible_headers;
     const widths = [46, 62, 160, 66, 78, 68, 60]; // row# + first 6 frozen cols
     const lefts = [];
     let acc = 0;
@@ -897,7 +938,7 @@ export class FullSignalTableWidget {
     }
 
     const headCells = [`<th class="frozen-col" style="left:0;min-width:${widths[0]}px">#</th>`];
-    data.headers.forEach((h, i) => {
+    headers.forEach((h, i) => {
       if (i < 6) {
         const cls = i === 5 ? 'frozen-col frozen-last' : 'frozen-col';
         headCells.push(
@@ -912,7 +953,7 @@ export class FullSignalTableWidget {
     const bodyRows = [];
     for (const row of data.rows) {
       const tds = [`<td class="frozen-col" style="left:0">${row.row_number}</td>`];
-      for (let i = 0; i < data.headers.length; i++) {
+      for (let i = 0; i < headers.length; i++) {
         const val = row.cells[i] ?? '';
         if (i < 6) {
           const cls = i === 5 ? 'frozen-col frozen-last' : 'frozen-col';
@@ -929,7 +970,11 @@ export class FullSignalTableWidget {
 
     this.prevBtn.disabled = this.page <= 0;
     this.nextBtn.disabled = this.page + 1 >= this.pages;
+    this.columnControls.classList.toggle('hidden', data.column_pages <= 1);
+    this.columnSelect.value = String(this.columnPage);
+    this.prevColumnBtn.disabled = this.columnPage <= 0;
+    this.nextColumnBtn.disabled = this.columnPage + 1 >= data.column_pages;
     const fullPackCount = Math.max(0, data.headers.length - 6);
-    this.statusLabel.textContent = `全量包 ${fullPackCount} 个 · 匹配 ${data.matched_rows.toLocaleString()} / 全部 ${data.total_rows.toLocaleString()} 行 · 第 ${this.page + 1}/${this.pages} 页 · 每页 ${data.page_size} 行`;
+    this.statusLabel.textContent = `全量包 ${fullPackCount} 个 · 匹配 ${data.matched_rows.toLocaleString()} / 全部 ${data.total_rows.toLocaleString()} 行 · 第 ${this.page + 1}/${this.pages} 页 · 每页 ${data.page_size} 行 · 时间列第 ${this.columnPage + 1}/${data.column_pages} 组`;
   }
 }
