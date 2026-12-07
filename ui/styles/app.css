@@ -186,8 +186,9 @@ html, body {
   content: "";
   position: absolute;
   left: 3px;
-  top: 50%;
-  transform: translateY(-50%);
+  top: 0;
+  bottom: 0;
+  margin-block: auto;
   width: 2px;
   height: 36px;
   border-radius: 2px;
