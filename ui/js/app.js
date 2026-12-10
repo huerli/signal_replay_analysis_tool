@@ -6,6 +6,7 @@ import {
   ResultTableWidget,
 } from './tables.js';
 import { StationMapController } from './station_map.js';
+import { bindEndpointDialog } from './endpoint_dialog.js';
 import { initUpdaterUI } from './updater.js';
 
 const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
@@ -273,6 +274,22 @@ class AppController {
     this.mapPathInput.addEventListener('input', () => this.onRawConfigChanged());
 
     // API controls
+    bindEndpointDialog({
+      invoke,
+      getEndpoints: () => this.endpoints,
+      getSelectedKey: () => this.apiEndpointSelect.value,
+      apply: async (items, key) => {
+        this.setEndpoints(items, key);
+        try {
+          const settings = await invoke('load_settings');
+          settings.signal_api_endpoint_key = this.apiEndpointSelect.value;
+          settings.signal_api_user = this.apiUserInput.value;
+          await invoke('save_settings', { settings });
+        } catch (err) {
+          this.appendLog(escapeHtml(`局点已更新，但无法记住当前选择：${err}`));
+        }
+      },
+    });
     this.apiEndpointSelect.addEventListener('change', () => this.applySelectedEndpoint());
     this.apiTimeNowBtn.onclick = () => {
       this.apiTimeInput.value = formatNow();
@@ -380,13 +397,9 @@ class AppController {
 
   async init() {
     try {
-      this.endpoints = await invoke('get_endpoints');
-      this.apiEndpointSelect.innerHTML = '';
-      for (const ep of this.endpoints) {
-        this.apiEndpointSelect.add(new Option(ep.name, ep.key));
-      }
-    } catch {
-      this.endpoints = [];
+      this.setEndpoints(await invoke('get_endpoints'), 'gt_gw');
+    } catch (error) {
+      this.appendLog(escapeHtml(`读取局点配置失败：${error}`));
     }
 
     try {
@@ -396,6 +409,7 @@ class AppController {
       this.apiTimeInput.value = formatNow();
       this.onSignalSourceChanged();
     }
+    document.getElementById('endpointConfigBtn').disabled = false;
   }
 
   restoreSettings(s) {
@@ -436,20 +450,11 @@ class AppController {
     );
 
     if (this.endpoints.length) {
-      const matchIdx = this.endpoints.findIndex(
-        (ep) => ep.key === s.signal_api_endpoint_key || ep.key === 'gt_gw'
-      );
-      this.apiEndpointSelect.selectedIndex = Math.max(0, matchIdx);
-      this.applySelectedEndpoint();
+      this.setEndpoints(this.endpoints, s.signal_api_endpoint_key);
       const activeEp = this.endpoints[this.apiEndpointSelect.selectedIndex];
-      if (
-        s.signal_api_user &&
-        (!activeEp?.username || activeEp.key === s.signal_api_endpoint_key)
-      ) {
+      if (s.signal_api_user && activeEp.key === s.signal_api_endpoint_key) {
         this.apiUserInput.value = s.signal_api_user;
       }
-    } else if (s.signal_api_user) {
-      this.apiUserInput.value = s.signal_api_user;
     }
     this.apiTimeInput.value = s.signal_api_time || formatNow();
     this.apiRangeInput.value = String(s.signal_api_range_minutes || 30);
@@ -494,12 +499,19 @@ class AppController {
     };
   }
 
+  setEndpoints(items, selectedKey) {
+    this.endpoints = items;
+    this.apiEndpointSelect.replaceChildren(...items.map(ep => new Option(ep.name, ep.key)));
+    const selected = items.find(ep => ep.key === selectedKey) || items.find(ep => ep.key === 'gt_gw') || items[0];
+    this.apiEndpointSelect.value = selected?.key || '';
+    this.applySelectedEndpoint();
+  }
+
   applySelectedEndpoint() {
     const ep = this.endpoints[this.apiEndpointSelect.selectedIndex];
-    if (!ep) return;
-    this.apiEndpointSelect.title = ep.url;
-    this.apiUserInput.value = ep.username || '';
-    this.apiPasswordInput.value = ep.password || '';
+    this.apiEndpointSelect.title = ep?.url || '';
+    this.apiUserInput.value = ep?.username || '';
+    this.apiPasswordInput.value = ep?.password || '';
   }
 
   parseLogPaths() {

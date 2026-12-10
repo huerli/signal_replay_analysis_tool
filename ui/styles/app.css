@@ -1369,3 +1369,33 @@ dialog.tbu-dialog {
   --tbu-accent: var(--teal-dark);
   --tbu-accent-hover: var(--teal-hover);
 }
+
+.endpoint-actions, .endpoint-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.endpoint-actions select { min-width: 0; }
+.endpoint-dialog {
+  width: 480px;
+  padding: 0;
+  margin: auto;
+  max-height: 92vh;
+  overflow-y: auto;
+}
+.endpoint-dialog::backdrop { background: rgba(15, 39, 68, 0.4); }
+.endpoint-header { justify-content: space-between; background: #f4f9fb; }
+.endpoint-fields {
+  margin: 0;
+  padding: 14px 18px;
+  border: 0;
+  display: grid;
+  gap: 5px;
+  font-size: 13px;
+}
+.endpoint-fields label:not(:first-child) { margin-top: 5px; }
+.endpoint-fields hr { width: 100%; border: 0; border-top: 1px solid var(--border); }
+#endpointError { color: #a53628; overflow-wrap: anywhere; }
+#endpointError:empty { display: none; }
+#endpointDelete { margin-right: auto; color: #aa392a; }
+.endpoint-dialog footer { border-top: 1px solid var(--border); }

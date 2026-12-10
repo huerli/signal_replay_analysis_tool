@@ -148,7 +148,10 @@
               <div class="form-grid compact">
                 <div class="form-row">
                   <label for="apiEndpointSelect">局点</label>
-                  <select id="apiEndpointSelect" class="control-select"></select>
+                  <div class="endpoint-actions">
+                    <select id="apiEndpointSelect" class="control-select"></select>
+                    <button type="button" id="endpointConfigBtn" class="btn-secondary" disabled>局点配置</button>
+                  </div>
                 </div>
                 <div class="form-row">
                   <label for="apiTimeInput">开始时间</label>
@@ -440,6 +443,39 @@
       </div>
     </div>
   </div>
+
+  <dialog id="endpointDialog" class="modal-dialog endpoint-dialog" aria-labelledby="endpointTitle">
+    <form id="endpointForm">
+      <header class="modal-title endpoint-header">
+        <span id="endpointTitle">局点配置</span>
+        <button type="button" id="endpointClose" class="btn-secondary">关闭</button>
+      </header>
+      <fieldset class="endpoint-fields">
+        <label for="endpointSaved">已保存局点</label>
+        <div class="endpoint-actions">
+          <select id="endpointSaved" class="control-select"></select>
+          <button id="endpointNew" type="button" class="btn-secondary">新增局点</button>
+        </div>
+        <hr />
+        <label for="endpointKey">局点标识</label>
+        <input id="endpointKey" type="text" required />
+        <label for="endpointName">显示名称</label>
+        <input id="endpointName" type="text" required />
+        <label for="endpointUrl">API 地址</label>
+        <input id="endpointUrl" type="text" placeholder="http://主机:端口" required />
+        <label for="endpointUsername">用户名</label>
+        <input id="endpointUsername" type="text" autocomplete="off" />
+        <label for="endpointPassword">密码</label>
+        <input id="endpointPassword" type="password" autocomplete="new-password" />
+        <div id="endpointError" role="alert"></div>
+      </fieldset>
+      <footer class="modal-footer qr-modal-footer">
+        <button id="endpointDelete" type="button" class="btn-secondary">删除</button>
+        <button id="endpointCancel" type="button" class="btn-secondary">取消</button>
+        <button id="endpointSave" type="submit" class="primary-button">保存</button>
+      </footer>
+    </form>
+  </dialog>
 
   <!-- Modal Dialog (matching QMessageBox) -->
   <div id="modalBackdrop" class="modal-backdrop hidden">

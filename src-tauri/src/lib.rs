@@ -1,5 +1,6 @@
 //! Tauri v2 desktop backend: settings persistence, file pickers, background analysis,
 //! station lookup, CSV table loading, FullSignalStore, and ReplaySession commands.
+mod endpoints;
 mod full_signal;
 mod replay_store;
 mod updater;
@@ -97,15 +98,6 @@ impl Default for AppSettings {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct EndpointDto {
-    pub key: String,
-    pub name: String,
-    pub url: String,
-    pub username: String,
-    pub password: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
 pub struct StationLookupResult {
     pub stations: Vec<stations::Station>,
     pub notice: String,
@@ -191,21 +183,6 @@ fn save_settings(settings: AppSettings) -> Result<(), String> {
     }
     let bytes = serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?;
     std::fs::write(&path, bytes).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn get_endpoints() -> Vec<EndpointDto> {
-    history::load_endpoints(None)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|ep| EndpointDto {
-            key: ep.key,
-            name: ep.name,
-            url: ep.url,
-            username: ep.username,
-            password: ep.password,
-        })
-        .collect()
 }
 
 #[tauri::command]
@@ -980,7 +957,9 @@ pub fn run() {
             get_app_info,
             load_settings,
             save_settings,
-            get_endpoints,
+            endpoints::get_endpoints,
+            endpoints::save_endpoint,
+            endpoints::delete_endpoint,
             detect_log_format,
             match_config_stations,
             lookup_stations,

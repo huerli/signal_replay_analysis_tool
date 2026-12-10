@@ -63,7 +63,7 @@ cargo build --release --workspace
 | `src-tauri/` | Tauri v2 桌面后端（后台分析线程、状态快照存储、分页全量信号索引、系统文件对话框、配置持久化） |
 | `ui/` | 零构建依赖 ES Module 前端（1:1 复刻原 Qt CSS 样式 + WebGL2/Canvas 硬件加速地图渲染器） |
 | `assets/` | 应用图标资源 |
-| `config.example.ini` | 历史信号接口局点配置示例（复制为仓库根目录 `config.ini` 使用） |
+| `config.example.ini` | 历史信号接口初始局点示例，可复制为仓库根目录 `config.ini`。桌面端可在“信号回放接口 → 局点配置”中管理局点，首次修改后使用用户配置目录中的 `endpoints.json`（含接口凭据） |
 
 ## 测试
 
