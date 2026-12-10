@@ -3779,7 +3779,7 @@ dependencies = [
 
 [[package]]
 name = "signal-replay-core"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3798,7 +3798,7 @@ dependencies = [
 
 [[package]]
 name = "signal-route-analyzer"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3818,7 +3818,7 @@ dependencies = [
 
 [[package]]
 name = "signal-route-cli"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "serde_json",
  "signal-replay-core",
