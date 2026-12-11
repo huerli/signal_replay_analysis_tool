@@ -595,13 +595,19 @@ async fn start_analysis(
         let output_dir = PathBuf::from(req.output_dir.trim());
         std::fs::create_dir_all(&output_dir).map_err(|e| e.to_string())?;
 
-        let raw_mode = matches!(req.signal_source.as_str(), "whole_pack_hex" | "record");
-        let local_states = matches!(req.signal_source.as_str(), "yd" | "tdcs");
-
         let logs: Vec<PathBuf> = req.logs.iter().map(PathBuf::from).collect();
-        if local_states {
-            signal_replay_core::validate_state_log_source(&logs, &req.signal_source)
-                .map_err(|e| format!("{e:#}"))?;
+        let service_logs = matches!(req.signal_source.as_str(), "yd" | "tdcs");
+        let record_source = if service_logs {
+            signal_replay_core::service_record_source(&logs, &req.signal_source)
+                .map_err(|e| format!("{e:#}"))?
+        } else {
+            None
+        };
+        let source = if record_source.is_some() { "record" } else { req.signal_source.as_str() };
+        let raw_mode = matches!(source, "whole_pack_hex" | "record");
+        let local_states = matches!(source, "yd" | "tdcs");
+        if let Some(code) = &record_source {
+            emit_stage(&format!("已识别 Record 全量日志，正在按站码 {station}、源站 {code} 匹配报文码位…"));
         }
 
         let stage_text = if api_mode {
@@ -622,13 +628,13 @@ async fn start_analysis(
             switch_transition_timeout: req.switch_transition_timeout.max(1),
         };
 
-        let mut config_path = if raw_mode {
+        let mut config_path = if raw_mode && !service_logs {
             PathBuf::from(req.raw_signal_config.trim())
         } else {
             PathBuf::from(req.cache_path.trim())
         };
 
-        if local_states && !req.use_offline_code_map {
+        if service_logs && !req.use_offline_code_map {
             emit_stage("正在连接 PostgreSQL 读取码位表…");
             let pg_password = if req.pg_password.is_empty() {
                 std::env::var("SIGNAL_PG_PASSWORD").unwrap_or_default()
@@ -646,19 +652,33 @@ async fn start_analysis(
                 password: pg_password,
                 ..Default::default()
             };
-            let cache = code_map::load_pg(&pg_cfg, std::slice::from_ref(&station))
-                .map_err(|e| format!("数据库码位读取失败：{e:#}"))?;
-            let cache_out = output_dir.join("code_map_cache.json");
-            code_map::save_cache(&cache_out, &cache).map_err(|e| e.to_string())?;
-            config_path = cache_out;
+            if let Some(code) = &record_source {
+                let config = code_map::load_record_pg(&pg_cfg, &station, code)
+                    .map_err(|e| format!("数据库原始码位读取失败：{e:#}"))?;
+                config_path = output_dir.join("record_code_map.json");
+                let temp = tempfile::NamedTempFile::new_in(&output_dir).map_err(|e| e.to_string())?;
+                serde_json::to_writer_pretty(temp.as_file(), &config).map_err(|e| e.to_string())?;
+                temp.persist(&config_path).map_err(|e| e.to_string())?;
+            } else {
+                let cache = code_map::load_pg(&pg_cfg, std::slice::from_ref(&station))
+                    .map_err(|e| format!("数据库码位读取失败：{e:#}"))?;
+                let cache_out = output_dir.join("code_map_cache.json");
+                code_map::save_cache(&cache_out, &cache).map_err(|e| e.to_string())?;
+                config_path = cache_out;
+            }
+        } else if let Some(code) = &record_source {
+            let bytes = std::fs::read(&config_path).map_err(|e| format!("读取离线码位失败：{e}"))?;
+            let config = serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))
+                .map_err(|e| format!("离线码位 JSON 无效：{e}"))?;
+            code_map::validate_record_map(&config, &station, code).map_err(|e| e.to_string())?;
         }
 
         let mut options = AnalysisOptions {
             logs,
             config: config_path,
             output_dir: output_dir.clone(),
-            full_only: req.signal_source == "record" || (raw_mode && req.raw_signal_full_only),
-            source_format: req.signal_source.clone(),
+            full_only: source == "record" || (raw_mode && req.raw_signal_full_only),
+            source_format: source.to_owned(),
             map_devices,
             map_path: Some(map_file.clone()),
             station_code: station.clone(),

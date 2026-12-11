@@ -526,20 +526,34 @@ fn missing_log_source(expected: &str, found: &HashSet<&str>) -> String {
     format!("所选文件包含{}，未找到{expected}。{action}", hints.join("、"))
 }
 
-/// Check the original inputs before a database query or station filter removes context.
-pub fn validate_state_log_source(paths: &[PathBuf], expected: &str) -> Result<()> {
+/// Prefer the selected service format. For Record-only inputs, return the source
+/// station so the caller can look up its original bitmap decoding rules.
+pub fn service_record_source(paths: &[PathBuf], expected: &str) -> Result<Option<String>> {
     use std::io::{BufRead, BufReader};
     let mut found = HashSet::new();
+    let mut record_stations = std::collections::BTreeSet::new();
+    let mut inspect = |line: &str| {
+        let Some(source) = log_source(line) else { return false };
+        found.insert(source);
+        if expected == "yd" && source == "record" {
+            if let Some((_, tail)) = line.split_once("收到监测互联互通全量数据包:") {
+                if let Some((station, _)) = tail.split_once(',') {
+                    let station = station.trim();
+                    if !station.is_empty() && station.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                        record_stations.insert(station.to_owned());
+                    }
+                }
+            }
+        }
+        source == expected
+    };
     for path in paths {
         let file = fs::File::open(path).with_context(|| format!("无法打开日志 {}", path.display()))?;
         let mut reader = BufReader::new(file);
         let prefix = reader.fill_buf()?;
         if prefix.starts_with(&[0xff, 0xfe]) || prefix.starts_with(&[0xfe, 0xff]) {
-            for source in text(path)?.lines().filter_map(log_source) {
-                if source == expected {
-                    return Ok(());
-                }
-                found.insert(source);
+            if text(path)?.lines().any(&mut inspect) {
+                return Ok(None);
             }
         } else {
             let mut bytes = Vec::new();
@@ -548,15 +562,19 @@ pub fn validate_state_log_source(paths: &[PathBuf], expected: &str) -> Result<()
                     Ok(s) => std::borrow::Cow::Borrowed(s),
                     Err(_) => encoding_rs::GB18030.decode(&bytes).0,
                 };
-                if let Some(source) = log_source(&line) {
-                    if source == expected {
-                        return Ok(());
-                    }
-                    found.insert(source);
+                if inspect(&line) {
+                    return Ok(None);
                 }
                 bytes.clear();
             }
         }
+    }
+    if expected == "yd" && found.len() == 1 && found.contains("record") {
+        if record_stations.len() == 1 {
+            return Ok(record_stations.pop_first());
+        }
+        bail!("Record 回放需要一个明确的报文源站，检测到 {} 个：{}",
+            record_stations.len(), record_stations.into_iter().collect::<Vec<_>>().join("、"));
     }
     bail!("{}", missing_log_source(expected, &found))
 }

@@ -113,7 +113,7 @@
             </div>
 
             <!-- Conditional Checkboxes & Config Paths -->
-            <label id="stationFilterWrap" class="check-row hidden" title="筛选结果保存到输出目录的 .station_filtered_logs，不影响原始日志">
+            <label id="stationFilterWrap" class="check-row hidden" title="YD / TDCS 日志按站码预筛；Record 按报文源站匹配码位">
               <input id="stationFilterCheck" type="checkbox" checked />
               <span>分析前按 7 位站码预筛日志（推荐，更快）</span>
             </label>
@@ -124,7 +124,7 @@
             </label>
             <div id="cachePathWrap" class="path-row hidden">
               <div class="clearable-input">
-                <input id="cachePathInput" type="text" placeholder="code_map_cache.json" />
+                <input id="cachePathInput" type="text" placeholder="YD：code_map_cache.json；Record：record_code_map.json" />
                 <button class="clear-btn" data-clear="cachePathInput" title="清除">×</button>
               </div>
               <button class="tool-btn browse-btn" data-pick="json" data-target="cachePathInput" title="浏览">📄</button>

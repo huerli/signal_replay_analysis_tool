@@ -243,22 +243,7 @@ pub fn from_rows(signal_rows: &[MapRow], tdcs_rows: &[MapRow]) -> Result<CodeMap
     }
     Ok(result)
 }
-/// Read-only queries; passwords prefer explicit in-memory input, then environment.
-/// This matches the legacy client's unencrypted PostgreSQL connection behavior.
-pub fn load_pg(options: &PgOptions, stations: &[String]) -> Result<CodeMaps> {
-    if ![&options.schema, &options.signal_table, &options.tdcs_table]
-        .iter()
-        .all(|s| safe_identifier(s))
-    {
-        bail!("PostgreSQL schema/table名称不合法")
-    }
-    if stations.is_empty()
-        || stations
-            .iter()
-            .any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()))
-    {
-        bail!("数据库查询需要数字站码")
-    }
+fn connect(options: &PgOptions) -> Result<Client> {
     let password = if options.password.is_empty() {
         std::env::var("SIGNAL_PG_PASSWORD").unwrap_or_default()
     } else {
@@ -282,9 +267,70 @@ pub fn load_pg(options: &PgOptions, stations: &[String]) -> Result<CodeMaps> {
             "-c statement_timeout={}",
             options.timeout_seconds.saturating_mul(1000)
         ));
-    let mut client: Client = config
+    config
         .connect(NoTls)
-        .map_err(|_| anyhow::anyhow!("PostgreSQL连接失败，请检查地址、账户与密码"))?;
+        .map_err(|_| anyhow::anyhow!("PostgreSQL连接失败，请检查地址、账户与密码"))
+}
+
+/// Preserve the bit references and logic expressions needed by raw Record snapshots.
+pub fn load_record_pg(options: &PgOptions, station: &str, source: &str) -> Result<Value> {
+    if !safe_identifier(&options.schema) || !safe_identifier(&options.tdcs_table) {
+        bail!("PostgreSQL schema/table名称不合法");
+    }
+    let sql = format!(
+        "SELECT station_code::text, code_map_data::text FROM \"{}\".\"{}\" \
+         WHERE station_code::text LIKE $1 AND trim(source_sta_code::text) = $2 \
+         AND code_map_data IS NOT NULL",
+        options.schema, options.tdcs_table
+    );
+    let mut client = connect(options)?;
+    let mut tx = client.build_transaction().read_only(true).start()?;
+    let rows = tx.query(&sql, &[&format!("{station}%"), &source])?;
+    tx.commit()?;
+    let row = match rows.as_slice() {
+        [row] => row,
+        [] => bail!("没有找到站码 {station}、Record 源站 {source} 的原始码位配置"),
+        _ => bail!("站码 {station}、Record 源站 {source} 对应多份原始码位配置，无法唯一确定"),
+    };
+    let station_code: String = row.try_get(0)?;
+    let raw: String = row.try_get(1)?;
+    let config = serde_json::json!({
+        "stationCode": station_code, "sourceStaCode": source,
+        "codeMapData": serde_json::from_str::<Value>(&raw)?,
+    });
+    validate_record_map(&config, station, source)?;
+    Ok(config)
+}
+
+pub fn validate_record_map(config: &Value, station: &str, source: &str) -> Result<()> {
+    let table = decoded(&config["codeMapData"])?;
+    if !["lightList", "switchList", "railwayList"].iter().any(|key|
+        table[*key].as_array().is_some_and(|entries| !entries.is_empty())
+    ) {
+        bail!("Record 回放需要带报文位号的原始码位配置。请选择数据库读取，或选择此前保存的 record_code_map.json");
+    }
+    if !string(&config["stationCode"]).starts_with(station) || config["sourceStaCode"] != source {
+        bail!("离线码位与所选站码 {station} 或 Record 源站 {source} 不符");
+    }
+    Ok(())
+}
+/// Read-only queries; passwords prefer explicit in-memory input, then environment.
+/// This matches the legacy client's unencrypted PostgreSQL connection behavior.
+pub fn load_pg(options: &PgOptions, stations: &[String]) -> Result<CodeMaps> {
+    if ![&options.schema, &options.signal_table, &options.tdcs_table]
+        .iter()
+        .all(|s| safe_identifier(s))
+    {
+        bail!("PostgreSQL schema/table名称不合法")
+    }
+    if stations.is_empty()
+        || stations
+            .iter()
+            .any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        bail!("数据库查询需要数字站码")
+    }
+    let mut client = connect(options)?;
     let prefixes = stations
         .iter()
         .filter(|s| s.len() >= 7)
