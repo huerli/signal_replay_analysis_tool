@@ -202,7 +202,7 @@ impl ReplaySession {
         if session.snapshots.is_empty() {
             session.load_frame_state_maps_csv(&output_dir.join("frame_state_maps.csv"));
         }
-
+        session.bind_datong_wg_track();
         session.rebuild_change_timelines();
 
         let mut configured_tracks = Vec::new();
@@ -234,6 +234,41 @@ impl ReplaySession {
             configured_track_count,
         };
         Ok((session, meta))
+    }
+
+    // The DTZ main-yard bit table calls the D18–D32 circuit 14/32WG.
+    // Map revisions use 14/34WG or 14-34WG and can reuse the same code for a different circuit.
+    fn bind_datong_wg_track(&mut self) {
+        const YARD: &str = "161239201";
+        const SOURCE: &str = "14/32WG";
+        const IDENTITY: &str = "161239201|14/32WG";
+        let Some(map) = &self.map_data else { return };
+        let codes = |kind: &str, name: &str| {
+            self.codes_by_station_type_name.get(&(YARD.into(), kind.into(), name.into()))
+        };
+        if codes("轨道电路", SOURCE).is_some() {
+            return;
+        }
+        let adjacent = |name: &str| {
+            let [signal] = codes("信号机", name)?.as_slice() else { return None };
+            map.signal_adjacent_tracks.get(signal)
+        };
+        let (Some(left), Some(right)) = (adjacent("D18"), adjacent("D32")) else { return };
+        let mut matches = ["14/34WG", "14-34WG"].iter()
+            .filter_map(|name| codes("轨道电路", name))
+            .flatten()
+            .filter(|code| left.contains(code) && right.contains(code));
+        let Some(target) = matches.next() else { return };
+        if matches.next().is_some() {
+            return;
+        }
+        for snapshot in self.snapshots.values_mut() {
+            if !snapshot.rail.contains_key(target) {
+                if let Some(value) = snapshot.rail.remove(IDENTITY) {
+                    snapshot.rail.insert(target.clone(), value);
+                }
+            }
+        }
     }
 
     fn ingest_analyzed_frames(&mut self, frames: Vec<Value>) {
