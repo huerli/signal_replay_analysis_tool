@@ -154,16 +154,18 @@ pub struct DigitPoint {
     pub unit: i64,
 }
 pub fn load_digit(path: &Path) -> Result<Vec<DigitPoint>> {
+    // CSM exports can append numeric fields after the unit. AD is the first
+    // numeric field after the point name in both short and extended records.
     let re = Regex::new(
-        r"^\s*(\d+)\s*=(.+?),\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*,?\s*$",
+        r"^\s*(\d+)\s*=(.+?),\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)(?:\s*,\s*-?\d+)*\s*,?\s*$",
     )?;
     let mut points = vec![];
     let mut ads = HashSet::new();
-    for line in text(path)?.lines() {
+    for (line_no, line) in text(path)?.lines().enumerate() {
         if let Some(c) = re.captures(line) {
             let ad = c[3].parse()?;
             if !ads.insert(ad) {
-                bail!("Digit AD重复: {ad}")
+                bail!("Digit AD重复: {ad}（第 {} 行，{}）", line_no + 1, c[2].trim())
             }
             points.push(DigitPoint {
                 index: c[1].parse()?,
