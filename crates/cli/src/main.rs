@@ -215,6 +215,25 @@ fn run(args: &[String]) -> Result<(), String> {
     if let Some(mc) = values.get("--mapcode-dir") {
         std::env::set_var("SIGNAL_MAPCODE_DIR", mc);
     }
+    let endpoint = if !get("--endpoint").is_empty() {
+        let cfg = get("--config-file");
+        let endpoints = signal_replay_core::history::load_endpoints(if cfg.is_empty() {
+            None
+        } else {
+            Some(Path::new(&cfg))
+        })
+        .map_err(|e| e.to_string())?;
+        let mut ep = endpoints
+            .into_iter()
+            .find(|e| e.name == get("--endpoint") || e.key == get("--endpoint"))
+            .ok_or_else(|| "找不到指定局点".to_owned())?;
+        if let Ok(pw) = std::env::var("SIGNAL_API_PASSWORD") {
+            ep.password = pw;
+        }
+        Some(ep)
+    } else {
+        None
+    };
     let map = if !get("--map").is_empty() {
         Some(
             signal_replay_core::resolve_map_path(Path::new(&get("--map")), &station)
@@ -222,8 +241,12 @@ fn run(args: &[String]) -> Result<(), String> {
         )
     } else if !get("--map-dir").is_empty() {
         Some(
-            signal_replay_core::resolve_map_path(Path::new(&get("--map-dir")), &station)
-                .map_err(|e| e.to_string())?,
+            signal_replay_core::resolve_endpoint_map(
+                Path::new(&get("--map-dir")),
+                endpoint.as_ref().map_or("", |ep| ep.map_folder()),
+                &station,
+            )
+            .map_err(|e| format!("{e:#}"))?,
         )
     } else {
         None
@@ -268,21 +291,7 @@ fn run(args: &[String]) -> Result<(), String> {
         tuning,
     };
 
-    let result = if !get("--endpoint").is_empty() {
-        let cfg = get("--config-file");
-        let endpoints = signal_replay_core::history::load_endpoints(if cfg.is_empty() {
-            None
-        } else {
-            Some(Path::new(&cfg))
-        })
-        .map_err(|e| e.to_string())?;
-        let mut ep = endpoints
-            .into_iter()
-            .find(|e| e.name == get("--endpoint") || e.key == get("--endpoint"))
-            .ok_or_else(|| "找不到指定局点".to_owned())?;
-        if let Ok(pw) = std::env::var("SIGNAL_API_PASSWORD") {
-            ep.password = pw;
-        }
+    let result = if let Some(ep) = endpoint {
         let start = signal_replay_core::history::parse_local_time(&get("--start"))
             .map_err(|e| e.to_string())?;
         let end = signal_replay_core::history::parse_local_time(&get("--end"))

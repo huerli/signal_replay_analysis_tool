@@ -20,9 +20,19 @@ pub struct Endpoint {
     pub key: String,
     pub name: String,
     pub url: String,
+    pub map_subdir: Option<String>,
     pub username: String,
     pub password: String,
 }
+impl Endpoint {
+    pub fn map_folder(&self) -> &str {
+        self.map_subdir.as_deref().unwrap_or(match self.key.as_str() {
+            "gt_gw" | "gt_gdc" => "gz",
+            _ => "",
+        })
+    }
+}
+
 impl std::fmt::Debug for Endpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Endpoint")
@@ -109,6 +119,7 @@ pub fn parse_endpoints(text: &str) -> Result<Vec<Endpoint>> {
                 .unwrap_or(key.clone()),
             key,
             url,
+            map_subdir: s.get("map_subdir").cloned(),
             username: get("api_user"),
             password: get("api_password"),
         });

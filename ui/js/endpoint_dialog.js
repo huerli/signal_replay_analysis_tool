@@ -5,8 +5,8 @@ export function bindEndpointDialog({ invoke, getEndpoints, getSelectedKey, apply
   const saved = byId('endpointSaved');
   const remove = byId('endpointDelete');
   const error = byId('endpointError');
-  const fields = Object.fromEntries(['key', 'name', 'url', 'username', 'password'].map(key =>
-    [key, byId('endpoint' + key[0].toUpperCase() + key.slice(1))]
+  const fields = Object.fromEntries(['key', 'name', 'url', 'username', 'password', 'map_subdir'].map(key =>
+    [key, byId('endpoint' + key.split('_').map(part => part[0].toUpperCase() + part.slice(1)).join(''))]
   ));
   let originalKey = null;
   let confirmingDelete = false;

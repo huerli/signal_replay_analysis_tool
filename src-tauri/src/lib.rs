@@ -114,6 +114,8 @@ pub struct AnalysisRequest {
     pub signal_source: String,
     pub logs: Vec<String>,
     pub map_dir: String,
+    #[serde(default)]
+    pub map_subdir: String,
     pub station_code: String,
     pub output_dir: String,
     pub filter_station_logs: bool,
@@ -586,12 +588,13 @@ async fn start_analysis(
         if !map_dir.exists() {
             return Err("请选择有效的地图文件夹".into());
         }
-        let map_file = signal_replay_core::resolve_map_path(map_dir, &station)
-            .map_err(|e| e.to_string())?;
+        let api_mode = req.signal_source == "signal_api";
+        let folder = if api_mode { req.map_subdir.as_str() } else { "" };
+        let map_file = signal_replay_core::resolve_endpoint_map(map_dir, folder, &station)
+            .map_err(|e| format!("{e:#}"))?;
         let output_dir = PathBuf::from(req.output_dir.trim());
         std::fs::create_dir_all(&output_dir).map_err(|e| e.to_string())?;
 
-        let api_mode = req.signal_source == "signal_api";
         let raw_mode = matches!(req.signal_source.as_str(), "whole_pack_hex" | "record");
         let local_states = matches!(req.signal_source.as_str(), "yd" | "tdcs");
 
@@ -666,6 +669,7 @@ async fn start_analysis(
             let end_ts = center_ts + half_secs;
             let ep = history::Endpoint {
                 key: "active".into(),
+                map_subdir: Some(req.map_subdir.clone()),
                 name: req.signal_api_name.clone(),
                 url: req.signal_api_url.trim_end_matches('/').to_owned(),
                 username: req.signal_api_user.clone(),

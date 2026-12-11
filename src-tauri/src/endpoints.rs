@@ -14,13 +14,19 @@ fn config_path() -> Result<PathBuf> {
 }
 
 fn load(path: &Path) -> Result<Vec<Endpoint>> {
-    match File::open(path) {
+    let mut entries: Vec<Endpoint> = match File::open(path) {
         Ok(file) => serde_json::from_reader(file).context("局点配置内容无效"),
         Err(error) if error.kind() == ErrorKind::NotFound => {
             load_endpoints(None).context("读取 config.ini 局点失败")
         }
         Err(error) => Err(error).context("读取局点配置失败"),
+    }?;
+    for entry in &mut entries {
+        if entry.map_subdir.is_none() {
+            entry.map_subdir = Some(entry.map_folder().to_owned());
+        }
     }
+    Ok(entries)
 }
 
 fn update(change: impl FnOnce(&mut Vec<Endpoint>) -> Result<()>) -> Result<Vec<Endpoint>> {
@@ -61,6 +67,10 @@ pub fn save_endpoint(
         endpoint.name = endpoint.name.trim().to_owned();
         endpoint.url = endpoint.url.trim().trim_end_matches('/').to_owned();
         endpoint.username = endpoint.username.trim().to_owned();
+        if let Some(folder) = &mut endpoint.map_subdir {
+            *folder = folder.trim().to_owned();
+            signal_replay_core::validate_map_subdir(folder)?;
+        }
         if endpoint.key.is_empty() || endpoint.name.is_empty() {
             bail!("请填写局点标识和显示名称")
         }

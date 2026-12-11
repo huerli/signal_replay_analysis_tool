@@ -1,12 +1,5 @@
 # signal_replay_analysis_tool —— 铁路信号进路分析器（Rust + Tauri v2）
 
-本分支为 `signal_replay_analysis_tool` 的完整 **Rust + Tauri v2** 重写版本：
-
-- **100% Rust 核心引擎（`crates/core`）**：完整实现 CL01 互通完整报文（`whole_pack_hex`）、Record 全量快照、YD 服务日志（`replayYDSignal`）、TDCS 日志（`update cache`）、历史信号回放接口、PostgreSQL / 离线码位缓存、站场拓扑与进路生命周期求解、Digit INI / CONDLL 核验与 `code<7位站码>.json` 导出（支持无信号日志仅生成映射码位）、设备超时审计、异常检测与全量信号时间矩阵导出。
-- **1:1 复刻原 PySide6 界面（`ui/` + `src-tauri/`）**：严格保持顶部栏、430px 可折叠配置侧栏、4 项指标卡片、12 个结果页签、表格排序/分页/详情 HTML 面板、要素反查、全量信号前六列固定 + 多条件筛选、全屏展示（Esc 退出）与所有交互细节。
-- **WebGL2 + 视口裁切 2D 硬件加速站场平面图**：静态轨道/股道/道岔切割几何一次性上传至 GPU VBO，拖动与缩放仅更新 4 个着色器 Uniform，配合视口裁切的信号机灯头（含双色/闪光动画）、道岔状态与缩放分级标签，大图缩放拖动丝滑不卡顿。
-- **独立命令行工具（`crates/cli`）**：不依赖 Python，支持离线分析、历史接口拉取及无日志 Digit INI 映射导出。
-
 ## 快速开始
 
 ### 启动桌面程序
@@ -20,6 +13,8 @@ Windows：
 ```cmd
 start.cmd
 ```
+
+使用信号回放接口时，“地图文件夹”可选择地图根目录。在“局点配置 → 地图子目录”填写文件夹名，例如广铁机务使用 `gz`。选择该局点后，程序在 `<地图根目录>/gz` 中查找站图。留空时使用主界面所选目录。
 
 ### 构建 Release 二进制
 
@@ -53,6 +48,15 @@ cargo build --release --workspace
   --station-code 1626456 \
   --output-dir signal_route_output
 ```
+
+## 项目介绍
+
+本分支为 `signal_replay_analysis_tool` 的完整 **Rust + Tauri v2** 重写版本：
+
+- **100% Rust 核心引擎（`crates/core`）**：完整实现 CL01 互通完整报文（`whole_pack_hex`）、Record 全量快照、YD 服务日志（`replayYDSignal`）、TDCS 日志（`update cache`）、历史信号回放接口、PostgreSQL / 离线码位缓存、站场拓扑与进路生命周期求解、Digit INI / CONDLL 核验与 `code<7位站码>.json` 导出（支持无信号日志仅生成映射码位）、设备超时审计、异常检测与全量信号时间矩阵导出。
+- **1:1 复刻原 PySide6 界面（`ui/` + `src-tauri/`）**：严格保持顶部栏、430px 可折叠配置侧栏、4 项指标卡片、12 个结果页签、表格排序/分页/详情 HTML 面板、要素反查、全量信号前六列固定 + 多条件筛选、全屏展示（Esc 退出）与所有交互细节。
+- **WebGL2 + 视口裁切 2D 硬件加速站场平面图**：静态轨道/股道/道岔切割几何一次性上传至 GPU VBO，拖动与缩放仅更新 4 个着色器 Uniform，配合视口裁切的信号机灯头（含双色/闪光动画）、道岔状态与缩放分级标签，大图缩放拖动丝滑不卡顿。
+- **独立命令行工具（`crates/cli`）**：不依赖 Python，支持离线分析、历史接口拉取及无日志 Digit INI 映射导出。
 
 ## 目录结构
 

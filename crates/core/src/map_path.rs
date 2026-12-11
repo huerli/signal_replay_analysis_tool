@@ -2,6 +2,30 @@
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 
+pub fn validate_map_subdir(folder: &str) -> Result<()> {
+    if matches!(folder, "." | "..") || folder.contains(['/', '\\', ':']) {
+        bail!("地图子目录只能填写单个文件夹名称，例如 gz");
+    }
+    Ok(())
+}
+
+pub fn resolve_endpoint_map(root: &Path, folder: &str, station: &str) -> Result<PathBuf> {
+    validate_map_subdir(folder)?;
+    if folder.is_empty() || root.is_file() {
+        return resolve_map_path(root, station);
+    }
+    let dir = if root.file_name() == Some(folder.as_ref()) {
+        root.to_owned()
+    } else {
+        root.join(folder)
+    };
+    if !dir.is_dir() {
+        bail!("局点地图子目录不存在: {}", dir.display());
+    }
+    resolve_map_path(&dir, station)
+        .with_context(|| format!("在局点地图目录 {} 查找站码 {station} 失败", dir.display()))
+}
+
 /// Resolve a map directory, or preserve an explicitly supplied map file.
 /// Nine-digit yard codes select the map for their seven-digit station prefix.
 pub fn resolve_map_path(root: &Path, station: &str) -> Result<PathBuf> {

@@ -758,6 +758,7 @@ class AppController {
       signal_source: source,
       logs,
       map_dir: mapDir,
+      map_subdir: ep?.map_subdir || '',
       station_code: station,
       output_dir: outputDir,
       filter_station_logs: this.stationFilterCheck.checked && (source === 'yd' || source === 'tdcs'),
