@@ -13,7 +13,6 @@ const SWITCH_INDICATOR_MIN_SCALE = 0.3;
 const SWITCH_INDICATOR_FULL_SIZE_ZOOM = 1200.0;
 const MOUSE_WHEEL_ZOOM_STEP = 1.18;
 const PLAYBACK_INTERVAL_MS = 800;
-const SEEK_INTERVAL_MS = 100;
 const MAP_RENDER_INTERVAL_MS = 1000 / 30;
 const FLASHING_ASPECTS = new Set([7, 8, 9, 10, 11]);
 
@@ -334,8 +333,7 @@ export class StationMapController {
     this.stationMode = false;
     this.currentStationFrame = null;
     this.stationIndex = 0;
-    this.seekTimer = null;
-    this.requestedStationIndex = null;
+    this.stationSeek = null;
 
     this.currentRouteRow = null;
     this.currentRouteFrame = null;
@@ -501,12 +499,6 @@ export class StationMapController {
 
     // Timeline slider
     this.sliderEl.addEventListener('input', () => this.queueStationSeek());
-    this.sliderEl.addEventListener('change', () => {
-      if (this.seekTimer === null) return;
-      clearTimeout(this.seekTimer);
-      this.seekTimer = null;
-      this.seekStationFrame(this.requestedStationIndex);
-    });
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) this.pauseMap();
       else if (this.visible) this.scheduleRender();
@@ -799,7 +791,7 @@ export class StationMapController {
     this.detailViewEl.textContent = frame.detail_text;
     if (prevDetailTop) this.detailViewEl.scrollTop = prevDetailTop;
     if (prevDetailLeft) this.detailViewEl.scrollLeft = prevDetailLeft;
-    this.updateSliderLabels(frame.index);
+    if (!this.stationSeek) this.updateSliderLabels(frame.index);
 
     this.beforeBtn.disabled = frame.index <= 0;
     this.fullBtn.disabled = false;
@@ -836,8 +828,7 @@ export class StationMapController {
     this.frameVersion++;
     this.pendingFrame?.resolve(false);
     this.pendingFrame = null;
-    clearTimeout(this.seekTimer);
-    this.seekTimer = null;
+    this.stationSeek = null;
   }
 
   // One Rust request at a time. While it runs, retain only the newest destination.
@@ -870,20 +861,31 @@ export class StationMapController {
     }
   }
 
-  queueStationSeek() {
+  async queueStationSeek() {
     const index = Number(this.sliderEl.value);
-    if (this.playback) {
-      this.stopRoutePlayback();
-      this.stopStationPlayback();
-    }
-    this.requestedStationIndex = index;
     this.updateSliderLabels(index);
-    if (this.seekTimer !== null) return;
-    this.cancelFrameRequest();
-    this.seekTimer = setTimeout(() => {
-      this.seekTimer = null;
-      this.seekStationFrame(this.requestedStationIndex);
-    }, SEEK_INTERVAL_MS);
+    if (this.stationSeek) {
+      this.stationSeek.index = index;
+      return;
+    }
+
+    this.stopRoutePlayback();
+    this.stopStationPlayback();
+    const entering = this.prepareStationReplay();
+    let fit = entering || !this.currentStationFrame;
+    const seek = { index };
+    this.stationSeek = seek;
+
+    // Paint each completed preview, then jump directly to the newest slider position.
+    while (this.stationSeek === seek) {
+      const target = seek.index;
+      if (await this.loadStationFrame(target, fit)) fit = false;
+      if (this.stationSeek !== seek) return;
+      if (target === seek.index) {
+        this.stationSeek = null;
+        return;
+      }
+    }
   }
 
   loadStationFrame(index, fit = false) {
@@ -902,13 +904,6 @@ export class StationMapController {
     this.fitRouteBtn.disabled = true;
     this.locationNoticeEl.classList.add('hidden');
     return entering;
-  }
-
-  seekStationFrame(index) {
-    this.stopRoutePlayback();
-    this.stopStationPlayback();
-    const entering = this.prepareStationReplay();
-    return this.loadStationFrame(index, entering || !this.currentStationFrame);
   }
 
   toggleStationPlayback() {
