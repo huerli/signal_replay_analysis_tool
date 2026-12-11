@@ -273,46 +273,66 @@ fn connect(options: &PgOptions) -> Result<Client> {
 }
 
 /// Preserve the bit references and logic expressions needed by raw Record snapshots.
-pub fn load_record_pg(options: &PgOptions, station: &str, source: &str) -> Result<Value> {
+pub fn load_record_pg(options: &PgOptions, station: &str, sources: &[String], previous: Option<&Value>) -> Result<Value> {
     if !safe_identifier(&options.schema) || !safe_identifier(&options.tdcs_table) {
         bail!("PostgreSQL schema/table名称不合法");
     }
     let sql = format!(
-        "SELECT station_code::text, code_map_data::text FROM \"{}\".\"{}\" \
-         WHERE station_code::text LIKE $1 AND trim(source_sta_code::text) = $2 \
+        "SELECT station_code::text, code_map_data::text, trim(source_sta_code::text) FROM \"{}\".\"{}\" \
+         WHERE station_code::text LIKE $1 AND trim(source_sta_code::text) = ANY($2) \
          AND code_map_data IS NOT NULL",
         options.schema, options.tdcs_table
     );
     let mut client = connect(options)?;
     let mut tx = client.build_transaction().read_only(true).start()?;
-    let rows = tx.query(&sql, &[&format!("{station}%"), &source])?;
+    let rows = tx.query(&sql, &[&format!("{station}%"), &sources])?;
     tx.commit()?;
     let row = match rows.as_slice() {
         [row] => row,
-        [] => bail!("没有找到站码 {station}、Record 源站 {source} 的原始码位配置"),
-        _ => bail!("站码 {station}、Record 源站 {source} 对应多份原始码位配置，无法唯一确定"),
+        [] => bail!("站码 {station} 的原始码位与日志中的 {} 个报文源站均不匹配", sources.len()),
+        _ => {
+            // Reuse the last successful yard/source choice only if it still identifies
+            // exactly one current database row. Always read fresh rules from that row.
+            let mut matches = rows.iter().filter(|row| {
+                let yard: &str = row.get(0);
+                let source: &str = row.get(2);
+                previous.is_some_and(|cfg| cfg["stationCode"] == yard && cfg["sourceStaCode"] == source)
+            });
+            match (matches.next(), matches.next()) {
+                (Some(row), None) => row,
+                _ => {
+                    let choices = rows.iter().map(|row| format!("{}/{}", row.get::<_, &str>(0), row.get::<_, &str>(2))).collect::<Vec<_>>();
+                    bail!("站码 {station} 有多个匹配码位：{}。请选择目标场的离线 Record 码位文件，或选择仅含目标源站的日志", choices.join("、"));
+                }
+            }
+        }
     };
     let station_code: String = row.try_get(0)?;
     let raw: String = row.try_get(1)?;
+    let source: String = row.try_get(2)?;
     let config = serde_json::json!({
         "stationCode": station_code, "sourceStaCode": source,
         "codeMapData": serde_json::from_str::<Value>(&raw)?,
     });
-    validate_record_map(&config, station, source)?;
+    validate_record_map(&config, station, sources)?;
     Ok(config)
 }
 
-pub fn validate_record_map(config: &Value, station: &str, source: &str) -> Result<()> {
+pub fn validate_record_map(config: &Value, station: &str, sources: &[String]) -> Result<String> {
     let table = decoded(&config["codeMapData"])?;
     if !["lightList", "switchList", "railwayList"].iter().any(|key|
         table[*key].as_array().is_some_and(|entries| !entries.is_empty())
     ) {
         bail!("Record 回放需要带报文位号的原始码位配置。请选择数据库读取，或选择此前保存的 record_code_map.json");
     }
-    if !string(&config["stationCode"]).starts_with(station) || config["sourceStaCode"] != source {
-        bail!("离线码位与所选站码 {station} 或 Record 源站 {source} 不符");
+    if !string(&config["stationCode"]).starts_with(station) {
+        bail!("Record 码位与所选站码 {station} 不符");
     }
-    Ok(())
+    let source = config["sourceStaCode"].as_str().context("Record 码位缺少报文源站")?;
+    if !sources.iter().any(|s| s == source) {
+        bail!("日志中没有站码 {station} 对应的 Record 源站 {source}");
+    }
+    Ok(source.to_owned())
 }
 /// Read-only queries; passwords prefer explicit in-memory input, then environment.
 /// This matches the legacy client's unencrypted PostgreSQL connection behavior.

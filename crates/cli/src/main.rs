@@ -284,6 +284,7 @@ fn run(args: &[String]) -> Result<(), String> {
         } else {
             get("--signal-source")
         },
+        record_source_filter: None,
         map_devices,
         map_path: map,
         station_code: station.clone(),

@@ -597,17 +597,17 @@ async fn start_analysis(
 
         let logs: Vec<PathBuf> = req.logs.iter().map(PathBuf::from).collect();
         let service_logs = matches!(req.signal_source.as_str(), "yd" | "tdcs");
-        let record_source = if service_logs {
-            signal_replay_core::service_record_source(&logs, &req.signal_source)
+        let record_sources = if service_logs {
+            signal_replay_core::service_record_sources(&logs, &req.signal_source)
                 .map_err(|e| format!("{e:#}"))?
         } else {
             None
         };
-        let source = if record_source.is_some() { "record" } else { req.signal_source.as_str() };
+        let source = if record_sources.is_some() { "record" } else { req.signal_source.as_str() };
         let raw_mode = matches!(source, "whole_pack_hex" | "record");
         let local_states = matches!(source, "yd" | "tdcs");
-        if let Some(code) = &record_source {
-            emit_stage(&format!("已识别 Record 全量日志，正在按站码 {station}、源站 {code} 匹配报文码位…"));
+        if let Some(codes) = &record_sources {
+            emit_stage(&format!("日志包含 {} 个 Record 源站，正在匹配站码 {station} 的码位…", codes.len()));
         }
 
         let stage_text = if api_mode {
@@ -634,6 +634,7 @@ async fn start_analysis(
             PathBuf::from(req.cache_path.trim())
         };
 
+        let mut record_source_filter = None;
         if service_logs && !req.use_offline_code_map {
             emit_stage("正在连接 PostgreSQL 读取码位表…");
             let pg_password = if req.pg_password.is_empty() {
@@ -652,10 +653,13 @@ async fn start_analysis(
                 password: pg_password,
                 ..Default::default()
             };
-            if let Some(code) = &record_source {
-                let config = code_map::load_record_pg(&pg_cfg, &station, code)
-                    .map_err(|e| format!("数据库原始码位读取失败：{e:#}"))?;
+            if let Some(codes) = &record_sources {
                 config_path = output_dir.join("record_code_map.json");
+                let previous: Option<Value> = std::fs::File::open(&config_path).ok()
+                    .and_then(|file| serde_json::from_reader(file).ok());
+                let config = code_map::load_record_pg(&pg_cfg, &station, codes, previous.as_ref())
+                    .map_err(|e| format!("数据库原始码位读取失败：{e:#}"))?;
+                record_source_filter = config["sourceStaCode"].as_str().map(str::to_owned);
                 let temp = tempfile::NamedTempFile::new_in(&output_dir).map_err(|e| e.to_string())?;
                 serde_json::to_writer_pretty(temp.as_file(), &config).map_err(|e| e.to_string())?;
                 temp.persist(&config_path).map_err(|e| e.to_string())?;
@@ -666,14 +670,18 @@ async fn start_analysis(
                 code_map::save_cache(&cache_out, &cache).map_err(|e| e.to_string())?;
                 config_path = cache_out;
             }
-        } else if let Some(code) = &record_source {
+        } else if let Some(codes) = &record_sources {
             let bytes = std::fs::read(&config_path).map_err(|e| format!("读取离线码位失败：{e}"))?;
             let config = serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))
                 .map_err(|e| format!("离线码位 JSON 无效：{e}"))?;
-            code_map::validate_record_map(&config, &station, code).map_err(|e| e.to_string())?;
+            record_source_filter = Some(code_map::validate_record_map(&config, &station, codes).map_err(|e| e.to_string())?);
         }
 
+        if let Some(code) = &record_source_filter {
+            emit_stage(&format!("已匹配站码 {station}，只回放源站 {code} 的 Record 报文…"));
+        }
         let mut options = AnalysisOptions {
+            record_source_filter,
             logs,
             config: config_path,
             output_dir: output_dir.clone(),

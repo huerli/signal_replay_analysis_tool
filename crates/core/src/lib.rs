@@ -208,6 +208,7 @@ pub struct AnalysisOptions {
     pub output_dir: PathBuf,
     pub full_only: bool,
     pub source_format: String,
+    pub record_source_filter: Option<String>,
     pub map_devices: Vec<Value>,
     pub map_path: Option<PathBuf>,
     pub station_code: String,
@@ -526,9 +527,15 @@ fn missing_log_source(expected: &str, found: &HashSet<&str>) -> String {
     format!("所选文件包含{}，未找到{expected}。{action}", hints.join("、"))
 }
 
-/// Prefer the selected service format. For Record-only inputs, return the source
-/// station so the caller can look up its original bitmap decoding rules.
-pub fn service_record_source(paths: &[PathBuf], expected: &str) -> Result<Option<String>> {
+fn record_station(line: &str) -> Option<&str> {
+    let (_, tail) = line.split_once("收到监测互联互通全量数据包:")?;
+    let (station, _) = tail.split_once(',')?;
+    let station = station.trim();
+    (!station.is_empty() && station.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(station)
+}
+
+/// Return Record source codes for matching against the selected station's bitmaps.
+pub fn service_record_sources(paths: &[PathBuf], expected: &str) -> Result<Option<Vec<String>>> {
     use std::io::{BufRead, BufReader};
     let mut found = HashSet::new();
     let mut record_stations = std::collections::BTreeSet::new();
@@ -536,12 +543,9 @@ pub fn service_record_source(paths: &[PathBuf], expected: &str) -> Result<Option
         let Some(source) = log_source(line) else { return false };
         found.insert(source);
         if expected == "yd" && source == "record" {
-            if let Some((_, tail)) = line.split_once("收到监测互联互通全量数据包:") {
-                if let Some((station, _)) = tail.split_once(',') {
-                    let station = station.trim();
-                    if !station.is_empty() && station.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                        record_stations.insert(station.to_owned());
-                    }
+            if let Some(station) = record_station(line) {
+                if !record_stations.contains(station) {
+                    record_stations.insert(station.to_owned());
                 }
             }
         }
@@ -570,11 +574,10 @@ pub fn service_record_source(paths: &[PathBuf], expected: &str) -> Result<Option
         }
     }
     if expected == "yd" && found.len() == 1 && found.contains("record") {
-        if record_stations.len() == 1 {
-            return Ok(record_stations.pop_first());
+        if record_stations.is_empty() {
+            bail!("未从 Record 日志识别到有效的报文源站");
         }
-        bail!("Record 回放需要一个明确的报文源站，检测到 {} 个：{}",
-            record_stations.len(), record_stations.into_iter().collect::<Vec<_>>().join("、"));
+        return Ok(Some(record_stations.into_iter().collect()));
     }
     bail!("{}", missing_log_source(expected, &found))
 }
@@ -668,6 +671,15 @@ pub fn analyze(options: &AnalysisOptions) -> Result<AnalysisResult> {
                 || options.source_format == "whole_pack_hex" && !whole
             {
                 continue;
+            }
+            if record {
+                if let (Some(expected), Some(actual)) =
+                    (options.record_source_filter.as_deref(), record_station(line))
+                {
+                    if actual != expected {
+                        continue;
+                    }
+                }
             }
             let raw_text = line
                 .split_once(if record { "hex:" } else { "whole_pack_hex:" })
