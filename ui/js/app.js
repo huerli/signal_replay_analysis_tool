@@ -87,6 +87,8 @@ class AppController {
     this.cachePathInput = $('cachePathInput');
     this.rawFullOnlyWrap = $('rawFullOnlyWrap');
     this.rawFullOnlyCheck = $('rawFullOnlyCheck');
+    this.recordSourceWrap = $('recordSourceWrap');
+    this.recordSourceInput = $('recordSourceInput');
     this.rawConfigPathWrap = $('rawConfigPathWrap');
     this.rawConfigPathInput = $('rawConfigPathInput');
 
@@ -422,6 +424,7 @@ class AppController {
     this.offlineCheck.checked = !!s.use_offline_code_map;
     this.cachePathInput.value = s.cache_path || '';
     this.rawConfigPathInput.value = s.raw_signal_config || '';
+    this.recordSourceInput.value = s.record_source || '';
     this.rawFullOnlyCheck.checked = !!s.raw_signal_full_only;
 
     let src = s.signal_source || 'signal_api';
@@ -482,6 +485,7 @@ class AppController {
       cache_path: this.cachePathInput.value.trim(),
       raw_signal_full_only: this.rawFullOnlyCheck.checked,
       raw_signal_config: this.rawConfigPathInput.value.trim(),
+      record_source: this.recordSourceInput.value.trim(),
       signal_api_endpoint_key: this.apiEndpointSelect.value || '',
       signal_api_time: this.apiTimeInput.value.trim(),
       signal_api_range_minutes: Number(this.apiRangeInput.value) || 30,
@@ -592,6 +596,7 @@ class AppController {
       }[source] || '选择 TDCS、whole_pack_hex 或 Record 日志；自动识别格式';
 
     this.rawConfigPathWrap.classList.toggle('hidden', !raw);
+    this.recordSourceWrap.classList.toggle('hidden', source !== 'record');
     this.rawFullOnlyWrap.classList.toggle('hidden', source !== 'whole_pack_hex');
     this.stationFilterWrap.classList.toggle('hidden', !localStates);
     this.offlineCheckWrap.classList.toggle('hidden', !localStates);
@@ -739,9 +744,6 @@ class AppController {
     if (rawMode && !rawConfig) {
       throw new Error('请选择有效的原始信号配置 JSON 或 Digit INI');
     }
-    if (digitMapping && logs.length > 1) {
-      throw new Error('Digit INI 模式一次只能选择一份日志');
-    }
 
     const station = this.stationCodeInput.value.trim();
     if (!/^\d{7}$/.test(station)) {
@@ -773,6 +775,7 @@ class AppController {
       use_offline_code_map: offline,
       cache_path: cachePath,
       raw_signal_config: rawConfig,
+      record_source: source === 'record' ? this.recordSourceInput.value.trim() : '',
       raw_signal_full_only:
         source === 'record' || (rawMode && this.rawFullOnlyCheck.checked),
       signal_api_url: ep?.url || '',

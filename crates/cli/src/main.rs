@@ -23,6 +23,7 @@ const HELP: &str = r#"铁路信号进路分析器（Rust CLI）
   --pg-user USER                      PostgreSQL 用户名（默认 postgres）
   --pg-password PWD                   PostgreSQL 密码（或通过 SIGNAL_PG_PASSWORD 传入）
   --log PATH                          信号日志（可多次指定或传目录；Digit INI 仅生成映射时可省略）
+  --record-source CODE                仅回放指定 Record 报文源站（如 DTZ）
   --raw-signal-config FILE            互通/Record 配置文件（JSON 或 Digit INI）
   --code-map / --code-map-json FILE   TDCS/YD 离线码位缓存
   --map FILE / --map-dir DIR          站场地图文件或目录
@@ -107,6 +108,7 @@ fn run(args: &[String]) -> Result<(), String> {
             | "--pg-db"
             | "--pg-user"
             | "--pg-password"
+            | "--record-source"
             | "--raw-signal-config"
             | "--code-map"
             | "--code-map-json"
@@ -284,7 +286,7 @@ fn run(args: &[String]) -> Result<(), String> {
         } else {
             get("--signal-source")
         },
-        record_source_filter: None,
+        record_source_filter: values.get("--record-source").map(|s| s.trim().to_owned()),
         map_devices,
         map_path: map,
         station_code: station.clone(),

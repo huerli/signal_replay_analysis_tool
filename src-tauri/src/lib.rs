@@ -47,6 +47,8 @@ pub struct AppSettings {
     pub cache_path: String,
     pub raw_signal_full_only: bool,
     pub raw_signal_config: String,
+    #[serde(default)]
+    pub record_source: String,
     pub signal_api_endpoint_key: String,
     pub signal_api_time: String,
     pub signal_api_range_minutes: i64,
@@ -78,6 +80,7 @@ impl Default for AppSettings {
             cache_path: String::new(),
             raw_signal_full_only: false,
             raw_signal_config: String::new(),
+            record_source: String::new(),
             signal_api_endpoint_key: "gt_gw".into(),
             signal_api_time: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             signal_api_range_minutes: 30,
@@ -122,6 +125,8 @@ pub struct AnalysisRequest {
     pub use_offline_code_map: bool,
     pub cache_path: String,
     pub raw_signal_config: String,
+    #[serde(default)]
+    pub record_source: String,
     pub raw_signal_full_only: bool,
     pub signal_api_url: String,
     pub signal_api_name: String,
@@ -634,7 +639,11 @@ async fn start_analysis(
             PathBuf::from(req.cache_path.trim())
         };
 
-        let mut record_source_filter = None;
+        let mut record_source_filter = if req.signal_source == "record" {
+            Some(req.record_source.trim()).filter(|s| !s.is_empty()).map(str::to_owned)
+        } else {
+            None
+        };
         if service_logs && !req.use_offline_code_map {
             emit_stage("正在连接 PostgreSQL 读取码位表…");
             let pg_password = if req.pg_password.is_empty() {
@@ -678,7 +687,7 @@ async fn start_analysis(
         }
 
         if let Some(code) = &record_source_filter {
-            emit_stage(&format!("已匹配站码 {station}，只回放源站 {code} 的 Record 报文…"));
+            emit_stage(&format!("站码 {station}，只回放源站 {code} 的 Record 报文…"));
         }
         let mut options = AnalysisOptions {
             record_source_filter,

@@ -606,7 +606,6 @@ pub fn detect_replay_log_source(paths: &[PathBuf]) -> Result<String> {
 }
 
 pub fn analyze(options: &AnalysisOptions) -> Result<AnalysisResult> {
-    clear_outputs(&options.output_dir)?;
     let is_digit_ini = options
         .config
         .extension()
@@ -652,6 +651,22 @@ pub fn analyze(options: &AnalysisOptions) -> Result<AnalysisResult> {
     let time_re = Regex::new(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?")?;
     let hex_re = Regex::new(r"whole_pack_hex:\s*((?:[0-9a-fA-F]{2}(?:\s+|$))+)")?;
     let expected_source = mapping::expected_source(&options.config)?;
+    let requested_source = options.record_source_filter.as_deref();
+    if let Some(requested) = requested_source {
+        if !matches!(options.source_format.as_str(), "record" | "auto") {
+            bail!("报文源站筛选适用于 Record 日志");
+        }
+        if !requested.bytes().all(|b| b.is_ascii_alphanumeric()) || requested.is_empty() {
+            bail!("报文源站应为日志中的字母或数字编码，例如 DTZ");
+        }
+        if let Some(configured) = &expected_source {
+            if requested != configured {
+                bail!("填写的报文源站 {requested} 与配置源站 {configured} 不一致");
+            }
+        }
+    }
+    let record_filter = requested_source.or(expected_source.as_deref().filter(|_| is_digit_ini && options.logs.len() > 1));
+    let mut first_record_source = None;
     let endpoint_re = Regex::new(r"(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})")?;
     let mut source_records = std::collections::HashMap::new();
     let mut rejected = vec![];
@@ -674,7 +689,7 @@ pub fn analyze(options: &AnalysisOptions) -> Result<AnalysisResult> {
             }
             if record {
                 if let (Some(expected), Some(actual)) =
-                    (options.record_source_filter.as_deref(), record_station(line))
+                    (record_filter, record_station(line))
                 {
                     if actual != expected {
                         continue;
@@ -734,6 +749,12 @@ pub fn analyze(options: &AnalysisOptions) -> Result<AnalysisResult> {
                         anomalies.push(json!({"category":"foreign_source","source":path,"line":line_no+1,"message":reason}));
                         continue;
                     }
+                    if record && record_filter.is_none() && expected_source.is_none() && is_digit_ini {
+                        let first = first_record_source.get_or_insert_with(|| p.source_code.clone());
+                        if *first != p.source_code {
+                            bail!("日志包含多个 Record 源站（如 {first}、{}）。请在“报文源站”填写要回放的源站编码，或使用 --record-source 指定", p.source_code);
+                        }
+                    }
                     packets.push((time, path.display().to_string(), line_no + 1, p));
                 }
                 Err(e) => {
@@ -753,6 +774,12 @@ pub fn analyze(options: &AnalysisOptions) -> Result<AnalysisResult> {
             }
         }
     }
+    if packets.is_empty() && !options.logs.is_empty() {
+        if let Some(source) = record_filter {
+            bail!("所选日志没有源站 {source} 的有效 Record 报文");
+        }
+    }
+    clear_outputs(&options.output_dir)?;
     let mut primaries = std::collections::HashMap::new();
     for (index, (_, _, _, p)) in packets.iter().enumerate() {
         if p.source_format == "record" || p.kind != "full" {
