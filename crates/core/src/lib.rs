@@ -483,6 +483,84 @@ pub fn clear_outputs(directory: &Path) -> Result<()> {
     }
     Ok(())
 }
+fn log_source(line: &str) -> Option<&'static str> {
+    if line.trim_start().trim_start_matches('\u{feff}').starts_with("搜索内容") {
+        None
+    } else if line.contains("replayYDSignal stationCode:") {
+        Some("yd")
+    } else if line.contains("update cache.") && (line.contains("staCode:") || line.contains("stationCode:")) {
+        Some("tdcs")
+    } else if line.contains("whole_pack_hex:") {
+        Some("whole_pack_hex")
+    } else if line.contains("收到监测互联互通全量数据包:") {
+        Some("record")
+    } else {
+        None
+    }
+}
+
+fn missing_log_source(expected: &str, found: &HashSet<&str>) -> String {
+    let expected = match expected {
+        "yd" => "YD 信号服务日志（replayYDSignal）",
+        "tdcs" => "TDCS 日志（update cache）",
+        _ => "YD 或 TDCS 日志",
+    };
+    let hints: Vec<_> = [
+        ("record", "Record 全量日志"),
+        ("whole_pack_hex", "互通完整报文"),
+        ("tdcs", "TDCS 日志"),
+        ("yd", "YD 信号服务日志"),
+    ]
+    .into_iter()
+    .filter(|(source, _)| found.contains(source))
+    .map(|(_, name)| name)
+    .collect();
+    if hints.is_empty() {
+        return format!("所选日志中未找到{expected}，请检查日志文件和信号来源");
+    }
+    let action = if found.contains("yd") {
+        "回放 YD 请选择“信号服务日志”；其他格式请选择“日志回放”及对应格式"
+    } else {
+        "请选择“日志回放”及对应格式"
+    };
+    format!("所选文件包含{}，未找到{expected}。{action}", hints.join("、"))
+}
+
+/// Check the original inputs before a database query or station filter removes context.
+pub fn validate_state_log_source(paths: &[PathBuf], expected: &str) -> Result<()> {
+    use std::io::{BufRead, BufReader};
+    let mut found = HashSet::new();
+    for path in paths {
+        let file = fs::File::open(path).with_context(|| format!("无法打开日志 {}", path.display()))?;
+        let mut reader = BufReader::new(file);
+        let prefix = reader.fill_buf()?;
+        if prefix.starts_with(&[0xff, 0xfe]) || prefix.starts_with(&[0xfe, 0xff]) {
+            for source in text(path)?.lines().filter_map(log_source) {
+                if source == expected {
+                    return Ok(());
+                }
+                found.insert(source);
+            }
+        } else {
+            let mut bytes = Vec::new();
+            while reader.read_until(b'\n', &mut bytes)? > 0 {
+                let line = match std::str::from_utf8(&bytes) {
+                    Ok(s) => std::borrow::Cow::Borrowed(s),
+                    Err(_) => encoding_rs::GB18030.decode(&bytes).0,
+                };
+                if let Some(source) = log_source(&line) {
+                    if source == expected {
+                        return Ok(());
+                    }
+                    found.insert(source);
+                }
+                bytes.clear();
+            }
+        }
+    }
+    bail!("{}", missing_log_source(expected, &found))
+}
+
 /// Inspect up to 4 MiB of each log file to auto-detect TDCS / whole_pack_hex / record.
 pub fn detect_replay_log_source(paths: &[PathBuf]) -> Result<String> {
     use std::io::Read;
@@ -498,20 +576,7 @@ pub fn detect_replay_log_source(paths: &[PathBuf]) -> Result<String> {
             Ok(s) => s.trim_start_matches('\u{feff}').to_owned(),
             Err(err) => encoding_rs::GB18030.decode(err.as_bytes()).0.into_owned(),
         };
-        for line in content.lines() {
-            if line.trim_start().starts_with("搜索内容") {
-                continue;
-            }
-            if line.contains("whole_pack_hex:") {
-                formats.insert("whole_pack_hex");
-            }
-            if line.contains("收到监测互联互通全量数据包:") {
-                formats.insert("record");
-            }
-            if line.contains("update cache.") && line.contains("staCode:") {
-                formats.insert("tdcs");
-            }
-        }
+        formats.extend(content.lines().filter_map(log_source).filter(|&source| source != "yd"));
     }
     if formats.len() > 1 {
         bail!("所选日志包含多种格式，请按 TDCS、互通报文、Record 分批回放");
@@ -968,6 +1033,7 @@ pub fn analyze_state_logs(options: &AnalysisOptions) -> Result<AnalysisResult> {
     let mut frames = vec![];
     let mut stations = HashSet::new();
     let mut errors = vec![];
+    let mut found_sources = HashSet::new();
     let mut normalized_mappings = BTreeMap::new();
     let cache = if options.config.is_file() {
         serde_json::from_str::<Value>(&text(&options.config)?).unwrap_or(Value::Null)
@@ -976,14 +1042,15 @@ pub fn analyze_state_logs(options: &AnalysisOptions) -> Result<AnalysisResult> {
     };
     for path in &options.logs {
         'lines: for (i, line) in text(path)?.lines().enumerate() {
-            let tdcs = line.contains("update cache.");
-            let yd = line.contains("replayYDSignal stationCode:");
-            if !tdcs && !yd {
+            let Some(source) = log_source(line) else {
                 continue;
             };
-            if options.source_format == "yd" && !yd || options.source_format == "tdcs" && !tdcs {
+            found_sources.insert(source);
+            let tdcs = source == "tdcs";
+            let explicit_source = matches!(options.source_format.as_str(), "yd" | "tdcs");
+            if !(tdcs || source == "yd") || (explicit_source && options.source_format != source) {
                 continue;
-            };
+            }
             let station = station_re.captures(line).context("日志缺少站码")?[1].to_string();
             stations.insert(station.clone());
             let time = time_re.find(line).context("日志缺少时间")?.as_str();
@@ -1066,6 +1133,9 @@ pub fn analyze_state_logs(options: &AnalysisOptions) -> Result<AnalysisResult> {
         bail!("日志包含多个场码，请按场码分批回放")
     };
     if frames.is_empty() {
+        if errors.is_empty() {
+            bail!("{}", missing_log_source(&options.source_format, &found_sources));
+        }
         bail!("未发现有效YD/TDCS日志：{}", errors.join("; "))
     };
     frames.sort_by(|a, b| a["time"].as_str().cmp(&b["time"].as_str()));

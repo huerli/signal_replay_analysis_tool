@@ -35,6 +35,7 @@ class AppController {
     this.pendingRoute = null;
     this.stationLookupTimer = null;
     this.stationCandidates = [];
+    this.logDetectionVersion = 0;
     this.detectedLogSource = 'log_replay';
     this.logDetectionError = '';
 
@@ -265,9 +266,9 @@ class AppController {
 
     // Signal source & format changes
     this.sourceRadios.forEach((r) =>
-      r.addEventListener('change', () => this.onSignalSourceChanged())
+      r.addEventListener('change', () => this.onLogPathChanged())
     );
-    this.logFormatSelect.addEventListener('change', () => this.onSignalSourceChanged());
+    this.logFormatSelect.addEventListener('change', () => this.onLogPathChanged());
     this.logPathInput.addEventListener('input', () => this.onLogPathChanged());
     this.offlineCheck.addEventListener('change', () => this.syncOfflineVisibility());
     this.rawConfigPathInput.addEventListener('input', () => this.onRawConfigChanged());
@@ -522,14 +523,21 @@ class AppController {
   }
 
   async onLogPathChanged() {
+    const request = ++this.logDetectionVersion;
     const radioVal = this.sourceRadios.find((r) => r.checked)?.value;
     if (radioVal === 'log_replay' && this.logFormatSelect.value === 'auto') {
       const paths = this.parseLogPaths();
       if (paths.length) {
+        this.detectedLogSource = 'log_replay';
+        this.logDetectionError = '';
+        this.onSignalSourceChanged();
         try {
-          this.detectedLogSource = await invoke('detect_log_format', { paths });
+          const source = await invoke('detect_log_format', { paths });
+          if (request !== this.logDetectionVersion) return;
+          this.detectedLogSource = source;
           this.logDetectionError = '';
         } catch (err) {
+          if (request !== this.logDetectionVersion) return;
           this.detectedLogSource = 'log_replay';
           this.logDetectionError = String(err);
         }

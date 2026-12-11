@@ -598,6 +598,12 @@ async fn start_analysis(
         let raw_mode = matches!(req.signal_source.as_str(), "whole_pack_hex" | "record");
         let local_states = matches!(req.signal_source.as_str(), "yd" | "tdcs");
 
+        let logs: Vec<PathBuf> = req.logs.iter().map(PathBuf::from).collect();
+        if local_states {
+            signal_replay_core::validate_state_log_source(&logs, &req.signal_source)
+                .map_err(|e| format!("{e:#}"))?;
+        }
+
         let stage_text = if api_mode {
             "正在根据历史信号键值建立站场拓扑…"
         } else if raw_mode {
@@ -648,7 +654,7 @@ async fn start_analysis(
         }
 
         let mut options = AnalysisOptions {
-            logs: req.logs.iter().map(PathBuf::from).collect(),
+            logs,
             config: config_path,
             output_dir: output_dir.clone(),
             full_only: req.signal_source == "record" || (raw_mode && req.raw_signal_full_only),
