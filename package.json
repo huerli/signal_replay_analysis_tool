@@ -1,7 +1,7 @@
 {
   "name": "signal-route-analyzer",
   "private": true,
-  "version": "1.0.13",
+  "version": "1.0.14",
   "scripts": {
     "tauri": "tauri",
     "dev": "tauri dev",
