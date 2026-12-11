@@ -278,22 +278,27 @@ pub fn load_record_pg(options: &PgOptions, station: &str, sources: &[String], pr
         bail!("PostgreSQL schema/table名称不合法");
     }
     let sql = format!(
-        "SELECT station_code::text, code_map_data::text, trim(source_sta_code::text) FROM \"{}\".\"{}\" \
-         WHERE station_code::text LIKE $1 AND trim(source_sta_code::text) = ANY($2) \
-         AND code_map_data IS NOT NULL",
+        "SELECT station_code::text, code_map_data::text, trim(source_sta_code::text), \
+                coalesce(to_jsonb(t)->>'source_copy_sta_code', '') \
+         FROM \"{}\".\"{}\" t WHERE station_code::text LIKE $1 AND code_map_data IS NOT NULL \
+         ORDER BY station_code",
         options.schema, options.tdcs_table
     );
     let mut client = connect(options)?;
     let mut tx = client.build_transaction().read_only(true).start()?;
-    let rows = tx.query(&sql, &[&format!("{station}%"), &sources])?;
+    let rows = tx.query(&sql, &[&format!("{station}%")])?;
     tx.commit()?;
-    let row = match rows.as_slice() {
-        [row] => row,
+    let direct: Vec<_> = rows.iter().filter(|row| {
+        let source: Option<&str> = row.get(2);
+        source.is_some_and(|code| sources.iter().any(|s| s == code))
+    }).collect();
+    let row = match direct.as_slice() {
+        [row] => *row,
         [] => bail!("站码 {station} 的原始码位与日志中的 {} 个报文源站均不匹配", sources.len()),
         _ => {
             // Reuse the last successful yard/source choice only if it still identifies
             // exactly one current database row. Always read fresh rules from that row.
-            let mut matches = rows.iter().filter(|row| {
+            let mut matches = direct.iter().copied().filter(|row| {
                 let yard: &str = row.get(0);
                 let source: &str = row.get(2);
                 previous.is_some_and(|cfg| cfg["stationCode"] == yard && cfg["sourceStaCode"] == source)
@@ -301,19 +306,43 @@ pub fn load_record_pg(options: &PgOptions, station: &str, sources: &[String], pr
             match (matches.next(), matches.next()) {
                 (Some(row), None) => row,
                 _ => {
-                    let choices = rows.iter().map(|row| format!("{}/{}", row.get::<_, &str>(0), row.get::<_, &str>(2))).collect::<Vec<_>>();
+                    let choices = direct.iter().map(|row| format!("{}/{}", row.get::<_, &str>(0), row.get::<_, &str>(2))).collect::<Vec<_>>();
                     bail!("站码 {station} 有多个匹配码位：{}。请选择目标场的离线 Record 码位文件，或选择仅含目标源站的日志", choices.join("、"));
                 }
             }
         }
     };
-    let station_code: String = row.try_get(0)?;
-    let raw: String = row.try_get(1)?;
-    let source: String = row.try_get(2)?;
-    let config = serde_json::json!({
-        "stationCode": station_code, "sourceStaCode": source,
-        "codeMapData": serde_json::from_str::<Value>(&raw)?,
-    });
+    fn yard_config(row: &postgres::Row) -> Result<Value> {
+        let raw: &str = row.try_get(1)?;
+        Ok(serde_json::json!({
+            "stationCode": row.try_get::<_, &str>(0)?,
+            "sourceStaCode": row.try_get::<_, &str>(2)?,
+            "codeMapData": serde_json::from_str::<Value>(raw)?,
+        }))
+    }
+    let mut config = yard_config(row)?;
+    // The forwarder sends the same bitmap through each configured copy's own rules.
+    let mut copied = Vec::new();
+    let mut pending = vec![row];
+    let mut visited = BTreeSet::from([row.get::<_, &str>(2)]);
+    while let Some(parent) = pending.pop() {
+        for code in parent.get::<_, &str>(3).split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if !visited.insert(code) {
+                continue;
+            }
+            let mut targets = rows.iter().filter(|r| r.get::<_, Option<&str>>(2) == Some(code));
+            if let Some(target) = targets.next() {
+                if targets.next().is_some() {
+                    bail!("复制源站 {code} 对应多份场码配置，无法唯一确定");
+                }
+                copied.push(yard_config(target)?);
+                pending.push(target);
+            }
+        }
+    }
+    if !copied.is_empty() {
+        config["copiedYards"] = Value::Array(copied);
+    }
     validate_record_map(&config, station, sources)?;
     Ok(config)
 }

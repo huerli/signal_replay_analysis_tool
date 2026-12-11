@@ -308,6 +308,9 @@ impl ReplaySession {
             {
                 return codes.clone();
             }
+            if st9.len() == 9 && st9.bytes().all(|b| b.is_ascii_digit()) {
+                return vec![ident.to_owned()];
+            }
         }
         if let Some(codes) =
             self.codes_by_prefix_type_name

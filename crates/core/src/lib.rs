@@ -256,6 +256,31 @@ fn config(path: &Path, map_devices: &[Value]) -> Result<(Vec<Value>, Vec<DigitPo
     }
 
     let root: Value = serde_json::from_str(&text(path)?)?;
+    let points = serde_json::from_value(root["digitPoints"].clone()).unwrap_or_default();
+    if let Some(copies) = root["copiedYards"].as_array().filter(|entries| !entries.is_empty()) {
+        let mut devices = Vec::new();
+        let mut tables = serde_json::Map::new();
+        for yard in std::iter::once(&root).chain(copies) {
+            let station = yard["stationCode"].as_str().context("复制场码位缺少场码")?;
+            let (mut yard_devices, table) = parse_device_table(yard)?;
+            if tables.insert(station.to_owned(), table).is_some() {
+                bail!("复制码位包含重复场码 {station}");
+            }
+            for d in &mut yard_devices {
+                let kind = d["kind"].as_str().unwrap();
+                let name = d["name"].as_str().unwrap();
+                d["id"] = json!(format!("{kind}:{station}|{name}"));
+                d["station"] = json!(station);
+            }
+            devices.extend(yard_devices);
+        }
+        return Ok((devices, points, json!({"yardTables":tables})));
+    }
+    let (devices, table) = parse_device_table(&root)?;
+    Ok((devices, points, table))
+}
+
+fn parse_device_table(root: &Value) -> Result<(Vec<Value>, Value)> {
     let table = if let Some(s) = root["codeMapData"].as_str() {
         serde_json::from_str::<Value>(s)?
     } else {
@@ -320,8 +345,7 @@ fn config(path: &Path, map_devices: &[Value]) -> Result<(Vec<Value>, Vec<DigitPo
             devices.push(d)
         }
     }
-    let points = serde_json::from_value(root["digitPoints"].clone()).unwrap_or_default();
-    Ok((devices, points, table))
+    Ok((devices, table))
 }
 fn ref_value(
     r: &Value,
@@ -378,9 +402,12 @@ fn states(devices: &[Value], bits: &BTreeMap<usize, u8>, table: &Value, baseline
             continue;
         }
         let refs = d["refs"].as_array().unwrap();
+        let rules = d["station"].as_str()
+            .and_then(|s| table["yardTables"].get(s))
+            .unwrap_or(table);
         let flags = refs
             .iter()
-            .map(|r| ref_value(r, bits, table, &mut HashSet::new(), false))
+            .map(|r| ref_value(r, bits, rules, &mut HashSet::new(), false))
             .collect::<Option<Vec<_>>>();
         let mut code = None;
         let mut conflict = false;

@@ -669,6 +669,10 @@ async fn start_analysis(
                 let config = code_map::load_record_pg(&pg_cfg, &station, codes, previous.as_ref())
                     .map_err(|e| format!("数据库原始码位读取失败：{e:#}"))?;
                 record_source_filter = config["sourceStaCode"].as_str().map(str::to_owned);
+                if let Some(copies) = config["copiedYards"].as_array() {
+                    let yards = copies.iter().filter_map(|yard| yard["stationCode"].as_str()).collect::<Vec<_>>();
+                    emit_stage(&format!("已加载复制场码位：{}", yards.join("、")));
+                }
                 let temp = tempfile::NamedTempFile::new_in(&output_dir).map_err(|e| e.to_string())?;
                 serde_json::to_writer_pretty(temp.as_file(), &config).map_err(|e| e.to_string())?;
                 temp.persist(&config_path).map_err(|e| e.to_string())?;
