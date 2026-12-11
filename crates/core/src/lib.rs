@@ -345,6 +345,28 @@ fn parse_device_table(root: &Value) -> Result<(Vec<Value>, Value)> {
             devices.push(d)
         }
     }
+    if let Some(aliases) = table["addSwitch"].as_array().filter(|rows| !rows.is_empty()) {
+        // Each addSwitch index refers to the original, zero-based switchList.
+        let switches: Vec<_> = devices.iter().filter(|d| d["kind"] == "switch").collect();
+        let mut names: HashSet<_> = switches.iter().filter_map(|d| d["name"].as_str()).collect();
+        let mut added = Vec::with_capacity(aliases.len());
+        for row in aliases {
+            let (name, index) = row.as_str().and_then(|s| s.split_once(';'))
+                .context("补充交分道岔配置缺少名称或关联下标")?;
+            let name = name.trim();
+            if name.is_empty() || !names.insert(name) {
+                bail!("补充交分道岔名称为空或重复：{name}");
+            }
+            let index = index.trim().parse::<usize>()
+                .with_context(|| format!("补充交分道岔 {name} 的关联下标无效"))?;
+            let mut device = switches.get(index).copied().cloned()
+                .with_context(|| format!("补充交分道岔 {name} 的关联下标 {index} 超出道岔列表"))?;
+            device["id"] = json!(format!("switch:{name}"));
+            device["name"] = json!(name);
+            added.push(device);
+        }
+        devices.extend(added);
+    }
     Ok((devices, table))
 }
 fn ref_value(
@@ -354,7 +376,12 @@ fn ref_value(
     seen: &mut HashSet<usize>,
     nested: bool,
 ) -> Option<u8> {
-    let ad = r["adNum"].as_u64()? as usize;
+    // Database logic operands may store a physical bit address as decimal text.
+    let address = &r["adNum"];
+    let ad: usize = match address.as_str() {
+        Some(text) => text.trim().parse().ok()?,
+        None => address.as_u64()?.try_into().ok()?,
+    };
     let logic = r["isLogic"].as_i64().unwrap_or(0) != 0;
     let v = if logic {
         if !seen.insert(ad) {
@@ -378,6 +405,8 @@ fn ref_value(
             1 => u8::from(vals.iter().all(|v| *v != 0)),
             2 => u8::from(vals.iter().any(|v| *v != 0)),
             3 => vals.iter().fold(0, |a, b| a ^ b),
+            4 => u8::from(!vals.iter().all(|v| *v != 0)),
+            5 => u8::from(!vals.iter().any(|v| *v != 0)),
             _ => return None,
         }
     } else {
