@@ -27,7 +27,11 @@ pub struct Endpoint {
 impl Endpoint {
     pub fn map_folder(&self) -> &str {
         self.map_subdir.as_deref().unwrap_or(match self.key.as_str() {
-            "gt_gw" | "gt_gdc" => "gz",
+            "cd_gw" | "cd_gdc" => "cd",
+            "gt_gw" | "gt_gdc" | "hsp" => "gz",
+            "nn_gw" | "nn_gdc" => "nn",
+            "zz_ty" => "ty",
+            "zz_test" => "test",
             _ => "",
         })
     }
