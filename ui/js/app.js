@@ -97,7 +97,6 @@ class AppController {
     this.apiTimeInput = $('apiTimeInput');
     this.apiTimeNowBtn = $('apiTimeNowBtn');
     this.apiTimeCalBtn = $('apiTimeCalBtn');
-    this.apiDatePicker = $('apiDatePicker');
     this.apiRangeInput = $('apiRangeInput');
     this.apiUserInput = $('apiUserInput');
     this.apiPasswordInput = $('apiPasswordInput');
@@ -300,17 +299,10 @@ class AppController {
     this.apiTimeInput.addEventListener('blur', () => {
       if (!this.apiTimeInput.value.trim()) this.apiTimeInput.value = formatNow();
     });
-    this.apiTimeCalBtn.onclick = () => {
-      const cur = this.apiTimeInput.value.trim().replace(' ', 'T');
-      if (cur.length >= 16) this.apiDatePicker.value = cur.slice(0, 19);
-      this.apiDatePicker.showPicker?.();
+    this.apiTimeCalBtn.onclick = (e) => {
+      e.stopPropagation();
+      window.ToolboxDateTimePicker?.open?.(this.apiTimeInput, this.apiTimeInput);
     };
-    this.apiDatePicker.addEventListener('change', () => {
-      if (this.apiDatePicker.value) {
-        const v = this.apiDatePicker.value.replace('T', ' ');
-        this.apiTimeInput.value = v.length === 16 ? v + ':00' : v;
-      }
-    });
 
     // Advanced toggle & live map text options
     this.advancedCheck.addEventListener('change', () => {

@@ -6,6 +6,7 @@
   <title>铁路信号进路分析器</title>
   <link rel="stylesheet" href="styles/app.css" />
   <link rel="stylesheet" href="toolbox-updater-dialog.css" />
+  <link rel="stylesheet" href="toolbox-datetime-picker.css" />
 </head>
 <body>
   <div id="root" class="app-root">
@@ -164,9 +165,8 @@
                 <div class="form-row">
                   <label for="apiTimeInput">开始时间</label>
                   <div class="datetime-wrap">
-                    <input id="apiTimeInput" type="text" placeholder="yyyy-MM-dd HH:mm:ss" />
+                    <input id="apiTimeInput" type="text" data-tbd-type="datetime-local" step="1" data-tbd-icon="none" placeholder="yyyy-MM-dd HH:mm:ss" />
                     <button id="apiTimeNowBtn" class="clear-btn visible" title="清除并使用当前时间">×</button>
-                    <input id="apiDatePicker" type="datetime-local" step="1" class="native-dt-hidden" tabindex="-1" />
                     <button id="apiTimeCalBtn" class="cal-btn" title="选择日期时间">📅</button>
                   </div>
                 </div>
@@ -499,6 +499,7 @@
   </div>
 
   <script src="toolbox-updater-dialog.js"></script>
+  <script src="toolbox-datetime-picker.js"></script>
   <script type="module" src="js/app.js"></script>
 </body>
 </html>

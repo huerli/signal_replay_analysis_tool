@@ -1370,6 +1370,22 @@ dialog.tbu-dialog {
   --tbu-accent-hover: var(--teal-hover);
 }
 
+/* Unified datetime picker theme token mapping */
+.tbd-popover,
+input.tbd-input {
+  --tbd-bg: var(--card);
+  --tbd-surface: var(--input-bg);
+  --tbd-surface-alt: var(--header-bg);
+  --tbd-border: var(--border);
+  --tbd-border-strong: var(--input-border);
+  --tbd-text: var(--ink);
+  --tbd-muted: var(--muted);
+  --tbd-accent: var(--teal-dark);
+  --tbd-accent-hover: var(--teal-hover);
+  --tbd-accent-fg: #ffffff;
+  --tbd-accent-soft: rgba(15, 118, 110, 0.12);
+}
+
 .endpoint-actions, .endpoint-header {
   display: flex;
   align-items: center;

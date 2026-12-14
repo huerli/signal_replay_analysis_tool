@@ -1,0 +1,356 @@
+/* ============================================================================
+ * tool_box 统一轻量日期/时间选择组件（shared/toolbox-datetime）
+ * 替代 WebKitGTK 原生卡顿的 <input type="date|time|datetime-local">。
+ * 各应用仅需映射 --tbd-* 主题变量（未映射时自动回退到 --tbu-* 或内置默认色）。
+ * ============================================================================ */
+
+:where(.tbd-popover, input.tbd-input) {
+  --tbd-bg: var(--tbu-bg, #ffffff);
+  --tbd-surface: var(--tbu-surface, #f6f8fa);
+  --tbd-surface-alt: var(--tbu-surface-alt, #eef2f6);
+  --tbd-border: var(--tbu-border, #dce3ec);
+  --tbd-border-strong: var(--tbu-border-strong, #c5d0de);
+  --tbd-text: var(--tbu-text, #162230);
+  --tbd-muted: var(--tbu-muted, #5d6d81);
+  --tbd-accent: var(--tbu-accent, #2f7cf6);
+  --tbd-accent-hover: var(--tbu-accent-hover, #2367d1);
+  --tbd-accent-fg: var(--tbu-accent-fg, #ffffff);
+  --tbd-accent-soft: var(--tbu-accent-soft, rgba(47, 124, 246, 0.12));
+  --tbd-shadow: 0 12px 32px rgba(15, 23, 42, 0.18), 0 2px 8px rgba(15, 23, 42, 0.08);
+  --tbd-font: var(--tbu-font, "Noto Sans CJK SC", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif);
+  --tbd-mono: var(--tbu-mono, ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace);
+}
+
+input.tbd-input {
+  font-variant-numeric: tabular-nums;
+}
+
+input.tbd-input:not([data-tbd-icon="none"]) {
+  padding-right: 24px !important;
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--tbd-muted) 50%),
+    linear-gradient(135deg, var(--tbd-muted) 50%, transparent 50%) !important;
+  background-position: calc(100% - 13px) center, calc(100% - 8px) center !important;
+  background-size: 5px 5px !important;
+  background-repeat: no-repeat !important;
+}
+
+:where(input.tbd-input[data-tbd-kind="date"]) {
+  width: 132px;
+}
+
+:where(input.tbd-input[data-tbd-kind="time"]) {
+  width: 96px;
+}
+
+:where(input.tbd-input[data-tbd-kind="time"][data-tbd-seconds="1"]) {
+  width: 112px;
+}
+
+:where(input.tbd-input[data-tbd-kind="datetime-local"]) {
+  width: 186px;
+}
+
+/* Top-layer safe popover container */
+.tbd-popover {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: 0;
+  z-index: 2147483000;
+  box-sizing: border-box;
+  border: 1px solid var(--tbd-border-strong);
+  border-radius: 10px;
+  background: var(--tbd-bg);
+  color: var(--tbd-text);
+  box-shadow: var(--tbd-shadow);
+  font-family: var(--tbd-font);
+  font-size: 12px;
+  line-height: 1.4;
+  user-select: none;
+  overflow: hidden;
+  isolation: isolate;
+}
+
+.tbd-popover *,
+.tbd-popover *::before,
+.tbd-popover *::after {
+  box-sizing: border-box;
+}
+
+.tbd-popover button {
+  appearance: none;
+  margin: 0;
+  min-height: 0;
+  min-width: 0;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  line-height: 1.2;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  box-shadow: none;
+}
+
+.tbd-popover button:hover {
+  background: var(--tbd-surface-alt);
+  border-color: transparent;
+}
+
+.tbd-popover button:focus-visible {
+  outline: 2px solid var(--tbd-accent);
+  outline-offset: -1px;
+}
+
+.tbd-body {
+  display: flex;
+  align-items: stretch;
+}
+
+/* Calendar pane */
+.tbd-cal {
+  width: 244px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tbd-cal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2px;
+}
+
+.tbd-nav-btn {
+  width: 26px;
+  height: 26px;
+  font-size: 14px;
+  color: var(--tbd-muted);
+}
+
+.tbd-nav-btn:hover {
+  color: var(--tbd-text);
+}
+
+.tbd-ym-btn {
+  flex: 1;
+  height: 26px;
+  padding: 0 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--tbd-text);
+}
+
+.tbd-weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 2px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--tbd-muted);
+  padding-bottom: 2px;
+}
+
+.tbd-days {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 2px;
+}
+
+.tbd-day {
+  height: 28px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  border-radius: 6px;
+  color: var(--tbd-text);
+}
+
+.tbd-day.is-outside {
+  color: var(--tbd-muted);
+  opacity: 0.48;
+}
+
+.tbd-day.is-today {
+  border-color: var(--tbd-accent);
+  color: var(--tbd-accent);
+  font-weight: 600;
+}
+
+.tbd-day.is-selected,
+.tbd-day.is-selected:hover {
+  background: var(--tbd-accent);
+  border-color: var(--tbd-accent);
+  color: var(--tbd-accent-fg);
+  font-weight: 600;
+  opacity: 1;
+}
+
+/* Inline Year/Month quick chooser */
+.tbd-ym-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.tbd-year-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 4px;
+  border-radius: 6px;
+  background: var(--tbd-surface);
+  border: 1px solid var(--tbd-border);
+}
+
+.tbd-year-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.tbd-month-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+
+.tbd-month-btn {
+  height: 32px;
+  font-size: 12px;
+  border: 1px solid var(--tbd-border);
+  background: var(--tbd-surface);
+}
+
+.tbd-month-btn.is-selected,
+.tbd-month-btn.is-selected:hover {
+  background: var(--tbd-accent);
+  border-color: var(--tbd-accent);
+  color: var(--tbd-accent-fg);
+  font-weight: 600;
+}
+
+/* Time pane */
+.tbd-time {
+  display: flex;
+  flex-direction: column;
+  padding: 10px 8px;
+  gap: 6px;
+}
+
+.tbd-body.has-both .tbd-time {
+  border-left: 1px solid var(--tbd-border);
+}
+
+.tbd-time-title {
+  display: grid;
+  gap: 4px;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--tbd-muted);
+  height: 22px;
+  align-items: center;
+}
+
+.tbd-time-cols {
+  display: grid;
+  gap: 4px;
+}
+
+.tbd-time[data-cols="2"] .tbd-time-title,
+.tbd-time[data-cols="2"] .tbd-time-cols {
+  grid-template-columns: repeat(2, 50px);
+}
+
+.tbd-time[data-cols="3"] .tbd-time-title,
+.tbd-time[data-cols="3"] .tbd-time-cols {
+  grid-template-columns: repeat(3, 46px);
+}
+
+.tbd-time-col {
+  height: 196px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--tbd-border);
+  border-radius: 7px;
+  background: var(--tbd-surface);
+  scrollbar-width: thin;
+}
+
+.tbd-time-cell {
+  flex: none;
+  height: 26px;
+  width: 100%;
+  font-family: var(--tbd-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  border-radius: 5px;
+  color: var(--tbd-text);
+}
+
+.tbd-time-cell.is-selected,
+.tbd-time-cell.is-selected:hover {
+  background: var(--tbd-accent);
+  color: var(--tbd-accent-fg);
+  font-weight: 600;
+}
+
+/* Footer actions */
+.tbd-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 10px;
+  border-top: 1px solid var(--tbd-border);
+  background: var(--tbd-surface);
+}
+
+.tbd-foot-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.tbd-popover .tbd-foot-btn {
+  height: 25px;
+  padding: 0 9px;
+  font-size: 11.5px;
+  border-radius: 6px;
+  border: 1px solid var(--tbd-border-strong);
+  background: var(--tbd-bg);
+  color: var(--tbd-text);
+}
+
+.tbd-popover .tbd-foot-btn:hover {
+  border-color: var(--tbd-accent);
+  color: var(--tbd-accent);
+  background: var(--tbd-accent-soft);
+}
+
+.tbd-popover .tbd-foot-btn.is-primary {
+  background: var(--tbd-accent);
+  border-color: var(--tbd-accent);
+  color: var(--tbd-accent-fg);
+  font-weight: 600;
+}
+
+.tbd-popover .tbd-foot-btn.is-primary:hover {
+  background: var(--tbd-accent-hover);
+  border-color: var(--tbd-accent-hover);
+  color: var(--tbd-accent-fg);
+}
