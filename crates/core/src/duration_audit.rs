@@ -1,5 +1,8 @@
 //! Interval-level Digit diagnostics, preserving unknown/missing-bit semantics.
-use crate::{AnalysisOptions, AnalysisResult};
+use crate::{
+    frames::{DeviceState, Frames},
+    AnalysisOptions, AnalysisResult,
+};
 use anyhow::Result;
 use chrono::NaiveDateTime;
 use serde_json::{json, Value};
@@ -9,34 +12,25 @@ fn seconds(frame: &Value) -> Option<i64> {
         .ok()
         .map(|t| t.and_utc().timestamp())
 }
-fn active(category: &str, device: &Value, frame: &Value) -> bool {
-    let id = device["id"].as_str().unwrap_or_default();
-    let state = &frame["states"][id];
+fn active(category: &str, device: &Value, state: DeviceState) -> bool {
     match category {
-        "track_occupied_timeout" => device["kind"] == "track" && state["code"] == 1,
-        "signal_lamp_conflict" => device["kind"] == "signal" && state["conflict"] == true,
+        "track_occupied_timeout" => device["kind"] == "track" && state.code == Some(1),
+        "signal_lamp_conflict" => device["kind"] == "signal" && state.conflict,
         "signal_lamps_all_zero" => {
-            if device["kind"] != "signal" || device["digitMapping"] != true {
-                return false;
-            }
-            let Some(refs) = device["refs"].as_array() else {
-                return false;
-            };
-            !refs.is_empty()
-                && refs.iter().all(|r| {
-                    r["adNum"]
-                        .as_u64()
-                        .is_some_and(|point| frame["bits"][point.to_string()].as_u64() == Some(0))
-                })
+            device["kind"] == "signal" && device["digitMapping"] == true && state.lamps_all_zero
         }
         _ => false,
     }
 }
-fn intervals(device: &Value, frames: &[Value], category: &str, timeout: i64) -> Vec<Value> {
+fn intervals(device: &Value, data: &Frames, category: &str, timeout: i64) -> Vec<Value> {
+    let frames = &data.metadata;
+    let series = data.states.get(device["id"].as_str().unwrap_or_default());
     let mut out = vec![];
     let mut start = None;
     for index in 0..=frames.len() {
-        let is_active = index < frames.len() && active(category, device, &frames[index]);
+        let is_active = series
+            .and_then(|s| s.at(index))
+            .is_some_and(|state| active(category, device, state));
         if is_active && start.is_none() {
             start = Some(index)
         }
@@ -85,15 +79,7 @@ pub fn augment(
     for issue in &issues {
         let start = issue["startFrame"].as_u64().unwrap_or(0) as usize;
         let end = issue["endFrame"].as_u64().unwrap_or(0) as usize;
-        for frame in result.frames.iter_mut().take(end + 1).skip(start) {
-            if !frame["anomalies"].is_array() {
-                frame["anomalies"] = json!([])
-            }
-            frame["anomalies"]
-                .as_array_mut()
-                .unwrap()
-                .push(issue.clone());
-        }
+        result.frames.issues.add_range(issue, start, end + 1);
     }
     let previous = result.summary["anomalies"].as_u64().unwrap_or(0);
     result.summary["anomalies"] = json!(previous + issues.len() as u64);

@@ -1,7 +1,7 @@
 //! Packet continuity checks. Record snapshots deliberately retain repeated bytes.
 use crate::Packet;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AuditIssue {
@@ -9,36 +9,33 @@ pub struct AuditIssue {
     pub message: String,
 }
 #[derive(Default)]
-pub struct PacketAudit {
-    seen: HashSet<String>,
-    sequences: HashMap<(String, u32), String>,
+pub struct PacketAudit<'a> {
+    seen: HashSet<&'a Packet>,
+    sequences: HashSet<(String, u32)>,
     previous: Option<u32>,
     predicted: BTreeMap<usize, u8>,
     continuous: bool,
 }
-impl PacketAudit {
+impl<'a> PacketAudit<'a> {
     /// Only byte-for-byte equivalent protocol messages are discarded. A changed
     /// payload at the same integrity number is retained with a diagnostic.
-    pub fn inspect(&mut self, packet: &Packet) -> (bool, Vec<AuditIssue>) {
+    pub fn inspect(&mut self, packet: &'a Packet) -> (bool, Vec<AuditIssue>) {
         if packet.source_format == "record" {
             return (true, vec![]);
         }
-        let fingerprint = serde_json::to_string(packet).expect("packet serialization");
-        if !self.seen.insert(fingerprint.clone()) {
+        if !self.seen.insert(packet) {
             return (false, vec![]);
         }
         let mut issues = vec![];
         if let Some(sequence) = packet.sequence {
-            if let Some(old) = self
+            if !self
                 .sequences
-                .insert((packet.source_code.clone(), sequence), fingerprint)
+                .insert((packet.source_code.clone(), sequence))
             {
-                if !old.is_empty() {
-                    issues.push(AuditIssue {
-                        category: "sequence_conflict",
-                        message: format!("相同完整性编号 {sequence} 包含不同报文，已保留两条消息"),
-                    });
-                }
+                issues.push(AuditIssue {
+                    category: "sequence_conflict",
+                    message: format!("相同完整性编号 {sequence} 包含不同报文，已保留两条消息"),
+                });
             }
             if let Some(previous) = self.previous {
                 if sequence != previous.wrapping_add(1) {

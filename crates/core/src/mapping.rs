@@ -397,7 +397,7 @@ pub fn export(
         "mergeStaCode": full_code,
         "topStaCode": full_code,
         "sourceCompanyCode": "CL01",
-        "sourceStaCode": result.frames.first().and_then(|f| f["sourceCode"].as_str()).unwrap_or(""),
+        "sourceStaCode": result.frames.metadata.first().and_then(|f| f["sourceCode"].as_str()).unwrap_or(""),
         "inputType": 3,
         "mappingOnly": true,
         "createTsSys": stamp,

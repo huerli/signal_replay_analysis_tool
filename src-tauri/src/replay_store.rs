@@ -1,9 +1,9 @@
-//! In-memory replay session and route playback state evaluator.
-//! Keeps full frame snapshots in Rust so the frontend only receives the active frame
-//! (< 0.5 ms per frame switch) while WebGL2 pans/zooms at 60-120fps.
+//! Replay holds device change intervals. Materialize only the station frame
+//! requested by the frontend, and read individual signals for route playback.
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use signal_replay_core::frames::{DeviceState, Frames, Series};
 use signal_replay_core::map_data::{MapFeature, StationMapData};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -24,12 +24,80 @@ pub struct EventEntry {
     pub old_value: Option<i64>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct SnapshotMaps {
-    pub signal: HashMap<String, i64>,
-    pub switch: HashMap<String, i64>,
-    pub rail: HashMap<String, i64>,
-    pub switch_occupy: HashMap<String, i64>,
+type Values = HashMap<String, i64>;
+type Columns = HashMap<String, Series<i64>>;
+
+#[derive(Default)]
+struct Snapshots {
+    times: Vec<String>,
+    signal: Columns,
+    switch: Columns,
+    rail: Columns,
+    switch_occupy: Columns,
+}
+
+impl Snapshots {
+    fn is_empty(&self) -> bool {
+        self.times.is_empty()
+    }
+
+    fn index_at(&self, time: &str) -> Option<usize> {
+        self.times
+            .partition_point(|t| t.as_str() <= time)
+            .checked_sub(1)
+    }
+
+    fn values(columns: &Columns, index: usize) -> Values {
+        columns
+            .iter()
+            .filter_map(|(code, series)| series.at(index).map(|value| (code.clone(), value)))
+            .collect()
+    }
+
+    fn changes(columns: &Columns, index: usize) -> Vec<(String, i64)> {
+        columns
+            .iter()
+            .filter_map(|(code, series)| {
+                let value = series.at(index)?;
+                (index == 0 || series.at(index - 1) != Some(value)).then(|| (code.clone(), value))
+            })
+            .collect()
+    }
+
+    fn add_change_times(&self, columns: &Columns, times: &mut BTreeSet<String>) {
+        for series in columns.values() {
+            for (start, end, _) in series.intervals() {
+                times.insert(self.times[start].clone());
+                if let Some(next) = self.times.get(end) {
+                    times.insert(next.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Usually a single source maps to a feature. When aliases collide, preserve
+/// the legacy order: later packets, then later device keys, win per field.
+fn project(
+    sources: &[&Series<DeviceState>],
+    indices: &[usize],
+    field: fn(DeviceState) -> Option<i64>,
+) -> Series<i64> {
+    let mut column = Series::default();
+    if let [source] = sources {
+        for (start, end, state) in source.intervals() {
+            if let Some(value) = field(state) {
+                column.record_range(indices[start], indices[end - 1] + 1, value);
+            }
+        }
+    } else {
+        for (i, &index) in indices.iter().enumerate() {
+            if let Some(value) = sources.iter().rev().find_map(|s| s.at(i).and_then(field)) {
+                column.record(index, value);
+            }
+        }
+    }
+    column
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -106,7 +174,7 @@ pub struct ReplaySession {
     pub codes_by_prefix_type_name: HashMap<(String, String, String), Vec<String>>,
     pub configured_tracks_by_station: HashMap<String, HashSet<String>>,
     pub no_white_band_stations: HashSet<String>,
-    pub snapshots: BTreeMap<String, SnapshotMaps>,
+    snapshots: Snapshots,
     pub signal_events: HashMap<String, Vec<EventEntry>>,
     pub track_events: HashMap<String, Vec<EventEntry>>,
     pub switch_events: HashMap<String, Vec<EventEntry>>,
@@ -141,7 +209,7 @@ impl ReplaySession {
     pub fn build(
         map_data: StationMapData,
         output_dir: &Path,
-        analyzed_frames: Vec<Value>,
+        analyzed_frames: Frames,
         first_full_time: Option<&str>,
     ) -> Result<(Self, TimelineMeta)> {
         let mut session = Self {
@@ -197,11 +265,14 @@ impl ReplaySession {
         session.load_anomalies(&output_dir.join("anomalies.csv"));
         session.load_frame_times(&output_dir.join("frame_times.csv"));
 
-        // Load frame snapshots: prefer in-memory analyzed frames, else CSV
-        session.ingest_analyzed_frames(analyzed_frames);
-        if session.snapshots.is_empty() {
-            session.load_frame_state_maps_csv(&output_dir.join("frame_state_maps.csv"));
-        }
+        let csv = output_dir.join("frame_state_maps.csv");
+        let legacy_csv = analyzed_frames.is_empty() && csv.is_file();
+        let frames = if legacy_csv {
+            signal_replay_core::history::load_frame_state_maps(&csv, &session.station_code)?
+        } else {
+            analyzed_frames
+        };
+        session.ingest_analyzed_frames(frames, legacy_csv);
         session.bind_datong_wg_track();
         session.rebuild_change_timelines();
 
@@ -262,67 +333,102 @@ impl ReplaySession {
         if matches.next().is_some() {
             return;
         }
-        for snapshot in self.snapshots.values_mut() {
-            if !snapshot.rail.contains_key(target) {
-                if let Some(value) = snapshot.rail.remove(IDENTITY) {
-                    snapshot.rail.insert(target.clone(), value);
+        let Some(source) = self.snapshots.rail.remove(IDENTITY) else {
+            return;
+        };
+        if let Some(original) = self.snapshots.rail.get(target) {
+            let mut resolved = Series::default();
+            let mut remaining = Series::default();
+            for i in 0..self.snapshots.times.len() {
+                match (original.at(i), source.at(i)) {
+                    (Some(value), other) => {
+                        resolved.record(i, value);
+                        if let Some(other) = other {
+                            remaining.record(i, other);
+                        }
+                    }
+                    (None, Some(value)) => resolved.record(i, value),
+                    _ => {}
                 }
             }
+            self.snapshots.rail.insert(IDENTITY.into(), remaining);
+            self.snapshots.rail.insert(target.clone(), resolved);
+        } else {
+            self.snapshots.rail.insert(target.clone(), source);
         }
     }
 
-    fn ingest_analyzed_frames(&mut self, frames: Vec<Value>) {
-        let prefix = self.station_code.clone();
-        for frame in frames {
-            let Some(time) = frame.get("time").and_then(Value::as_str) else {
-                continue;
-            };
-            if time.is_empty() {
-                continue;
+    fn ingest_analyzed_frames(&mut self, frames: Frames, legacy_csv: bool) {
+        // Analysis produces time-sorted frames. Simultaneous packets share one
+        // display time; an absent field must not erase another packet's value.
+        let mut indices = Vec::with_capacity(frames.len());
+        for frame in &frames.metadata {
+            let time = frame["time"].as_str().unwrap_or_default();
+            if self.snapshots.times.last().is_none_or(|t| t != time) {
+                self.snapshots.times.push(time.to_owned());
             }
-            if let Some(st_name) = frame.get("stationName").and_then(Value::as_str) {
-                if st_name.contains("机务段")
-                    && frame.get("sourceKind").and_then(Value::as_str) != Some("raw_interop")
-                {
-                    if let Some(st_code) = frame.get("stationCode").and_then(Value::as_str) {
-                        self.no_white_band_stations.insert(st_code.to_owned());
-                    }
+            indices.push(self.snapshots.times.len() - 1);
+            if let Some(stations) = frame["noWhiteBandStations"].as_array() {
+                self.no_white_band_stations
+                    .extend(stations.iter().filter_map(Value::as_str).map(str::to_owned));
+            }
+            if frame["stationName"]
+                .as_str()
+                .is_some_and(|s| s.contains("机务段"))
+                && frame["sourceKind"] != "raw_interop"
+            {
+                if let Some(station) = frame["stationCode"].as_str() {
+                    self.no_white_band_stations.insert(station.to_owned());
                 }
             }
-            let Some(states) = frame.get("states").and_then(Value::as_object) else {
+        }
+        let mut bindings: HashMap<_, Vec<_>> = HashMap::new();
+        for (id, series) in &frames.states {
+            let Some((kind, ident)) = id.split_once(':') else {
                 continue;
             };
-            let mut entry = self.snapshots.remove(time).unwrap_or_default();
-            for (id, st_val) in states {
-                let Some((kind, ident)) = id.split_once(':') else {
-                    continue;
-                };
-                if let Some(code_val) = st_val.get("code").and_then(Value::as_i64) {
-                    let ftype = match kind {
-                        "signal" => "信号机",
-                        "switch" => "道岔",
-                        _ => "轨道电路",
-                    };
-                    let resolved = self.resolve_identity(ident, ftype, &prefix);
-                    let map = match kind {
-                        "signal" => &mut entry.signal,
-                        "switch" => &mut entry.switch,
-                        _ => &mut entry.rail,
-                    };
-                    for c in resolved {
-                        map.insert(c, code_val);
-                    }
-                }
-                if kind == "switch" {
-                    if let Some(occ) = st_val.get("occupy").and_then(Value::as_i64) {
-                        let resolved = self.resolve_identity(ident, "道岔", &prefix);
-                        for c in resolved {
-                            entry.switch_occupy.insert(c, occ);
+            let feature_type = match kind {
+                "signal" => "信号机",
+                "switch" => "道岔",
+                _ => "轨道电路",
+            };
+            let mut codes = self.resolve_identity(ident, feature_type, &self.station_code);
+            if legacy_csv && codes == [ident] {
+                if let Some((yard, name)) = ident.split_once('|') {
+                    if yard.ends_with("00")
+                        && series
+                            .intervals()
+                            .next()
+                            .is_some_and(|(i, _, _)| frames.metadata[i]["sourceFormat"] == "record")
+                    {
+                        let key = (
+                            self.station_code.clone(),
+                            feature_type.to_owned(),
+                            name.to_owned(),
+                        );
+                        if let Some([only]) =
+                            self.codes_by_prefix_type_name.get(&key).map(Vec::as_slice)
+                        {
+                            codes = vec![only.clone()];
                         }
                     }
                 }
             }
-            self.snapshots.insert(time.to_owned(), entry);
+            for code in codes {
+                bindings.entry((kind, code)).or_default().push(series);
+            }
+        }
+        for ((kind, code), sources) in bindings {
+            let column = project(&sources, &indices, |state| state.code);
+            match kind {
+                "signal" => self.snapshots.signal.insert(code, column),
+                "switch" => {
+                    let occupy = project(&sources, &indices, |state| state.occupy);
+                    self.snapshots.switch_occupy.insert(code.clone(), occupy);
+                    self.snapshots.switch.insert(code, column)
+                }
+                _ => self.snapshots.rail.insert(code, column),
+            };
         }
     }
 
@@ -509,152 +615,6 @@ impl ReplaySession {
         }
     }
 
-    fn load_frame_state_maps_csv(&mut self, path: &Path) {
-        if !path.is_file() {
-            return;
-        }
-        let Ok(mut rdr) = csv::ReaderBuilder::new().flexible(true).from_path(path) else {
-            return;
-        };
-        let Ok(headers) = rdr.headers().cloned() else {
-            return;
-        };
-        let col = |name: &str| {
-            headers
-                .iter()
-                .position(|h| h.trim_start_matches('\u{feff}') == name)
-        };
-        let prefix = self.station_code.get(..7).unwrap_or(&self.station_code).to_owned();
-
-        // Format A: Python wide 4-map JSON format
-        if let (Some(c_st), Some(c_time), Some(c_sig)) =
-            (col("station_code"), col("time"), col("signal_value_map"))
-        {
-            let c_st_name = col("station_name");
-            let c_src = col("source_kind");
-            let c_sw = col("switch_value_map");
-            let c_rail = col("rail_value_map");
-            let c_occ = col("switch_occupy_map");
-
-            let mut raw_rows: Vec<(String, String, [HashMap<String, i64>; 4], bool)> = Vec::new();
-            for rec in rdr.records().flatten() {
-                let st = rec.get(c_st).unwrap_or("").trim().to_owned();
-                let time = rec.get(c_time).unwrap_or("").trim().to_owned();
-                if st.is_empty() || time.is_empty() || !st.starts_with(&prefix) {
-                    continue;
-                }
-                let st_name = c_st_name.and_then(|i| rec.get(i)).unwrap_or("");
-                let raw_interop = c_src.and_then(|i| rec.get(i)) == Some("raw_interop");
-                if st_name.contains("机务段") && !raw_interop {
-                    self.no_white_band_stations.insert(st.clone());
-                }
-                let parse_map = |idx: Option<usize>| -> HashMap<String, i64> {
-                    let text = idx.and_then(|i| rec.get(i)).unwrap_or("{}");
-                    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(text) else {
-                        return HashMap::new();
-                    };
-                    obj.into_iter()
-                        .filter_map(|(k, v)| {
-                            v.as_i64()
-                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                                .map(|n| (k, n))
-                        })
-                        .collect()
-                };
-                raw_rows.push((
-                    time,
-                    st,
-                    [
-                        parse_map(Some(c_sig)),
-                        parse_map(c_sw),
-                        parse_map(c_rail),
-                        parse_map(c_occ),
-                    ],
-                    raw_interop,
-                ));
-            }
-            raw_rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-            let mut composite = SnapshotMaps::default();
-            for (time, st, maps, raw_interop) in raw_rows {
-                for (slot, ftype) in [
-                    (0usize, "信号机"),
-                    (1, "道岔"),
-                    (2, "轨道电路"),
-                    (3, "道岔"),
-                ] {
-                    let target = match slot {
-                        0 => &mut composite.signal,
-                        1 => &mut composite.switch,
-                        2 => &mut composite.rail,
-                        _ => &mut composite.switch_occupy,
-                    };
-                    let st_pipe = format!("{st}|");
-                    target.retain(|k, _| !k.starts_with(&st) && !k.starts_with(&st_pipe));
-                    for (name, val) in &maps[slot] {
-                        let mut codes = self
-                            .codes_by_station_type_name
-                            .get(&(st.clone(), ftype.to_owned(), name.clone()))
-                            .cloned()
-                            .unwrap_or_default();
-                        if codes.is_empty() && raw_interop && st.ends_with("00") {
-                            if let Some(cands) = self.codes_by_prefix_type_name.get(&(
-                                prefix.clone(),
-                                ftype.to_owned(),
-                                name.clone(),
-                            )) {
-                                if cands.len() == 1 {
-                                    codes = cands.clone();
-                                }
-                            }
-                        }
-                        if codes.is_empty() {
-                            target.insert(format!("{st}|{name}"), *val);
-                        } else {
-                            for c in codes {
-                                target.insert(c, *val);
-                            }
-                        }
-                    }
-                }
-                self.snapshots.insert(time, composite.clone());
-            }
-            return;
-        }
-
-        // Format B: Rust long-table format (frame, time, device, kind, name, state)
-        if let (Some(c_time), Some(c_dev), Some(c_kind), Some(c_state)) =
-            (col("time"), col("device"), col("kind"), col("state"))
-        {
-            for rec in rdr.records().flatten() {
-                let time = rec.get(c_time).unwrap_or("").trim();
-                let dev = rec.get(c_dev).unwrap_or("").trim();
-                let kind = rec.get(c_kind).unwrap_or("").trim();
-                let Ok(val) = rec.get(c_state).unwrap_or("").trim().parse::<i64>() else {
-                    continue;
-                };
-                if time.is_empty() {
-                    continue;
-                }
-                let ident = dev.split_once(':').map(|(_, r)| r).unwrap_or(dev);
-                let ftype = match kind {
-                    "signal" => "信号机",
-                    "switch" => "道岔",
-                    _ => "轨道电路",
-                };
-                let resolved = self.resolve_identity(ident, ftype, &prefix);
-                let snap = self.snapshots.entry(time.to_owned()).or_default();
-                let target = match kind {
-                    "signal" => &mut snap.signal,
-                    "switch" => &mut snap.switch,
-                    _ => &mut snap.rail,
-                };
-                for c in resolved {
-                    target.insert(c, val);
-                }
-            }
-        }
-    }
-
     fn rebuild_change_timelines(&mut self) {
         let prefix = self.station_code.get(..7).unwrap_or(&self.station_code);
         let mut all_times: BTreeSet<String> = BTreeSet::new();
@@ -681,22 +641,18 @@ impl ReplaySession {
                 }
             }
         }
-        // Raw snapshot change times
-        let mut prev: Option<(&HashMap<String, i64>, &HashMap<String, i64>, &HashMap<String, i64>)> =
-            None;
-        let mut prev_sig: Option<&HashMap<String, i64>> = None;
-        for (t, snap) in &self.snapshots {
-            if prev.is_none_or(|(ps, psw, pr)| {
-                ps != &snap.signal || psw != &snap.switch || pr != &snap.rail
-            }) {
-                all_times.insert(t.clone());
-            }
-            if prev_sig.is_none_or(|ps| ps != &snap.signal) {
-                sig_times.insert(t.clone());
-            }
-            prev = Some((&snap.signal, &snap.switch, &snap.rail));
-            prev_sig = Some(&snap.signal);
+        if let Some(first) = self.snapshots.times.first() {
+            sig_times.insert(first.clone());
         }
+        self.snapshots
+            .add_change_times(&self.snapshots.signal, &mut sig_times);
+        all_times.extend(sig_times.iter().cloned());
+        self.snapshots
+            .add_change_times(&self.snapshots.switch, &mut all_times);
+        self.snapshots
+            .add_change_times(&self.snapshots.rail, &mut all_times);
+        self.snapshots
+            .add_change_times(&self.snapshots.switch_occupy, &mut all_times);
         for t in self.anomalies_by_time.keys() {
             all_times.insert(t.clone());
         }
@@ -762,10 +718,6 @@ impl ReplaySession {
         true
     }
 
-    fn snapshot_at(&self, time: &str) -> Option<(&String, &SnapshotMaps)> {
-        self.snapshots.range(..=time.to_owned()).next_back()
-    }
-
     pub fn get_station_frame(&self, index: usize) -> Option<StationFramePayload> {
         if self.change_times.is_empty() {
             return None;
@@ -775,12 +727,18 @@ impl ReplaySession {
         let prefix = self.station_code.get(..7).unwrap_or(&self.station_code);
         let has_raw = !self.snapshots.is_empty();
 
+        let snapshot = self.snapshots.index_at(time);
         let (signals, mut switches, mut tracks, mut switch_occupy) = if has_raw {
-            let snap = self
-                .snapshot_at(time)
-                .map(|(_, s)| s.clone())
-                .unwrap_or_default();
-            (snap.signal, snap.switch, snap.rail, snap.switch_occupy)
+            snapshot
+                .map(|i| {
+                    (
+                        Snapshots::values(&self.snapshots.signal, i),
+                        Snapshots::values(&self.snapshots.switch, i),
+                        Snapshots::values(&self.snapshots.rail, i),
+                        Snapshots::values(&self.snapshots.switch_occupy, i),
+                    )
+                })
+                .unwrap_or_default()
         } else {
             let mut sig = HashMap::new();
             for (c, evs) in &self.signal_events {
@@ -874,23 +832,10 @@ impl ReplaySession {
         let mut track_changes = Vec::new();
         let mut sw_changes = Vec::new();
         if has_raw {
-            if let Some(cur) = self.snapshots.get(time) {
-                let prev = self.snapshots.range(..time.to_owned()).next_back().map(|(_, s)| s);
-                for (c, &v) in &cur.signal {
-                    if prev.and_then(|p| p.signal.get(c)) != Some(&v) {
-                        sig_changes.push((c.clone(), v));
-                    }
-                }
-                for (c, &v) in &cur.rail {
-                    if prev.and_then(|p| p.rail.get(c)) != Some(&v) {
-                        track_changes.push((c.clone(), v));
-                    }
-                }
-                for (c, &v) in &cur.switch {
-                    if prev.and_then(|p| p.switch.get(c)) != Some(&v) {
-                        sw_changes.push((c.clone(), v));
-                    }
-                }
+            if let Some(i) = snapshot.filter(|&i| self.snapshots.times[i] == *time) {
+                sig_changes = Snapshots::changes(&self.snapshots.signal, i);
+                track_changes = Snapshots::changes(&self.snapshots.rail, i);
+                sw_changes = Snapshots::changes(&self.snapshots.switch, i);
             }
         } else {
             for (c, evs) in &self.signal_events {
@@ -1415,13 +1360,7 @@ impl ReplaySession {
         active_signal_set.extend(route_open.iter().cloned());
 
         let has_raw = !self.snapshots.is_empty();
-        let raw_sig_map = if has_raw {
-            self.snapshot_at(&target_time)
-                .map(|(_, s)| s.signal.clone())
-                .unwrap_or_default()
-        } else {
-            HashMap::new()
-        };
+        let snapshot = self.snapshots.index_at(&target_time);
 
         let mut active_signals = HashMap::new();
         for code in &active_signal_set {
@@ -1437,7 +1376,7 @@ impl ReplaySession {
                     .get(code)
                     .and_then(|evs| Self::event_state_at(evs, &reference).0)
                     == Some(4);
-            if let Some(&v) = raw_sig_map.get(code) {
+            if let Some(v) = snapshot.and_then(|i| self.snapshots.signal.get(code)?.at(i)) {
                 active_signals.insert(code.clone(), v);
             } else {
                 let mut val = self

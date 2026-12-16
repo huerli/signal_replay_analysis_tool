@@ -780,6 +780,8 @@ export class FullSignalTableWidget {
     this.loaded = false;
     this.requestVersion++;
     this.clearFilters();
+    this.headers = [];
+    this.columnSelect.replaceChildren();
     this.pendingPath = path;
     this.thead.innerHTML = '';
     this.tbody.innerHTML = '';
@@ -825,7 +827,7 @@ export class FullSignalTableWidget {
       this.tbody.innerHTML = '';
       this.statusLabel.textContent =
         '尚未生成全量信号结果文件，请重新运行分析，或点击“打开 CSV”选择已有结果。';
-      if (String(err).includes('CSV 需要')) {
+      if (!String(err).startsWith('文件不存在')) {
         this.statusLabel.textContent = '加载失败：' + err;
       }
     }

@@ -508,7 +508,7 @@ async fn full_signal_load(
     let p = PathBuf::from(&path);
     let loaded = tauri::async_runtime::spawn_blocking(move || {
         store.load_csv(&p).map_err(|e| e.to_string())?;
-        let page = store.query("", false, &[], 0, 0);
+        let page = store.query("", false, &[], 0, 0).map_err(|e| e.to_string())?;
         Ok::<_, String>((store, page))
     })
     .await
@@ -532,9 +532,10 @@ async fn full_signal_query(
     let store = state.full_signal.read().map_err(|e| e.to_string())?.clone();
     tauri::async_runtime::spawn_blocking(move || {
         store.query(&query, exact, &filters, page, column_page.unwrap_or(0))
+            .map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -693,7 +694,7 @@ async fn start_analysis(
         if let Some(code) = &record_source_filter {
             emit_stage(&format!("站码 {station}，只回放源站 {code} 的 Record 报文…"));
         }
-        let mut options = AnalysisOptions {
+        let options = AnalysisOptions {
             record_source_filter,
             logs,
             config: config_path,
@@ -724,59 +725,30 @@ async fn start_analysis(
             };
             signal_replay_core::clear_outputs(&output_dir).map_err(|e| e.to_string())?;
             emit_stage("正在拉取历史信号回放接口数据…");
-            let (mut res, raw_json) = history::fetch_with_raw(&ep, &station, start_ts, end_ts, |_| {})
-                .map_err(|e| format!("历史接口拉取失败：{e:#}"))?;
             let raw_path = output_dir.join("history_signal_raw.json");
-            if let Ok(bytes) = serde_json::to_vec(&raw_json) {
-                if std::fs::write(&raw_path, bytes).is_ok() {
-                    raw_signal_file = Some(
-                        std::fs::canonicalize(&raw_path)
-                            .unwrap_or(raw_path)
-                            .display()
-                            .to_string(),
-                    );
-                }
-            }
+            let mut res = history::fetch_to_file(
+                &ep, &station, start_ts, end_ts, |msg| emit_stage(&msg), &raw_path,
+            ).map_err(|e| format!("历史接口拉取失败：{e:#}"))?;
+            raw_signal_file = Some(std::fs::canonicalize(&raw_path)
+                .unwrap_or(raw_path).display().to_string());
             emit_stage("正在进行站场拓扑与进路生命周期求解…");
             signal_replay_core::routes::augment(&options, &mut res)
                 .map_err(|e| format!("进路求解失败：{e:#}"))?;
             signal_replay_core::server_audit::augment(&options, &mut res)
                 .map_err(|e| format!("设备超时审计失败：{e:#}"))?;
+            emit_stage("正在逐帧写入回放文件和设备状态表…");
             history::write_result(&res, &output_dir).map_err(|e| e.to_string())?;
             res
         } else {
-            // Optional pre-filtering for large YD/TDCS logs if requested
-            if local_states && req.filter_station_logs && !options.logs.is_empty() {
-                emit_stage("正在按 7 位站码预筛日志…");
-                let filter_dir = output_dir.join(".station_filtered_logs");
-                let _ = std::fs::create_dir_all(&filter_dir);
-                let mut filtered_logs = Vec::new();
-                for (i, log_path) in options.logs.iter().enumerate() {
-                    if let Ok(content) = std::fs::read(log_path) {
-                        let text = match String::from_utf8(content) {
-                            Ok(s) => s,
-                            Err(e) => encoding_rs::GB18030.decode(e.as_bytes()).0.into_owned(),
-                        };
-                        let matched: Vec<&str> = text
-                            .lines()
-                            .filter(|l| l.contains(&station))
-                            .collect();
-                        if !matched.is_empty() {
-                            let out_p = filter_dir.join(format!("filtered_{i}.log"));
-                            if std::fs::write(&out_p, matched.join("\n")).is_ok() {
-                                filtered_logs.push(out_p);
-                            }
-                        }
-                    }
-                }
-                if !filtered_logs.is_empty() {
-                    options.logs = filtered_logs;
-                }
-            }
-            signal_replay_core::analyze(&options).map_err(|e| format!("{e:#}"))?
+            if local_states && req.filter_station_logs {
+                emit_stage("正在按 7 位站码逐行筛选日志…");
+                signal_replay_core::analyze_state_logs_with_filter(&options, true)
+            } else {
+                signal_replay_core::analyze(&options)
+            }.map_err(|e| format!("{e:#}"))?
         };
 
-        emit_stage("正在后台载入站场平面图与回放状态快照…");
+        emit_stage("正在载入站场平面图并建立回放索引…");
         let summary = analyzed.summary.clone();
         let mapping_only = summary
             .get("mapping_only")
@@ -811,6 +783,7 @@ async fn start_analysis(
 
         let first_full_time = analyzed
             .frames
+            .metadata
             .iter()
             .find(|f| f.get("kind").and_then(Value::as_str) == Some("full"))
             .and_then(|f| f.get("time").and_then(Value::as_str))
@@ -870,6 +843,12 @@ async fn start_analysis(
     }
 
     let (response, session_opt) = result??;
+    // Retire the previous table and invalidate loads still reading its CSV.
+    {
+        let mut table = state.full_signal.write().map_err(|e| e.to_string())?;
+        state.full_signal_load_id.fetch_add(1, Ordering::Relaxed);
+        *table = Arc::default();
+    }
     let previous = {
         let mut replay = state.replay.write().map_err(|e| e.to_string())?;
         std::mem::replace(&mut *replay, session_opt.map(Arc::new))

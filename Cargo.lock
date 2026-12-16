@@ -1067,6 +1067,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "encoding_rs_io"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fba3fe847045ecff794b9c138293a80db914678c453ad63fbf0c6a9eb6e00b22"
+dependencies = [
+ "encoding_rs",
+]
+
+[[package]]
 name = "endi"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3785,6 +3794,7 @@ dependencies = [
  "chrono",
  "csv",
  "encoding_rs",
+ "encoding_rs_io",
  "md5",
  "postgres",
  "regex",
@@ -3793,6 +3803,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "unicode-normalization",
 ]
 
@@ -3804,7 +3815,6 @@ dependencies = [
  "chrono",
  "csv",
  "dirs 6.0.0",
- "encoding_rs",
  "gtk",
  "rfd",
  "serde",

@@ -1,14 +1,18 @@
 //! History signal protocol, migrated from the Python client's signed API.
 //! Credentials are used only in memory and never included in exports or errors.
-use crate::{write_json, AnalysisResult};
+use crate::{
+    frames::{DeviceState, Frames},
+    ordered_rows::OrderedRows,
+    write_json, AnalysisResult,
+};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone};
 use reqwest::blocking::Client;
-use serde_json::{json, Map, Value};
+use serde_json::{json, value::RawValue, Map, Value};
 use std::{
-    collections::{hash_map::DefaultHasher, BTreeMap, HashMap},
+    collections::BTreeMap,
     fs,
-    hash::{Hash, Hasher},
+    io::{BufWriter, Write},
     path::Path,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -26,14 +30,16 @@ pub struct Endpoint {
 }
 impl Endpoint {
     pub fn map_folder(&self) -> &str {
-        self.map_subdir.as_deref().unwrap_or(match self.key.as_str() {
-            "cd_gw" | "cd_gdc" => "cd",
-            "gt_gw" | "gt_gdc" | "hsp" => "gz",
-            "nn_gw" | "nn_gdc" => "nn",
-            "zz_ty" => "ty",
-            "zz_test" => "test",
-            _ => "",
-        })
+        self.map_subdir
+            .as_deref()
+            .unwrap_or(match self.key.as_str() {
+                "cd_gw" | "cd_gdc" => "cd",
+                "gt_gw" | "gt_gdc" | "hsp" => "gz",
+                "nn_gw" | "nn_gdc" => "nn",
+                "zz_ty" => "ty",
+                "zz_test" => "test",
+                _ => "",
+            })
     }
 }
 
@@ -221,7 +227,7 @@ fn transport_failure(stage: &str, error: reqwest::Error) -> anyhow::Error {
     };
     anyhow::anyhow!("信号接口{stage}失败：{reason}")
 }
-fn response_json(stage: &str, response: reqwest::blocking::Response) -> Result<Value> {
+fn response_text(stage: &str, response: reqwest::blocking::Response) -> Result<String> {
     let status = response.status();
     let body = response
         .text()
@@ -233,6 +239,11 @@ fn response_json(stage: &str, response: reqwest::blocking::Response) -> Result<V
         }
         bail!("信号接口{stage} HTTP {}（{preview}）", status.as_u16())
     }
+    Ok(body)
+}
+
+fn response_json(stage: &str, response: reqwest::blocking::Response) -> Result<Value> {
+    let body = response_text(stage, response)?;
     serde_json::from_str(body.trim_start_matches('\u{feff}')).context("信号接口响应不是有效JSON")
 }
 /// Perform requests using the exact legacy signing rules; errors omit URLs and tokens.
@@ -248,7 +259,7 @@ pub fn fetch_with_progress(
     end: i64,
     progress: impl FnMut(String),
 ) -> Result<AnalysisResult> {
-    fetch_with_raw(endpoint, station, start, end, progress).map(|(result, _)| result)
+    download(endpoint, station, start, end, progress, |_| Ok(()))
 }
 
 /// Fetch historical signal snapshots and also return the merged raw JSON payload
@@ -258,8 +269,55 @@ pub fn fetch_with_raw(
     station: &str,
     start: i64,
     end: i64,
-    mut progress: impl FnMut(String),
+    progress: impl FnMut(String),
 ) -> Result<(AnalysisResult, Value)> {
+    let mut merged = Vec::new();
+    let result = download(endpoint, station, start, end, progress, |item| {
+        merged.push(serde_json::from_str(item.get())?);
+        Ok(())
+    })?;
+    let mut raw = Map::new();
+    raw.insert("data".into(), Value::Array(merged));
+    Ok((result, Value::Object(raw)))
+}
+
+/// Desktop export: retain only the current response chunk, and publish the raw
+/// file atomically after the last chunk and normalization have succeeded.
+pub fn fetch_to_file(
+    endpoint: &Endpoint,
+    station: &str,
+    start: i64,
+    end: i64,
+    progress: impl FnMut(String),
+    path: &Path,
+) -> Result<AnalysisResult> {
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    let mut writer = BufWriter::new(file.as_file_mut());
+    writer.write_all(br#"{"data":["#)?;
+    let mut first = true;
+    let result = download(endpoint, station, start, end, progress, |item| {
+        if !first {
+            writer.write_all(b",")?;
+        }
+        first = false;
+        serde_json::to_writer(&mut writer, &item)?;
+        Ok(())
+    })?;
+    writer.write_all(b"]}")?;
+    writer.flush()?;
+    drop(writer);
+    file.persist(path)?;
+    Ok(result)
+}
+
+fn download(
+    endpoint: &Endpoint,
+    station: &str,
+    start: i64,
+    end: i64,
+    mut progress: impl FnMut(String),
+    mut save_raw: impl FnMut(&RawValue) -> Result<()>,
+) -> Result<AnalysisResult> {
     if station.len() != 7 || !station.bytes().all(|b| b.is_ascii_digit()) {
         bail!("信号接口需要7位数字站码")
     }
@@ -343,7 +401,7 @@ pub fn fetch_with_raw(
             started.elapsed().as_secs_f64()
         ));
     }
-    let mut payloads = vec![];
+    let mut rows = OrderedRows::new()?;
     let total = chunks.len();
     for (index, (from, to)) in chunks.into_iter().enumerate() {
         let mut url = base.clone();
@@ -377,89 +435,153 @@ pub fn fetch_with_raw(
             to - from
         ));
         let started = Instant::now();
-        let payload = response_json(
+        let body = response_text(
             "拉取数据",
             request
                 .send()
                 .map_err(|error| transport_failure("分片请求", error))?,
         )?;
-        if !succeeded(&payload) {
-            bail!("信号接口分片返回失败")
-        }
+        let items =
+            chunk_items(body.trim_start_matches('\u{feff}')).context("无法解析历史信号分片")?;
         progress(format!(
             "历史信号 {}/{} 下载完成，耗时 {:.1} 秒",
             index + 1,
             total,
             started.elapsed().as_secs_f64()
         ));
-        payloads.push(payload);
+        for raw in items {
+            stage_raw(&mut rows, raw, station)?;
+            save_raw(raw)?;
+        }
     }
     progress("正在解析设备快照…".into());
     let started = Instant::now();
-    let result = normalize(&payloads, station)?;
+    let result = compose(rows, station)?;
     progress(format!(
         "设备快照解析完成：{} 帧，耗时 {:.1} 秒",
         result.frames.len(),
         started.elapsed().as_secs_f64()
     ));
-    let mut merged_data = Vec::new();
-    for payload in payloads {
-        if let Some(arr) = payload.get("data").and_then(Value::as_array) {
-            merged_data.extend(arr.iter().cloned());
-        } else if let Some(arr) = payload
-            .get("data")
-            .and_then(|d| {
-                ["records", "dataList", "list"]
-                    .iter()
-                    .find_map(|k| d.get(*k).and_then(Value::as_array))
-            })
-        {
-            merged_data.extend(arr.iter().cloned());
-        }
-    }
-    Ok((result, json!({ "data": merged_data })))
+    Ok(result)
 }
-// Borrow snapshots from the response: cloning a grouped response duplicates every
-// device map before normalization has even started.
-fn records<'a>(payload: &'a Value, station: &str) -> Vec<(&'a Value, String)> {
-    let data = &payload["data"];
-    let array = data.as_array().or_else(|| {
-        ["records", "dataList", "list"]
+
+const DATA_KEYS: [&str; 3] = ["records", "dataList", "list"];
+
+// Borrow array elements from the response body. Parsing a whole chunk as
+// Value would allocate a tree node and key string for every reported signal.
+fn chunk_items(body: &str) -> Result<Vec<&RawValue>> {
+    #[derive(serde::Deserialize)]
+    struct Envelope<'a> {
+        #[serde(default)]
+        code: Value,
+        #[serde(default)]
+        success: Value,
+        #[serde(borrow)]
+        data: Option<&'a RawValue>,
+    }
+    let envelope: Envelope = serde_json::from_str(body).context("信号接口响应不是有效JSON")?;
+    if !succeeded(&json!({"code":envelope.code,"success":envelope.success})) {
+        bail!("信号接口分片返回失败")
+    }
+    let Some(data) = envelope.data else {
+        return Ok(vec![]);
+    };
+    let array = if data.get().starts_with('{') {
+        let lists: BTreeMap<String, &RawValue> = serde_json::from_str(data.get())?;
+        DATA_KEYS
             .iter()
-            .find_map(|k| data[*k].as_array())
-    });
-    let mut result = vec![];
-    if let Some(array) = array {
-        for item in array {
-            if !item.is_object() {
-                continue;
-            }
-            if let Some(children) = item["dataList"].as_array() {
-                for child in children.iter().filter(|child| child.is_object()) {
-                    // Explicit empty/null station codes use the requested station,
-                    // whereas an absent child code inherits the enclosing yard.
-                    let code = if child.get("staCode").is_some() {
-                        record_station(child, station)
-                    } else {
-                        record_station(item, station)
-                    };
-                    result.push((child, code));
-                }
-            } else {
-                result.push((item, record_station(item, station)));
-            }
+            .filter_map(|key| lists.get(*key).copied())
+            .find(|v| v.get().starts_with('['))
+    } else {
+        data.get().starts_with('[').then_some(data)
+    };
+    match array {
+        Some(array) => Ok(serde_json::from_str(array.get())?),
+        None => Ok(vec![]),
+    }
+}
+
+type HistoryRows = OrderedRows<(String, String)>;
+
+// Some servers put the entire time range into one yard's dataList. Parse
+// one child at a time even for that shape, and keep its original raw bytes.
+fn stage_raw(rows: &mut HistoryRows, raw: &RawValue, station: &str) -> Result<()> {
+    if !raw.get().starts_with('{') {
+        return Ok(());
+    }
+    #[derive(serde::Deserialize)]
+    struct Group<'a> {
+        #[serde(rename = "staCode", default)]
+        station: Value,
+        #[serde(rename = "dataList", borrow)]
+        children: Option<&'a RawValue>,
+    }
+    let group: Group = serde_json::from_str(raw.get())?;
+    if let Some(children) = group.children.filter(|v| v.get().starts_with('[')) {
+        let children: Vec<&RawValue> = serde_json::from_str(children.get())?;
+        for child in children {
+            let record = serde_json::from_str(child.get())?;
+            stage_record(rows, &record, &group.station, station)?;
+        }
+    } else {
+        let record = serde_json::from_str(raw.get())?;
+        stage_record(rows, &record, &Value::Null, station)?;
+    }
+    Ok(())
+}
+
+fn stage_record(
+    rows: &mut HistoryRows,
+    record: &Value,
+    parent: &Value,
+    station: &str,
+) -> Result<()> {
+    if !record.is_object() {
+        return Ok(());
+    }
+    // A missing child station inherits the enclosing yard; explicit null
+    // or empty station codes refer to the requested station.
+    let code = match record.get("staCode").unwrap_or(parent) {
+        Value::String(code) if !code.trim().is_empty() => code.trim().to_owned(),
+        Value::Number(code) => code.to_string(),
+        _ => station.to_owned(),
+    };
+    if code == station
+        || (station.len() == 7
+            && code.len() == 9
+            && code.starts_with(station)
+            && code.bytes().all(|b| b.is_ascii_digit()))
+    {
+        if let Some(time) = record_time(record) {
+            rows.push((time, code), record)?;
         }
     }
-    result
+    Ok(())
 }
-fn record_station(record: &Value, fallback: &str) -> String {
-    match record.get("staCode") {
-        Some(Value::String(code)) if !code.trim().is_empty() => code.trim().to_owned(),
-        Some(Value::Number(code)) => code.to_string(),
-        _ => fallback.to_owned(),
+
+fn record_time(record: &Value) -> Option<String> {
+    let mut ts = ["time", "timeStamp", "timestamp", "ver_no", "ts", "timeSec"]
+        .iter()
+        .find_map(|k| {
+            record[*k]
+                .as_f64()
+                .or_else(|| record[*k].as_str().and_then(|s| s.parse().ok()))
+        })?;
+    if ts > 10_000_000_000.0 {
+        ts /= 1000.0
     }
+    if !ts.is_finite() {
+        return None;
+    }
+    let dt = DateTime::from_timestamp_millis((ts * 1000.0) as i64)?;
+    Some(
+        dt.with_timezone(&FixedOffset::east_opt(28800).unwrap())
+            .format("%Y-%m-%d %H:%M:%S%.3f")
+            .to_string(),
+    )
 }
-fn state_map(record: &Value, keys: &[&str]) -> Map<String, Value> {
+
+fn state_map(record: &Value, keys: &[&str]) -> Vec<(String, i64)> {
     for key in keys {
         let parsed;
         let value = if let Some(raw) = record[*key].as_str() {
@@ -474,53 +596,46 @@ fn state_map(record: &Value, keys: &[&str]) -> Map<String, Value> {
                 .filter_map(|(k, v)| {
                     v.as_i64()
                         .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                        .map(|n| (k.clone(), json!(n)))
+                        .map(|n| (k.clone(), n))
                 })
                 .collect();
         }
     }
-    Map::new()
+    Vec::new()
 }
+
 /// Normalize heterogeneous API payloads, retaining same-time distinct snapshots.
 pub fn normalize(payloads: &[Value], station: &str) -> Result<AnalysisResult> {
-    let mut frames = vec![];
-    let mut devices = BTreeMap::new();
-    // Store frame indices behind compact hashes, verifying equality on collisions.
-    // Keeping serialized JSON strings here used another full replay's worth of RAM.
-    let mut seen: HashMap<u64, Vec<usize>> = HashMap::new();
-    for (record, code) in payloads.iter().flat_map(|p| records(p, station)) {
-        if code != station
-            && !(station.len() == 7
-                && code.len() == 9
-                && code.starts_with(station)
-                && code.bytes().all(|b| b.is_ascii_digit()))
+    let mut rows = OrderedRows::new()?;
+    for payload in payloads {
+        let data = &payload["data"];
+        if let Some(items) = data
+            .as_array()
+            .or_else(|| DATA_KEYS.iter().find_map(|key| data[*key].as_array()))
         {
-            continue;
+            for item in items {
+                if let Some(children) = item["dataList"].as_array() {
+                    for child in children {
+                        stage_record(&mut rows, child, &item["staCode"], station)?;
+                    }
+                } else {
+                    stage_record(&mut rows, item, &Value::Null, station)?;
+                }
+            }
         }
-        let Some(mut ts) = ["time", "timeStamp", "timestamp", "ver_no", "ts", "timeSec"]
-            .iter()
-            .find_map(|k| {
-                record[*k]
-                    .as_f64()
-                    .or_else(|| record[*k].as_str().and_then(|s| s.parse().ok()))
-            })
-        else {
-            continue;
-        };
-        if ts > 10_000_000_000.0 {
-            ts /= 1000.0
-        }
-        if !ts.is_finite() {
-            continue;
-        }
-        let Some(dt) = DateTime::from_timestamp_millis((ts * 1000.0) as i64) else {
-            continue;
-        };
-        let time = dt
-            .with_timezone(&FixedOffset::east_opt(28800).unwrap())
-            .format("%Y-%m-%d %H:%M:%S%.3f")
-            .to_string();
-        let mut states = Map::new();
+    }
+    compose(rows, station)
+}
+
+fn compose(rows: HistoryRows, station: &str) -> Result<AnalysisResult> {
+    let mut frames = Frames::default();
+    let mut devices = BTreeMap::new();
+    let mut latest_by_yard = BTreeMap::new();
+    let mut same_time = Vec::new();
+    let mut rows = rows.sorted::<Value>()?.peekable();
+    while let Some(row) = rows.next() {
+        let ((time, code), record) = row?;
+        let mut states = BTreeMap::new();
         for (kind, keys) in [
             (
                 "signal",
@@ -537,80 +652,57 @@ pub fn normalize(payloads: &[Value], station: &str) -> Result<AnalysisResult> {
                 &["railValueMap", "railwayValMap", "railValMap"][..],
             ),
         ] {
-            for (name, value) in state_map(record, keys) {
-                let id = format!("{kind}:{}", snapshot_identity(&code, &name, false));
+            for (name, value) in state_map(&record, keys) {
+                let id = format!("{kind}:{}", snapshot_identity(&code, &name));
                 devices
                     .entry(id.clone())
                     .or_insert_with(|| json!({"id":id,"kind":kind,"name":name,"station":code}));
-                states.insert(id,json!({"code":value,"quality":if kind=="signal"&&value==0 {"unknown"}else{"known"},"conflict":false}));
+                states.insert(id, DeviceState::server(kind, value));
             }
         }
-        let occupy = state_map(record, &["switchOccupyMap", "switchOccupyValMap"]);
-        for (name, value) in occupy {
-            let id = format!("switch:{}", snapshot_identity(&code, &name, false));
+        for (name, value) in state_map(&record, &["switchOccupyMap", "switchOccupyValMap"]) {
+            let id = format!("switch:{}", snapshot_identity(&code, &name));
             devices
                 .entry(id.clone())
                 .or_insert_with(|| json!({"id":id,"kind":"switch","name":name,"station":code}));
-            let state = states
+            states
                 .entry(id)
-                .or_insert_with(|| json!({"code":null,"quality":"unknown","conflict":false}));
-            state
-                .as_object_mut()
-                .unwrap()
-                .insert("occupy".into(), value);
+                .or_insert_with(|| DeviceState::new(None, false))
+                .occupy = Some(value);
         }
-        let frame = json!({"time":time,"logTime":time,"kind":"full","sourceFormat":"signal_api","station":code,"stationCode":code,"states":states});
-        let mut hasher = DefaultHasher::new();
-        frame.hash(&mut hasher);
-        let indices = seen.entry(hasher.finish()).or_default();
-        if !indices.iter().any(|index| frames[*index] == frame) {
-            indices.push(frames.len());
-            frames.push(frame);
+
+        // Overlapping chunks may repeat an earlier update after a distinct one.
+        // Deduplicate within this (time, yard) only, preserving the last distinct update.
+        if !same_time.contains(&states) {
+            same_time.push(states);
         }
+        let next_yard = rows
+            .peek()
+            .and_then(|row| row.as_ref().ok())
+            .filter(|((next, _), _)| next == &time)
+            .map(|((_, yard), _)| yard);
+        if next_yard == Some(&code) {
+            continue;
+        }
+        latest_by_yard.insert(code.clone(), same_time.pop().expect("current yard update"));
+        same_time.clear();
+        if next_yard.is_some() {
+            continue;
+        }
+        // Replace just the updated yards. Feed borrowed samples to the series
+        // without ever cloning a composed all-yard map.
+        let meta = json!({"time":time,"logTime":time,"kind":"full","sourceFormat":"signal_api",
+            "sourceStation":code,"station":station,"stationCode":station});
+        frames.push(
+            meta,
+            latest_by_yard
+                .values()
+                .flat_map(|yard| yard.iter().map(|(id, &state)| (id.as_str(), state))),
+        );
     }
     if frames.is_empty() {
         bail!("信号接口未返回当前站的有效快照")
     }
-    frames.sort_by(|a, b| {
-        (a["time"].as_str(), a["station"].as_str())
-            .cmp(&(b["time"].as_str(), b["station"].as_str()))
-    });
-    // Each API record is a complete snapshot of one yard, not of the entire
-    // seven-digit station. Replace only that yard while retaining other yards.
-    let mut latest_by_yard: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
-    let mut composed = Vec::with_capacity(frames.len());
-    let mut frames = frames.into_iter().peekable();
-    while let Some(mut frame) = frames.next() {
-        let yard = frame["station"].as_str().unwrap_or_default().to_owned();
-        let states = match frame["states"].take() {
-            Value::Object(states) => states,
-            _ => Map::new(),
-        };
-        latest_by_yard.insert(yard, states);
-        // All same-time yard updates contribute to one composed frame. Build it
-        // only after the last yard instead of cloning then discarding each map.
-        if frames
-            .peek()
-            .is_some_and(|next| next["time"] == frame["time"])
-        {
-            continue;
-        }
-        frame["states"] = Value::Object(
-            latest_by_yard
-                .values()
-                .flat_map(|states| {
-                    states
-                        .iter()
-                        .map(|(key, value)| (key.clone(), value.clone()))
-                })
-                .collect(),
-        );
-        frame["sourceStation"] = frame["station"].clone();
-        frame["station"] = json!(station);
-        frame["stationCode"] = json!(station);
-        composed.push(frame);
-    }
-    let frames = composed;
     Ok(AnalysisResult {
         summary: json!({"frames":frames.len(),"devices":devices.len(),"anomalies":0,"routeAnalysisAvailable":false,"limitation":"Rust版尚未迁移完整拓扑进路推断","source":"signal_api"}),
         frames,
@@ -619,7 +711,7 @@ pub fn normalize(payloads: &[Value], station: &str) -> Result<AnalysisResult> {
 }
 /// Read the original application's snapshot CSV, composing the latest state of
 /// every yard at each timestamp. Also accepts this Rust version's long CSV form.
-pub fn load_frame_state_maps(path: &Path, station: &str) -> Result<Vec<Value>> {
+pub fn load_frame_state_maps(path: &Path, station: &str) -> Result<Frames> {
     let mut reader = csv::Reader::from_path(path)
         .with_context(|| format!("无法读取设备快照：{}", path.display()))?;
     let headers = reader.headers()?.clone();
@@ -635,16 +727,13 @@ pub fn load_frame_state_maps(path: &Path, station: &str) -> Result<Vec<Value>> {
         long_form || station_column.is_some(),
         "设备快照缺少 station_code 列"
     );
-    let mut snapshots: BTreeMap<(String, String), (Map<String, Value>, String)> = BTreeMap::new();
+    // Index consecutive blocks, not cells. A long CSV can have millions of
+    // records, but normally only one block per time and yard.
+    let mut blocks: Vec<((String, String), csv::Position, usize)> = Vec::new();
+    let mut row = csv::StringRecord::new();
     let mut no_white_band_stations = std::collections::BTreeSet::new();
-    for row in reader.records() {
-        let row = row?;
-        let field = |name: &str| {
-            column(name)
-                .and_then(|index| row.get(index))
-                .unwrap_or("")
-                .trim()
-        };
+    while reader.read_record(&mut row)? {
+        let field = |name: &str| column(name).and_then(|i| row.get(i)).unwrap_or("").trim();
         let time = row.get(time_column).unwrap_or("").trim();
         let yard = station_column
             .and_then(|index| row.get(index))
@@ -656,104 +745,124 @@ pub fn load_frame_state_maps(path: &Path, station: &str) -> Result<Vec<Value>> {
         if field("station_name").contains("机务段") && field("source_kind") != "raw_interop" {
             no_white_band_stations.insert(yard.to_owned());
         }
-        let source = if field("source_kind") == "raw_interop" {
-            "record"
-        } else {
-            "signal_api"
-        };
-        if long_form {
-            let code = field("state").parse::<i64>().ok();
-            let occupy = field("occupy").parse::<i64>().ok();
-            if code.is_none() && occupy.is_none() {
-                continue;
-            }
-            let id = field("device");
-            if id.is_empty() {
-                continue;
-            }
-            let entry = snapshots
-                .entry((time.to_owned(), yard.to_owned()))
-                .or_insert_with(|| (Map::new(), source.to_owned()));
-            let mut state = json!({"code":code,"quality":if code.is_some() {"known"} else {"unknown"},"conflict":false});
-            if let Some(occupy) = occupy {
-                state["occupy"] = json!(occupy);
-            }
-            entry.0.insert(id.to_owned(), state);
+        if long_form
+            && (field("device").is_empty()
+                || (field("state").parse::<i64>().is_err()
+                    && field("occupy").parse::<i64>().is_err()))
+        {
             continue;
         }
-        let mut states = Map::new();
-        for (kind, name) in [
-            ("signal", "signal_value_map"),
-            ("switch", "switch_value_map"),
-            ("track", "rail_value_map"),
-        ] {
-            let values: Value = serde_json::from_str(field(name)).unwrap_or(Value::Null);
-            for (name, value) in values.as_object().into_iter().flatten() {
+        let pos = row.position().context("设备快照缺少记录位置")?;
+        if let Some(((last_time, last_yard), start, count)) = blocks.last_mut() {
+            if last_time == time
+                && last_yard == yard
+                && start.record() + *count as u64 == pos.record()
+            {
+                *count += 1;
+                continue;
+            }
+        }
+        blocks.push(((time.to_owned(), yard.to_owned()), pos.clone(), 1));
+    }
+    blocks.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut blocks = blocks.into_iter().peekable();
+    let mut latest_by_yard = BTreeMap::new();
+    let mut frames = Frames::default();
+    let mut states = BTreeMap::new();
+    let mut source = "signal_api";
+    while let Some(((time, yard), position, count)) = blocks.next() {
+        if reader.position().byte() != position.byte() {
+            reader.seek(position)?;
+        }
+        for _ in 0..count {
+            anyhow::ensure!(reader.read_record(&mut row)?, "设备快照读取不完整");
+            let field = |name: &str| column(name).and_then(|i| row.get(i)).unwrap_or("").trim();
+            if !long_form || states.is_empty() {
+                source = if field("source_kind") == "raw_interop" {
+                    "record"
+                } else {
+                    "signal_api"
+                };
+            }
+            if long_form {
+                let code = field("state").parse::<i64>().ok();
+                let occupy = field("occupy").parse::<i64>().ok();
+                let id = field("device");
+                if !id.is_empty() && (code.is_some() || occupy.is_some()) {
+                    let mut state = DeviceState::new(code, false);
+                    state.occupy = occupy;
+                    let id = if id.contains(':') {
+                        id.to_owned()
+                    } else {
+                        format!("{}:{id}", field("kind"))
+                    };
+                    states.insert(id, state);
+                }
+                continue;
+            }
+            states.clear();
+            for (kind, name) in [
+                ("signal", "signal_value_map"),
+                ("switch", "switch_value_map"),
+                ("track", "rail_value_map"),
+            ] {
+                let values: Value = serde_json::from_str(field(name)).unwrap_or(Value::Null);
+                for (name, value) in values.as_object().into_iter().flatten() {
+                    let Some(value) = value
+                        .as_i64()
+                        .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+                    else {
+                        continue;
+                    };
+                    let identity = snapshot_identity(&yard, name);
+                    states.insert(
+                        format!("{kind}:{identity}"),
+                        DeviceState::new(Some(value), false),
+                    );
+                }
+            }
+            let occupy: Value =
+                serde_json::from_str(field("switch_occupy_map")).unwrap_or(Value::Null);
+            for (name, value) in occupy.as_object().into_iter().flatten() {
                 let Some(value) = value
                     .as_i64()
                     .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
                 else {
                     continue;
                 };
-                let identity = snapshot_identity(yard, name, source == "record");
-                states.insert(
-                    format!("{kind}:{identity}"),
-                    json!({"code":value,"quality":"known","conflict":false}),
-                );
+                let identity = snapshot_identity(&yard, name);
+                states
+                    .entry(format!("switch:{identity}"))
+                    .or_insert_with(|| DeviceState::new(None, false))
+                    .occupy = Some(value);
             }
         }
-        let occupy: Value = serde_json::from_str(field("switch_occupy_map")).unwrap_or(Value::Null);
-        for (name, value) in occupy.as_object().into_iter().flatten() {
-            let Some(value) = value
-                .as_i64()
-                .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
-            else {
-                continue;
-            };
-            let identity = snapshot_identity(yard, name, source == "record");
-            let state = states
-                .entry(format!("switch:{identity}"))
-                .or_insert_with(|| json!({"code":null,"quality":"unknown","conflict":false}));
-            state
-                .as_object_mut()
-                .unwrap()
-                .insert("occupy".into(), json!(value));
-        }
-        snapshots.insert(
-            (time.to_owned(), yard.to_owned()),
-            (states, source.to_owned()),
-        );
-    }
-    let mut latest_by_yard = BTreeMap::new();
-    let mut by_time = BTreeMap::new();
-    let mut snapshots = snapshots.into_iter().peekable();
-    while let Some(((time, yard), (states, source))) = snapshots.next() {
-        latest_by_yard.insert(yard, states);
-        if snapshots
+        if blocks
             .peek()
-            .is_some_and(|((next_time, _), _)| next_time == &time)
+            .is_some_and(|((t, y), _, _)| *t == time && *y == yard)
         {
             continue;
         }
-        let states: Map<String, Value> = latest_by_yard
-            .values()
-            .flat_map(|states| {
-                states
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.clone()))
-            })
-            .collect();
-        by_time.insert(
-            time.clone(),
-            json!({"time":time,"logTime":time,"kind":"full",
-            "sourceFormat":source,"station":station,"stationCode":station,"states":states,
-            "noWhiteBandStations":no_white_band_stations}),
+        if long_form && states.is_empty() {
+            continue;
+        }
+        latest_by_yard.insert(yard, std::mem::take(&mut states));
+        if blocks.peek().is_some_and(|((t, _), _, _)| *t == time) {
+            continue;
+        }
+        let meta = json!({"time":time,"logTime":time,"kind":"full","sourceFormat":source,
+            "station":station,"stationCode":station,"noWhiteBandStations":no_white_band_stations});
+        frames.push(
+            meta,
+            latest_by_yard
+                .values()
+                .flat_map(|yard| yard.iter().map(|(id, &state)| (id.as_str(), state))),
         );
     }
-    Ok(by_time.into_values().collect())
+    Ok(frames)
 }
-fn snapshot_identity(yard: &str, name: &str, raw: bool) -> String {
-    if name.starts_with(yard) || name.contains('|') || (raw && yard.ends_with("00")) {
+fn snapshot_identity(yard: &str, name: &str) -> String {
+    if name.starts_with(yard) || name.contains('|') {
         name.to_owned()
     } else {
         format!("{yard}|{name}")
@@ -764,33 +873,5 @@ pub fn write_result(result: &AnalysisResult, output: &Path) -> Result<()> {
     fs::create_dir_all(output)?;
     write_json(&output.join("replay.json"), result, false)?;
     write_json(&output.join("summary.json"), &result.summary, true)?;
-    let mut csv = csv::Writer::from_path(output.join("frame_state_maps.csv"))?;
-    csv.write_record(["frame", "time", "device", "kind", "name", "state", "occupy"])?;
-    let devices: Vec<_> = result
-        .devices
-        .iter()
-        .map(|device| {
-            (
-                device["id"].as_str().unwrap_or_default(),
-                device["kind"].as_str().unwrap_or_default(),
-                device["name"].as_str().unwrap_or_default(),
-            )
-        })
-        .collect();
-    for (index, frame) in result.frames.iter().enumerate() {
-        let index = index.to_string();
-        let time = frame["time"].as_str().unwrap_or_default();
-        for &(id, kind, name) in &devices {
-            let state = &frame["states"][id];
-            let code = state["code"].as_i64();
-            let occupy = state["occupy"].as_i64();
-            if code.is_some() || occupy.is_some() {
-                let code = code.map(|value| value.to_string()).unwrap_or_default();
-                let occupy = occupy.map(|value| value.to_string()).unwrap_or_default();
-                csv.write_record([index.as_str(), time, id, kind, name, &code, &occupy])?;
-            }
-        }
-    }
-    csv.flush()?;
-    Ok(())
+    crate::frames::write_csv(result, output, crate::frames::CsvFormat::History)
 }

@@ -66,7 +66,7 @@ fn issue(
 fn diagnostics(options: &AnalysisOptions, result: &AnalysisResult) -> Vec<Value> {
     let mapped = map_signals(options);
     let mut issues = vec![];
-    let times: Vec<_> = result.frames.iter().map(moment).collect();
+    let times: Vec<_> = result.frames.metadata.iter().map(moment).collect();
     for device in &result.devices {
         let id = device["id"].as_str().unwrap_or_default();
         let kind = device["kind"].as_str().unwrap_or_default();
@@ -74,17 +74,18 @@ fn diagnostics(options: &AnalysisOptions, result: &AnalysisResult) -> Vec<Value>
         let name = device["name"].as_str().unwrap_or_default();
         let signal_mapped = device["code"].as_str().is_some_and(|s| !s.is_empty())
             || mapped.contains(&(station.into(), name.into()));
+        let series = result.frames.states.get(id);
         let mut prior = None;
         let mut pending = None;
         let mut last = None;
         let mut toggles = VecDeque::new();
-        for (index, frame) in result.frames.iter().enumerate() {
+        for (index, frame) in result.frames.metadata.iter().enumerate() {
+            let state = series.and_then(|s| s.at(index));
             let frame_station = frame["stationCode"]
                 .as_str()
                 .or_else(|| frame["station"].as_str())
                 .unwrap_or(station);
-            if !station.is_empty() && frame_station != station && frame["states"].get(id).is_none()
-            {
+            if !station.is_empty() && frame_station != station && state.is_none() {
                 continue;
             }
             if !["yd", "tdcs", "signal_api"]
@@ -94,7 +95,7 @@ fn diagnostics(options: &AnalysisOptions, result: &AnalysisResult) -> Vec<Value>
             }
             let Some(time) = times[index] else { continue };
             last = Some((index, time));
-            let Some(raw) = frame["states"][id]["code"].as_i64() else {
+            let Some(raw) = state.and_then(|s| s.code) else {
                 continue;
             };
             let value = if kind == "signal" {
@@ -126,7 +127,7 @@ fn diagnostics(options: &AnalysisOptions, result: &AnalysisResult) -> Vec<Value>
                             issues.push(issue(
                                 category,
                                 device,
-                                &result.frames,
+                                &result.frames.metadata,
                                 toggles[0].0,
                                 index,
                                 format!(
@@ -145,7 +146,7 @@ fn diagnostics(options: &AnalysisOptions, result: &AnalysisResult) -> Vec<Value>
                         issues.push(issue(
                             "未知信号值",
                             device,
-                            &result.frames,
+                            &result.frames.metadata,
                             index,
                             index,
                             value.to_string(),
@@ -165,7 +166,7 @@ fn diagnostics(options: &AnalysisOptions, result: &AnalysisResult) -> Vec<Value>
                             issues.push(issue(
                                 "道岔转换超时",
                                 device,
-                                &result.frames,
+                                &result.frames.metadata,
                                 first,
                                 index,
                                 format!("持续{:.3}秒", (time - start) as f64 / 1000.0),
@@ -176,7 +177,7 @@ fn diagnostics(options: &AnalysisOptions, result: &AnalysisResult) -> Vec<Value>
                         issues.push(issue(
                             "未知道岔值",
                             device,
-                            &result.frames,
+                            &result.frames.metadata,
                             index,
                             index,
                             value.to_string(),
@@ -193,7 +194,7 @@ fn diagnostics(options: &AnalysisOptions, result: &AnalysisResult) -> Vec<Value>
                         issues.push(issue(
                             "未知轨道值",
                             device,
-                            &result.frames,
+                            &result.frames.metadata,
                             index,
                             index,
                             value.to_string(),
@@ -221,7 +222,7 @@ fn diagnostics(options: &AnalysisOptions, result: &AnalysisResult) -> Vec<Value>
                 issues.push(issue(
                     category,
                     device,
-                    &result.frames,
+                    &result.frames.metadata,
                     first,
                     last,
                     format!("已持续至少{:.3}秒", (end - start) as f64 / 1000.0),
@@ -274,28 +275,21 @@ pub fn augment(options: &AnalysisOptions, result: &mut AnalysisResult) -> Result
         ])?;
         let first = issue["startFrame"].as_u64().unwrap_or(0) as usize;
         let last = issue["endFrame"].as_u64().unwrap_or(0) as usize;
-        for frame in result.frames.iter_mut().take(last + 1).skip(first) {
+        let device = issue["device"].as_str().unwrap_or_default();
+        let metadata = &result.frames.metadata;
+        let series = result.frames.states.get(device);
+        let indices = (first..=last).filter(|&index| {
+            let frame = &metadata[index];
             let station = frame["stationCode"]
                 .as_str()
                 .or_else(|| frame["station"].as_str());
-            if station.is_some_and(|s| {
+            !station.is_some_and(|s| {
                 issue["station"]
                     .as_str()
                     .is_some_and(|expected| s != expected)
-            }) && frame["states"]
-                .get(issue["device"].as_str().unwrap_or_default())
-                .is_none()
-            {
-                continue;
-            }
-            if !frame["anomalies"].is_array() {
-                frame["anomalies"] = json!([])
-            }
-            frame["anomalies"]
-                .as_array_mut()
-                .unwrap()
-                .push(issue.clone());
-        }
+            }) || series.is_some_and(|s| s.at(index).is_some())
+        });
+        result.frames.issues.add(issue, indices);
     }
     writer.flush()?;
     result.summary["anomalies"] =
