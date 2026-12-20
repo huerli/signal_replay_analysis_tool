@@ -11,7 +11,8 @@ export function initUpdaterUI() {
     if (progressCallback) progressCallback(event.payload || {});
   }).catch(() => {});
 
-  const updaterDialog = window.ToolboxUpdaterDialog.create({
+  window.ToolboxUpdaterDialog.create({
+    trigger: triggerBtn,
     appName: '铁路信号进路分析器',
     check: () => invoke('check_update'),
     download: async (version, onProgress) => {
@@ -28,5 +29,4 @@ export function initUpdaterUI() {
       invoke('install_update', { version, installerPath }),
   });
 
-  triggerBtn.addEventListener('click', () => updaterDialog.open());
 }

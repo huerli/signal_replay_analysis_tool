@@ -245,6 +245,44 @@
 
     var externalMode = Boolean(opts.externalMode);
     var activeRunId = 0;
+    var trigger = opts.trigger;
+    var startupTimer;
+    var originalTrigger;
+
+    function renderTrigger() {
+      if (!trigger) return;
+      var offered = state.supported && state.latestVersion &&
+        ['available', 'downloading', 'ready', 'installing'].includes(state.status);
+      if (!offered) {
+        if (originalTrigger) {
+          trigger.replaceChildren(...originalTrigger.children);
+          trigger.hidden = originalTrigger.hidden;
+          trigger.classList.remove('tbu-has-update');
+          for (var name of ['title', 'aria-label']) {
+            var value = originalTrigger[name];
+            if (value === null) trigger.removeAttribute(name);
+            else trigger.setAttribute(name, value);
+          }
+          originalTrigger = null;
+        }
+        return;
+      }
+      if (!originalTrigger) {
+        originalTrigger = {
+          children: Array.from(trigger.childNodes),
+          hidden: trigger.hidden,
+          title: trigger.getAttribute('title'),
+          'aria-label': trigger.getAttribute('aria-label'),
+        };
+        trigger.replaceChildren(document.createElement('span'));
+        trigger.classList.add('tbu-has-update');
+        trigger.hidden = false;
+      }
+      var label = state.status === 'ready' ? '安装' : '新版本';
+      trigger.firstChild.textContent = label + ' v' + state.latestVersion;
+      trigger.title = '检测到新版本 v' + state.latestVersion + '，点击查看更新';
+      trigger.setAttribute('aria-label', trigger.title);
+    }
 
     function isBusy() {
       return state.status === 'checking' || state.status === 'downloading' || state.status === 'installing';
@@ -408,7 +446,7 @@
     function render() {
       // Compact summary strip
       el.curVer.textContent = state.currentVersion ? 'v' + state.currentVersion : '—';
-      var showLatest = Boolean(state.latestVersion && state.latestVersion !== state.currentVersion);
+      var showLatest = Boolean(state.latestVersion && state.latestVersion !== state.currentVersion && state.status !== 'up-to-date');
       el.verArrow.classList.toggle('tbu-hidden', !showLatest);
       el.latestVer.classList.toggle('tbu-hidden', !showLatest);
       el.latestVer.textContent = state.latestVersion ? 'v' + state.latestVersion : '—';
@@ -432,16 +470,16 @@
           break;
         case 'up-to-date':
           setStatusPill('ok', '已是最新');
-          setBanner('ok', '当前版本 v' + (state.currentVersion || '') + ' 已是最新版本，无需更新。', false);
+          setBanner('ok', '当前版本 v' + (state.currentVersion || '') + ' 无需更新，当前平台暂无更高版本。', false);
           break;
         case 'no_release':
-          setStatusPill('', '暂无发行版');
-          setBanner('', '更新服务器暂未发布任何安装包版本。', false);
+          setStatusPill('', '暂无当前平台包');
+          setBanner('', '暂时没有适用于当前系统和架构的正式安装包。', false);
           break;
         case 'available':
           if (state.supported) {
             setStatusPill('accent', '发现新版本');
-            setBanner('accent', '发现新版本 v' + state.latestVersion + '，支持当前平台并发分片下载与自动安装。', false);
+            setBanner('accent', '检测到新版本 v' + state.latestVersion + '，这是当前平台最新可用的安装包。', false);
           } else {
             setStatusPill('warn', '暂无当前平台包');
             setBanner('warn', state.error || '发现新版本 v' + state.latestVersion + '，但当前平台暂未提供安装包，可前往发布页查看。', false);
@@ -471,6 +509,14 @@
           setBanner('accent', installMsg, true);
           break;
         }
+        case 'installed':
+          setStatusPill('ok', '已安装');
+          setBanner('ok', state.installMessage, false);
+          break;
+        case 'service-pending':
+          setStatusPill('warn', '等待服务恢复');
+          setBanner('warn', state.installMessage, false);
+          break;
         case 'error':
           setStatusPill('danger', '更新失败');
           setBanner('danger', state.error || '更新操作失败，请稍后重试。', false);
@@ -540,6 +586,7 @@
         el.btnPrimary.dataset.action = '';
       }
 
+      renderTrigger();
       emitStateChange();
     }
 
@@ -558,6 +605,9 @@
       if (isBusy()) return;
       var runId = ++activeRunId;
       state.status = 'checking';
+      state.latestVersion = '';
+      state.supported = false;
+      state.notes = state.notesHtml = state.assetName = state.publishedAt = state.releaseUrl = '';
       state.error = '';
       state.progress = null;
       state.installerPath = '';
@@ -675,7 +725,13 @@
       state.error = '';
       render();
       try {
-        await opts.install({ version: state.latestVersion, installerPath: state.installerPath });
+        var result = await opts.install({ version: state.latestVersion, installerPath: state.installerPath });
+        if (runId === activeRunId && result && (result.status === 'installed' || result.status === 'service-pending')) {
+          state.status = result.status;
+          state.installMessage = result.message;
+          state.installerPath = '';
+          render();
+        }
       } catch (err) {
         if (runId !== activeRunId) return;
         state.status = 'error';
@@ -694,7 +750,7 @@
       var shouldCheck = o.forceCheck || (!externalMode
         ? (state.status === 'idle' || state.status === 'up-to-date' || state.status === 'no_release' || state.status === 'error')
         : (state.status === 'idle' || state.status === 'up-to-date' || state.status === 'error'));
-      if (shouldCheck && !o.skipCheck) {
+      if (shouldCheck && !o.skipCheck && !isBusy() && state.status !== 'ready') {
         void doCheck();
       }
     }
@@ -801,6 +857,15 @@
     });
 
     render();
+    if (trigger) {
+      trigger.addEventListener('click', open);
+      // External hosts own their schedules and user preferences.
+      if (!externalMode && !opts.autoCheck) {
+        startupTimer = setTimeout(function () {
+          if (state.status === 'idle') void doCheck();
+        }, 2500);
+      }
+    }
 
     return {
       dialog: dlg,
@@ -810,6 +875,14 @@
       applyExternalState: applyExternalState,
       getState: function () { return Object.assign({}, state); },
       destroy: function () {
+        clearTimeout(startupTimer);
+        ++activeRunId;
+        if (trigger) {
+          trigger.removeEventListener('click', open);
+          state.status = 'idle';
+          renderTrigger();
+          trigger = null;
+        }
         if (dlg.open) dlg.close();
         dlg.remove();
       },

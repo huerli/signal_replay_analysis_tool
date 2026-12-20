@@ -1,6 +1,31 @@
 /* Unified update check / chunked download / install dialog for all tool_box apps.
  * Zero-specificity defaults on :where(dialog.tbu-dialog) ensure host app theme mappings always win.
  */
+button.tbu-update-entry[hidden] { display: none !important; }
+button.tbu-has-update {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  white-space: nowrap;
+  color: inherit;
+  font-weight: 600;
+  border-color: #16a085;
+  background: rgba(22, 160, 133, .12);
+}
+button.tbu-has-update::before {
+  content: "";
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #16a085;
+}
+@media (max-width: 640px) {
+  button.tbu-has-update > span { display: none; }
+  button.tbu-has-update { min-width: 30px; }
+}
+
 :where(dialog.tbu-dialog) {
   --tbu-bg: #ffffff;
   --tbu-surface: #f5f7fa;
