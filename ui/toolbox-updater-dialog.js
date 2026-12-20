@@ -244,15 +244,23 @@
     };
 
     var externalMode = Boolean(opts.externalMode);
+    var destroyed = false;
     var activeRunId = 0;
+    var autoCheckReadId = 0;
+    // A supported installer can be older than this client. Only an explicit
+    // upgrade offer may survive a failed download or installation for retry.
+    var offeredVersion = '';
     var trigger = opts.trigger;
     var startupTimer;
     var originalTrigger;
 
+    function canUpgrade() {
+      return Boolean(state.supported && offeredVersion && offeredVersion === state.latestVersion);
+    }
+
     function renderTrigger() {
       if (!trigger) return;
-      var offered = state.supported && state.latestVersion &&
-        ['available', 'downloading', 'ready', 'installing'].includes(state.status);
+      var offered = canUpgrade() && state.status !== 'idle';
       if (!offered) {
         if (originalTrigger) {
           trigger.replaceChildren(...originalTrigger.children);
@@ -444,9 +452,11 @@
     }
 
     function render() {
+      if (destroyed) return;
       // Compact summary strip
       el.curVer.textContent = state.currentVersion ? 'v' + state.currentVersion : '—';
-      var showLatest = Boolean(state.latestVersion && state.latestVersion !== state.currentVersion && state.status !== 'up-to-date');
+      var showLatest = Boolean(state.latestVersion && state.latestVersion !== state.currentVersion &&
+        (state.status === 'available' || canUpgrade()));
       el.verArrow.classList.toggle('tbu-hidden', !showLatest);
       el.latestVer.classList.toggle('tbu-hidden', !showLatest);
       el.latestVer.textContent = state.latestVersion ? 'v' + state.latestVersion : '—';
@@ -545,7 +555,7 @@
       el.btnRelease.classList.toggle('tbu-hidden', !hasReleaseLink || state.status === 'downloading' || state.status === 'installing');
       el.btnRelease.disabled = state.status === 'installing';
 
-      var hasInstaller = Boolean(state.installerPath && (state.status === 'ready' || state.status === 'error'));
+      var hasInstaller = Boolean(canUpgrade() && state.installerPath && (state.status === 'ready' || state.status === 'error'));
       var canReveal = Boolean(typeof opts.revealInstaller === 'function' && hasInstaller);
       el.btnReveal.classList.toggle('tbu-hidden', !canReveal);
       el.btnReveal.disabled = state.status === 'installing';
@@ -556,7 +566,7 @@
       el.btnCancel.disabled = state.cancelling;
 
       // Primary action button
-      if (state.status === 'available' && state.supported) {
+      if (state.status === 'available' && canUpgrade()) {
         el.btnPrimary.classList.remove('tbu-hidden');
         el.btnPrimary.disabled = false;
         el.btnPrimary.textContent = '下载更新';
@@ -566,7 +576,7 @@
         el.btnPrimary.disabled = false;
         el.btnPrimary.textContent = '退出并安装';
         el.btnPrimary.dataset.action = 'install';
-      } else if (state.status === 'error' && state.latestVersion && state.supported) {
+      } else if (state.status === 'error' && canUpgrade()) {
         el.btnPrimary.classList.remove('tbu-hidden');
         el.btnPrimary.disabled = false;
         el.btnPrimary.textContent = '重试下载';
@@ -591,7 +601,8 @@
     }
 
     async function doCheck() {
-      if (typeof opts.check !== 'function') return;
+      if (destroyed || typeof opts.check !== 'function' || isBusy() || state.status === 'ready') return;
+      offeredVersion = '';
       if (externalMode) {
         try {
           await opts.check();
@@ -602,7 +613,6 @@
         }
         return;
       }
-      if (isBusy()) return;
       var runId = ++activeRunId;
       state.status = 'checking';
       state.latestVersion = '';
@@ -630,6 +640,7 @@
         state.supported = info.supported;
         state.checkedAt = info.checkedAt || new Date().toISOString();
         state.status = info.status || 'up-to-date';
+        if (state.status === 'available' && state.supported) offeredVersion = state.latestVersion;
         state.error = '';
         render();
       } catch (err) {
@@ -647,7 +658,7 @@
     }
 
     async function doDownload() {
-      if (typeof opts.download !== 'function') return;
+      if (typeof opts.download !== 'function' || !canUpgrade() || isBusy() || state.installerPath) return;
       if (externalMode) {
         try {
           await opts.download(state.latestVersion);
@@ -658,7 +669,6 @@
         }
         return;
       }
-      if (isBusy() || !state.latestVersion) return;
       var runId = ++activeRunId;
       state.status = 'downloading';
       state.error = '';
@@ -696,12 +706,14 @@
     }
 
     async function doCancel() {
-      if (typeof opts.cancel !== 'function' || state.status !== 'downloading') return;
+      if (typeof opts.cancel !== 'function' || state.status !== 'downloading' || state.cancelling) return;
+      var runId = activeRunId;
       state.cancelling = true;
       render();
       try {
         await opts.cancel();
       } catch (err) {
+        if (runId !== activeRunId || state.status !== 'downloading') return;
         state.cancelling = false;
         state.error = formatError(err);
         render();
@@ -709,7 +721,7 @@
     }
 
     async function doInstall() {
-      if (typeof opts.install !== 'function' || !state.installerPath || state.status === 'installing') return;
+      if (typeof opts.install !== 'function' || !canUpgrade() || !state.installerPath || isBusy()) return;
       if (externalMode) {
         try {
           await opts.install({ version: state.latestVersion, installerPath: state.installerPath });
@@ -728,6 +740,7 @@
         var result = await opts.install({ version: state.latestVersion, installerPath: state.installerPath });
         if (runId === activeRunId && result && (result.status === 'installed' || result.status === 'service-pending')) {
           state.status = result.status;
+          offeredVersion = '';
           state.installMessage = result.message;
           state.installerPath = '';
           render();
@@ -741,15 +754,22 @@
     }
 
     function open(openOpts) {
+      if (destroyed) return;
       var o = openOpts || {};
       if (!dlg.open) {
         dlg.showModal();
         if (typeof dlg.focus === 'function') dlg.focus({ preventScroll: true });
+        if (!state.savingAutoCheck && opts.autoCheck && typeof opts.autoCheck.read === 'function') {
+          var readId = ++autoCheckReadId;
+          opts.autoCheck.read().then(function (enabled) {
+            if (readId !== autoCheckReadId || !dlg.open) return;
+            state.autoCheck = enabled;
+            renderAutoCheck();
+          }).catch(function () { /* Keep the last known setting if persistence is unavailable. */ });
+        }
       }
       render();
-      var shouldCheck = o.forceCheck || (!externalMode
-        ? (state.status === 'idle' || state.status === 'up-to-date' || state.status === 'no_release' || state.status === 'error')
-        : (state.status === 'idle' || state.status === 'up-to-date' || state.status === 'error'));
+      var shouldCheck = o.forceCheck || ['idle', 'up-to-date', 'no_release', 'error'].includes(state.status);
       if (shouldCheck && !o.skipCheck && !isBusy() && state.status !== 'ready') {
         void doCheck();
       }
@@ -762,7 +782,8 @@
     }
 
     function applyExternalState(raw) {
-      if (!raw || typeof raw !== 'object') return;
+      if (destroyed || !raw || typeof raw !== 'object') return;
+      if (state.status !== (raw.status || 'idle')) ++activeRunId;
       state.status = raw.status || 'idle';
       state.currentVersion = raw.currentVersion || raw.current_version || state.currentVersion;
       state.latestVersion = raw.latestVersion || raw.latest_version || '';
@@ -775,6 +796,10 @@
       state.platform = raw.platform || state.platform;
       state.arch = raw.arch || state.arch;
       state.supported = Boolean(raw.supported);
+      if (state.status !== 'error') {
+        offeredVersion = state.supported && ['available', 'downloading', 'ready', 'installing'].includes(state.status)
+          ? state.latestVersion : '';
+      }
       state.isPackaged = raw.isPackaged;
       state.installerPath = raw.installerPath || raw.installer_path || '';
       state.size = Number(raw.size) || 0;
@@ -804,6 +829,21 @@
       render();
     }
 
+    // A late error from a link or folder must not interrupt a newer operation.
+    async function openTarget(action, value) {
+      if (typeof action !== 'function' || !value || isBusy()) return;
+      var runId = activeRunId;
+      var status = state.status;
+      try {
+        await action(value);
+      } catch (err) {
+        if (runId !== activeRunId || status !== state.status) return;
+        state.error = formatError(err);
+        state.status = 'error';
+        render();
+      }
+    }
+
     // Event bindings
     el.closeX.addEventListener('click', function () { close(); });
     el.btnClose.addEventListener('click', function () { close(); });
@@ -821,36 +861,27 @@
       else if (action === 'install') void doInstall();
     });
     el.btnRelease.addEventListener('click', function () {
-      if (typeof opts.openRelease === 'function' && state.releaseUrl) {
-        Promise.resolve(opts.openRelease(state.releaseUrl)).catch(function (err) {
-          state.error = formatError(err);
-          state.status = 'error';
-          render();
-        });
-      }
+      void openTarget(opts.openRelease, state.releaseUrl);
     });
     el.btnReveal.addEventListener('click', function () {
-      if (typeof opts.revealInstaller === 'function' && state.installerPath) {
-        Promise.resolve(opts.revealInstaller(state.installerPath)).catch(function (err) {
-          state.error = formatError(err);
-          state.status = 'error';
-          render();
-        });
-      }
+      void openTarget(opts.revealInstaller, state.installerPath);
     });
     el.autoCheckInput.addEventListener('change', function () {
       if (!opts.autoCheck || typeof opts.autoCheck.onChange !== 'function') return;
+      ++autoCheckReadId;
       var enabled = el.autoCheckInput.checked;
       state.autoCheck = enabled;
       state.savingAutoCheck = true;
       renderAutoCheck();
       Promise.resolve(opts.autoCheck.onChange(enabled))
         .catch(function (err) {
+          if (destroyed) return;
           state.autoCheck = !enabled;
           state.error = formatError(err);
           render();
         })
         .finally(function () {
+          if (destroyed) return;
           state.savingAutoCheck = false;
           renderAutoCheck();
         });
@@ -875,8 +906,10 @@
       applyExternalState: applyExternalState,
       getState: function () { return Object.assign({}, state); },
       destroy: function () {
+        destroyed = true;
         clearTimeout(startupTimer);
         ++activeRunId;
+        ++autoCheckReadId;
         if (trigger) {
           trigger.removeEventListener('click', open);
           state.status = 'idle';
