@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <?define OldName = "铁路信号进路分析器" ?>
+    <?define OldPublisher = "teee" ?>
+    <?define CleanupComponentGuid = "475a88a9-2a49-43ec-8d40-d94d34118e1a" ?>
+    <?include "$(sys.SOURCEFILEDIR)..\..\..\shared\windows\legacy-shortcut.wxi" ?>
+  </Fragment>
+</Wix>

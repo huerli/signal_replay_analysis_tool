@@ -1,5 +1,12 @@
 {
   "bundle": {
-    "targets": ["msi"]
+    "targets": ["msi"],
+    "windows": {
+      "wix": {
+        "template": "../../shared/windows/msi.wxs",
+        "fragmentPaths": ["windows/legacy-shortcut.wxs"],
+        "componentRefs": ["LegacyShortcutCleanup"]
+      }
+    }
   }
 }
