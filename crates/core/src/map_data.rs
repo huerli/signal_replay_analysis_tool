@@ -5,7 +5,7 @@ use anyhow::{bail, Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +34,8 @@ pub struct StationMapData {
     pub features: Vec<MapFeature>,
     pub signal_adjacent_tracks: HashMap<String, Vec<String>>,
     pub track_switch_requirements: HashMap<String, HashMap<String, i64>>,
+    #[serde(default, skip_serializing)]
+    pub double_slip_companions: HashMap<String, String>,
     pub switch_leg_vectors: HashMap<String, Vec<[f64; 2]>>,
     pub counts: HashMap<String, usize>,
 }
@@ -141,7 +143,7 @@ pub fn parse_wkb(data: &[u8]) -> Vec<Vec<[f64; 2]>> {
     out
 }
 
-fn parse_switch_requirements(switches: &str, positions: &str) -> HashMap<String, i64> {
+fn parse_switch_requirement_sequence(switches: &str, positions: &str) -> Vec<(String, Option<i64>)> {
     let switch_codes: Vec<&str> = switches
         .split(',')
         .map(str::trim)
@@ -153,19 +155,224 @@ fn parse_switch_requirements(switches: &str, positions: &str) -> HashMap<String,
         .filter(|s| !s.is_empty())
         .collect();
     if pos_vals.len() != switch_codes.len() * 2 {
-        return HashMap::new();
+        return Vec::new();
     }
-    let mut reqs = HashMap::new();
-    for (idx, code) in switch_codes.iter().enumerate() {
-        let a = pos_vals[idx * 2];
-        let b = pos_vals[idx * 2 + 1];
-        if (a == "1" && b == "2") || (a == "2" && b == "1") {
-            reqs.insert((*code).to_owned(), 2);
-        } else if (a == "1" && b == "3") || (a == "3" && b == "1") {
-            reqs.insert((*code).to_owned(), 3);
+    switch_codes
+        .iter()
+        .enumerate()
+        .map(|(idx, code)| {
+            let a = pos_vals[idx * 2];
+            let b = pos_vals[idx * 2 + 1];
+            let val = if (a == "1" && b == "2") || (a == "2" && b == "1") {
+                Some(2)
+            } else if (a == "1" && b == "3") || (a == "3" && b == "1") {
+                Some(3)
+            } else {
+                None
+            };
+            ((*code).to_owned(), val)
+        })
+        .collect()
+}
+
+fn parse_switch_requirements(switches: &str, positions: &str) -> HashMap<String, i64> {
+    parse_switch_requirement_sequence(switches, positions)
+        .into_iter()
+        .filter_map(|(code, val)| Some((code, val?)))
+        .collect()
+}
+
+fn switch_yard<'a>(code: &'a str, sw_yard: &'a HashMap<String, String>) -> &'a str {
+    sw_yard
+        .get(code)
+        .map(String::as_str)
+        .unwrap_or_else(|| code.get(..9).unwrap_or(code))
+}
+
+fn extract_double_slips(
+    by_leg: &BTreeMap<String, [BTreeSet<(String, i64)>; 2]>,
+    sw_yard: &HashMap<String, String>,
+    out: &mut HashMap<String, String>,
+) {
+    for a in by_leg.keys() {
+        if out.contains_key(a) {
+            continue;
+        }
+        let legs_a = &by_leg[a];
+        if legs_a[0].is_empty() || legs_a[1].is_empty() {
+            continue;
+        }
+        let yard_a = switch_yard(a, sw_yard);
+        let mut matched: Option<(String, String, String)> = None;
+        'search: for (b, lb) in &legs_a[0] {
+            if b == a || out.contains_key(b) || switch_yard(b, sw_yard) != yard_a {
+                continue;
+            }
+            for (d, ld) in &legs_a[1] {
+                if d == a || d == b || lb != ld || out.contains_key(d) || switch_yard(d, sw_yard) != yard_a {
+                    continue;
+                }
+                let opp_idx = if *lb == 2 { 1 } else { 0 };
+                let Some(b_opp) = by_leg.get(b).map(|legs| &legs[opp_idx]) else {
+                    continue;
+                };
+                let Some(d_opp) = by_leg.get(d).map(|legs| &legs[opp_idx]) else {
+                    continue;
+                };
+                let mut candidates = b_opp.iter().filter_map(|(c, lc)| {
+                    (*lc == 2
+                        && c != a
+                        && c != b
+                        && c != d
+                        && !out.contains_key(c)
+                        && switch_yard(c, sw_yard) == yard_a
+                        && d_opp.contains(&(c.clone(), 3)))
+                    .then_some(c)
+                });
+                if let Some(c) = candidates.next() {
+                    if candidates.next().is_none() {
+                        matched = Some((c.clone(), b.clone(), d.clone()));
+                        break 'search;
+                    }
+                }
+            }
+        }
+        if let Some((c, b, d)) = matched {
+            out.insert(a.clone(), c.clone());
+            out.insert(c, a.clone());
+            out.insert(b.clone(), d.clone());
+            out.insert(d, b);
         }
     }
-    reqs
+}
+
+/// Infer symmetric companion pairs (`A <-> C`, `B <-> D`) for double-slip turnouts
+/// (复式交分道岔) from map topology. Scissors crossovers have opposite leg polarity
+/// (`lb != ld`) and are excluded by the strict `lb == ld, lc1 == 2, lc2 == 3` 4-cycle check.
+pub fn double_slip_companions(db: &Connection, station_code: &str) -> Result<HashMap<String, String>> {
+    let prefix = station_code.get(..7).unwrap_or(station_code);
+    let pattern = format!("{prefix}%");
+    let mut sw_yard = HashMap::new();
+    if table_exists(db, "t_switch_comm")? {
+        let cols = table_columns(db, "t_switch_comm");
+        if cols.contains("code") {
+            let st_sql = if cols.contains("stcode") {
+                "COALESCE(CAST(stcode AS TEXT),'')"
+            } else {
+                "''"
+            };
+            let sql = format!("SELECT COALESCE(code,''), {st_sql} FROM t_switch_comm WHERE stcode LIKE ?1");
+            let mut stmt = db.prepare(&sql)?;
+            let rows = stmt.query_map([&pattern], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (code, st) = row?;
+                if !code.is_empty() {
+                    let yard = if st.is_empty() {
+                        code.get(..9).unwrap_or(&code).to_owned()
+                    } else {
+                        st
+                    };
+                    sw_yard.insert(code, yard);
+                }
+            }
+        }
+    }
+
+    let mut out = HashMap::new();
+
+    // Primary source: physical turnout leg connectivity in `t_switch_loc`.
+    if table_exists(db, "t_switch_loc")? {
+        let cols = table_columns(db, "t_switch_loc");
+        if cols.contains("s_code") && cols.contains("t_code") && cols.contains("location") {
+            let mut track_switches: BTreeMap<String, Vec<(String, i64)>> = BTreeMap::new();
+            let mut stmt = db.prepare(
+                "SELECT COALESCE(s_code,''), COALESCE(t_code,''), CAST(location AS TEXT) \
+                 FROM t_switch_loc WHERE stcode LIKE ?1",
+            )?;
+            let rows = stmt.query_map([&pattern], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (s_code, t_code, loc) = row?;
+                let leg = match loc.trim() {
+                    "2" => 2,
+                    "3" => 3,
+                    _ => continue,
+                };
+                if !s_code.is_empty() && !t_code.is_empty() {
+                    track_switches.entry(t_code).or_default().push((s_code, leg));
+                }
+            }
+            let mut by_leg: BTreeMap<String, [BTreeSet<(String, i64)>; 2]> = BTreeMap::new();
+            for items in track_switches.values() {
+                if let [(s1, l1), (s2, l2)] = items.as_slice() {
+                    if s1 != s2 {
+                        by_leg
+                            .entry(s1.clone())
+                            .or_default()[(*l1 - 2) as usize]
+                            .insert((s2.clone(), *l2));
+                        by_leg
+                            .entry(s2.clone())
+                            .or_default()[(*l2 - 2) as usize]
+                            .insert((s1.clone(), *l1));
+                    }
+                }
+            }
+            extract_double_slips(&by_leg, &sw_yard, &mut out);
+        }
+    }
+
+    // Supplement from `t_track_circuit_comm` for maps with missing or incomplete `t_switch_loc`.
+    if table_exists(db, "t_track_circuit_comm")? {
+        let tc_cols = table_columns(db, "t_track_circuit_comm");
+        if tc_cols.contains("switches") && tc_cols.contains("positions") {
+            let mut edge_pairs: BTreeMap<(String, String), BTreeSet<(i64, i64)>> = BTreeMap::new();
+            let mut stmt = db.prepare(
+                "SELECT COALESCE(switches,''), COALESCE(positions,'') FROM t_track_circuit_comm \
+                 WHERE stcode LIKE ?1 AND COALESCE(switches,'')<>''",
+            )?;
+            let rows = stmt.query_map([&pattern], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (switches, positions) = row?;
+                let seq = parse_switch_requirement_sequence(&switches, &positions);
+                for win in seq.windows(2) {
+                    if let [(s1, Some(v1)), (s2, Some(v2))] = win {
+                        if s1 != s2 {
+                            edge_pairs
+                                .entry((s1.clone(), s2.clone()))
+                                .or_default()
+                                .insert((*v1, *v2));
+                            edge_pairs
+                                .entry((s2.clone(), s1.clone()))
+                                .or_default()
+                                .insert((*v2, *v1));
+                        }
+                    }
+                }
+            }
+            let mut tc_by_leg: BTreeMap<String, [BTreeSet<(String, i64)>; 2]> = BTreeMap::new();
+            for ((s1, s2), pairs) in edge_pairs {
+                if pairs.len() == 1 {
+                    let (v1, v2) = *pairs.iter().next().unwrap();
+                    tc_by_leg
+                        .entry(s1)
+                        .or_default()[(v1 - 2) as usize]
+                        .insert((s2, v2));
+                }
+            }
+            extract_double_slips(&tc_by_leg, &sw_yard, &mut out);
+        }
+    }
+
+    Ok(out)
 }
 
 fn compute_switch_leg_vectors(features: &[MapFeature]) -> HashMap<String, Vec<[f64; 2]>> {
@@ -521,6 +728,7 @@ pub fn load_station_map(map_path: &Path, station_code: &str) -> Result<StationMa
         bail!("地图没有可显示的站场图元，请检查站码 {prefix}");
     }
 
+    let double_slip_companions = double_slip_companions(&db, &prefix)?;
     let switch_leg_vectors = compute_switch_leg_vectors(&features);
 
     Ok(StationMapData {
@@ -530,6 +738,7 @@ pub fn load_station_map(map_path: &Path, station_code: &str) -> Result<StationMa
         features,
         signal_adjacent_tracks,
         track_switch_requirements,
+        double_slip_companions,
         switch_leg_vectors,
         counts,
     })

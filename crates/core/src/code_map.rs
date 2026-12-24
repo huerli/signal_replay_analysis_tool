@@ -121,18 +121,35 @@ pub fn merge(target: &mut CodeMaps, station: &str, entry: &CodeMap) {
 pub fn parse_tdcs(raw: &Value) -> Result<CodeMap> {
     let raw = decoded(raw)?;
     let mut result = CodeMap::new();
+    let mut push_name = |kind: i32, name: &str| {
+        let name = name.trim();
+        if !name.is_empty() {
+            let names = result.entry(kind).or_default();
+            if !names.iter().any(|n| n == name) {
+                names.push(name.into());
+            }
+        }
+    };
     for (key, kind) in [("lightList", 3), ("switchList", 2), ("railwayList", 12)] {
         if let Some(values) = raw[key].as_array() {
             for value in values {
                 if let Some(value) = value.as_str() {
-                    let name = value.split(',').next().unwrap_or_default().trim();
-                    if !name.is_empty() {
-                        let names = result.entry(kind).or_default();
-                        if !names.iter().any(|n| n == name) {
-                            names.push(name.into());
-                        }
-                    }
+                    push_name(kind, value.split(',').next().unwrap_or_default());
                 }
+            }
+        }
+    }
+    if let Some(values) = raw["addSwitch"].as_array() {
+        for value in values {
+            if let Some(value) = value.as_str() {
+                push_name(2, value.split(';').next().unwrap_or_default());
+            }
+        }
+    }
+    if let Some(values) = raw["srcSpecialDict"]["fjSwitchNameList"].as_array() {
+        for value in values {
+            if let Some(value) = value.as_str() {
+                push_name(2, value);
             }
         }
     }

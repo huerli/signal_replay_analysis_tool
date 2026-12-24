@@ -164,6 +164,15 @@ pub struct RouteFramePayload {
     pub route_bounds: Option<[f64; 4]>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BranchMatch {
+    Inactive,
+    Unconstrained,
+    Matched,
+    Partial,
+    Unverified,
+}
+
 #[derive(Default)]
 pub struct ReplaySession {
     pub station_code: String,
@@ -274,6 +283,7 @@ impl ReplaySession {
         };
         session.ingest_analyzed_frames(frames, legacy_csv);
         session.bind_datong_wg_track();
+        session.fill_double_slip_companions();
         session.rebuild_change_timelines();
 
         let mut configured_tracks = Vec::new();
@@ -355,6 +365,86 @@ impl ReplaySession {
             self.snapshots.rail.insert(target.clone(), resolved);
         } else {
             self.snapshots.rail.insert(target.clone(), source);
+        }
+    }
+
+    // Fill missing companion switch states on double-slip turnouts (复式交分道岔)
+    // from their paired switch when the source feed omits addSwitch aliases.
+    fn fill_double_slip_companions(&mut self) {
+        let Some(companions) = self
+            .map_data
+            .as_ref()
+            .map(|m| &m.double_slip_companions)
+            .filter(|m| !m.is_empty())
+        else {
+            return;
+        };
+
+        let is_known_switch = |v: i64| matches!(v, 2 | 3 | 4);
+        let frame_count = self.snapshots.times.len();
+        if frame_count > 0 {
+            let mut updates: Vec<(String, Series<i64>)> = Vec::new();
+            for (sw_code, companion_code) in companions {
+                let Some(comp) = self.snapshots.switch.get(companion_code) else {
+                    continue;
+                };
+                if !comp.intervals().any(|(_, _, v)| is_known_switch(v)) {
+                    continue;
+                }
+                let orig = self.snapshots.switch.get(sw_code);
+                if orig.is_none_or(|s| !s.intervals().any(|(_, _, v)| is_known_switch(v))) {
+                    let mut filled = Series::default();
+                    for (start, end, val) in comp.intervals() {
+                        if is_known_switch(val) {
+                            filled.record_range(start, end, val);
+                        }
+                    }
+                    if filled.intervals().next().is_some() {
+                        updates.push((sw_code.clone(), filled));
+                    }
+                } else if let Some(orig) = orig {
+                    let mut changed = false;
+                    let mut merged = Series::default();
+                    for i in 0..frame_count {
+                        let orig_val = orig.at(i);
+                        if let Some(val) = orig_val.filter(|&v| is_known_switch(v)) {
+                            merged.record(i, val);
+                        } else if let Some(val) = comp.at(i).filter(|&v| is_known_switch(v)) {
+                            merged.record(i, val);
+                            changed = true;
+                        } else if let Some(val) = orig_val {
+                            merged.record(i, val);
+                        }
+                    }
+                    if changed {
+                        updates.push((sw_code.clone(), merged));
+                    }
+                }
+            }
+            for (sw_code, series) in updates {
+                self.snapshots.switch.insert(sw_code, series);
+            }
+        }
+
+        let mut event_updates: Vec<(String, Vec<EventEntry>)> = Vec::new();
+        for (sw_code, companion_code) in companions {
+            if self
+                .switch_events
+                .get(sw_code)
+                .is_some_and(|v| v.iter().any(|e| is_known_switch(e.value)))
+            {
+                continue;
+            }
+            if let Some(events) = self
+                .switch_events
+                .get(companion_code)
+                .filter(|v| v.iter().any(|e| is_known_switch(e.value)))
+            {
+                event_updates.push((sw_code.clone(), events.clone()));
+            }
+        }
+        for (sw_code, events) in event_updates {
+            self.switch_events.insert(sw_code, events);
         }
     }
 
@@ -688,19 +778,21 @@ impl ReplaySession {
         }
     }
 
-    fn track_branch_active(
+    fn track_branch_match(
         &self,
         code: &str,
         time: &str,
         switch_states: Option<&HashMap<String, i64>>,
-    ) -> bool {
+    ) -> BranchMatch {
         let Some(reqs) = self
             .map_data
             .as_ref()
             .and_then(|m| m.track_switch_requirements.get(code))
+            .filter(|r| !r.is_empty())
         else {
-            return true;
+            return BranchMatch::Unconstrained;
         };
+        let mut matched = 0usize;
         for (sw_code, req_val) in reqs {
             let st = if let Some(sw_map) = switch_states {
                 sw_map.get(sw_code).copied()
@@ -709,13 +801,64 @@ impl ReplaySession {
                     .get(sw_code)
                     .and_then(|evs| Self::event_value_at(evs, time).map(|(value, _, _)| value))
             };
-            if let Some(v) = st {
+            if let Some(v) = st.filter(|&v| v != -1) {
                 if v != *req_val {
-                    return false;
+                    return BranchMatch::Inactive;
                 }
+                matched += 1;
             }
         }
-        true
+        if matched == reqs.len() {
+            BranchMatch::Matched
+        } else if matched > 0 {
+            BranchMatch::Partial
+        } else {
+            BranchMatch::Unverified
+        }
+    }
+
+    fn track_circuit_group_key(&self, code: &str) -> Option<(String, String)> {
+        let name = self.feature_by_code.get(code)?.name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let st9 = code.get(..9).unwrap_or(code).to_owned();
+        Some((st9, name.to_owned()))
+    }
+
+    fn filter_active_branches(
+        &self,
+        candidates: Vec<(String, i64)>,
+        time: &str,
+        switch_states: Option<&HashMap<String, i64>>,
+    ) -> Vec<(String, i64)> {
+        let mut evaluated = Vec::with_capacity(candidates.len());
+        let mut verified_groups: HashSet<(String, String)> = HashSet::new();
+        for (code, val) in candidates {
+            let status = self.track_branch_match(&code, time, switch_states);
+            if status == BranchMatch::Inactive {
+                continue;
+            }
+            if matches!(status, BranchMatch::Matched | BranchMatch::Partial) {
+                if let Some(group) = self.track_circuit_group_key(&code) {
+                    verified_groups.insert(group);
+                }
+            }
+            evaluated.push((code, val, status));
+        }
+        evaluated
+            .into_iter()
+            .filter_map(|(code, val, status)| {
+                if status == BranchMatch::Unverified
+                    && self
+                        .track_circuit_group_key(&code)
+                        .is_some_and(|group| verified_groups.contains(&group))
+                {
+                    return None;
+                }
+                Some((code, val))
+            })
+            .collect()
     }
 
     pub fn get_station_frame(&self, index: usize) -> Option<StationFramePayload> {
@@ -786,16 +929,22 @@ impl ReplaySession {
                 }
                 // Derive switch occupancy from active track circuits when unknown
                 let mut sec_occ: HashMap<String, i64> = HashMap::new();
-                for (tc_code, reqs) in &map.track_switch_requirements {
-                    if let Some(&ts) = tracks.get(tc_code) {
-                        if matches!(ts, 0 | 1 | 2)
-                            && self.track_branch_active(tc_code, time, Some(&switches))
-                        {
-                            for sw_code in reqs.keys() {
-                                let prev = sec_occ.get(sw_code).copied();
-                                if prev != Some(1) && (ts != 0 || prev.is_none()) {
-                                    sec_occ.insert(sw_code.clone(), ts);
-                                }
+                let occ_candidates: Vec<(String, i64)> = map
+                    .track_switch_requirements
+                    .keys()
+                    .filter_map(|tc_code| {
+                        let ts = *tracks.get(tc_code)?;
+                        matches!(ts, 0 | 1 | 2).then(|| (tc_code.clone(), ts))
+                    })
+                    .collect();
+                for (tc_code, ts) in
+                    self.filter_active_branches(occ_candidates, time, Some(&switches))
+                {
+                    if let Some(reqs) = map.track_switch_requirements.get(&tc_code) {
+                        for sw_code in reqs.keys() {
+                            let prev = sec_occ.get(sw_code).copied();
+                            if prev != Some(1) && (ts != 0 || prev.is_none()) {
+                                sec_occ.insert(sw_code.clone(), ts);
                             }
                         }
                     }
@@ -809,22 +958,24 @@ impl ReplaySession {
         }
 
         // Filter tracks by branch activity & locomotive depot rule
-        let mut display_tracks = HashMap::new();
-        for (code, raw_val) in &tracks {
-            if !code.starts_with(prefix) {
-                continue;
-            }
-            let Some(val) = self.displayed_track_state(code, Some(*raw_val)) else {
-                continue;
-            };
-            if val == 0 {
-                continue;
-            }
-            if !self.track_branch_active(code, time, if has_raw { Some(&switches) } else { None }) {
-                continue;
-            }
-            display_tracks.insert(code.clone(), val);
-        }
+        let display_candidates: Vec<(String, i64)> = tracks
+            .iter()
+            .filter_map(|(code, raw_val)| {
+                if !code.starts_with(prefix) {
+                    return None;
+                }
+                let val = self.displayed_track_state(code, Some(*raw_val))?;
+                (val != 0).then(|| (code.clone(), val))
+            })
+            .collect();
+        let display_tracks: HashMap<String, i64> = self
+            .filter_active_branches(
+                display_candidates,
+                time,
+                if has_raw { Some(&switches) } else { None },
+            )
+            .into_iter()
+            .collect();
         switches.retain(|k, v| k.starts_with(prefix) && matches!(*v, 2 | 3 | 4 | -1));
 
         // Compute diff vs previous snapshot for info & detail panel
@@ -1449,7 +1600,7 @@ impl ReplaySession {
             let Some(f) = self.feature_by_code.get(code) else {
                 continue;
             };
-            if !self.track_branch_active(code, &target_time, None) {
+            if self.track_branch_match(code, &target_time, None) == BranchMatch::Inactive {
                 continue;
             }
             let evs = self.track_events.get(code).map(Vec::as_slice).unwrap_or(&[]);
@@ -1528,7 +1679,7 @@ impl ReplaySession {
             let Some(f) = self.feature_by_code.get(code) else {
                 continue;
             };
-            if !self.track_branch_active(code, &target_time, None) {
+            if self.track_branch_match(code, &target_time, None) == BranchMatch::Inactive {
                 continue;
             }
             let evs = self.track_events.get(code).map(Vec::as_slice).unwrap_or(&[]);

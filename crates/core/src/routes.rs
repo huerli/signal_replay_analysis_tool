@@ -32,6 +32,7 @@ pub struct Topology {
     edges: Vec<Edge>,
     adj: HashMap<String, Vec<usize>>,
     switch_names: HashMap<String, String>,
+    double_slip_companions: HashMap<String, String>,
 }
 fn cell(row: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<String> {
     Ok(row.get::<_, Option<String>>(i)?.unwrap_or_default())
@@ -60,6 +61,7 @@ impl Topology {
             edges: vec![],
             adj: HashMap::new(),
             switch_names: HashMap::new(),
+            double_slip_companions: crate::map_data::double_slip_companions(&db, station)?,
         };
         let mut stmt = db.prepare("SELECT code,name FROM t_switch_comm WHERE stcode LIKE ?1")?;
         for row in stmt.query_map([&pattern], |r| Ok((cell(r, 0)?, cell(r, 1)?)))? {
@@ -1018,6 +1020,24 @@ impl<'a> SnapshotLookup<'a> {
     }
 }
 
+struct SwitchLookup<'a> {
+    primary: SnapshotLookup<'a>,
+    companion: Option<SnapshotLookup<'a>>,
+}
+impl<'a> SwitchLookup<'a> {
+    fn get(&self, index: usize, station: Option<&str>) -> Option<i64> {
+        let primary = self.primary.get(index, station);
+        if let Some(v) = primary.filter(|v| matches!(v, 2 | 3 | 4)) {
+            return Some(v);
+        }
+        self.companion
+            .as_ref()
+            .and_then(|comp| comp.get(index, station))
+            .filter(|v| matches!(v, 2 | 3 | 4))
+            .or(primary)
+    }
+}
+
 /// Only inputs that can change the path search are part of this key. Track
 /// occupancy and timestamps are deliberately excluded; evidence is rechecked
 /// for each opening, even on a cache hit. The cache belongs to one analysis,
@@ -1111,11 +1131,19 @@ fn infer_routes_with_yard(
         .iter()
         .copied()
         .map(|code| {
-            SnapshotLookup::new(
+            let primary = SnapshotLookup::new(
                 code,
                 format!("switch:{}", topo.switch_names.get(code).unwrap_or(code)),
                 data,
-            )
+            );
+            let companion = topo.double_slip_companions.get(code).map(|comp| {
+                SnapshotLookup::new(
+                    comp,
+                    format!("switch:{}", topo.switch_names.get(comp).unwrap_or(comp)),
+                    data,
+                )
+            });
+            SwitchLookup { primary, companion }
         })
         .collect();
     let mut candidate_cache = CandidateCache::default();
