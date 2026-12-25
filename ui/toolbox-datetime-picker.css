@@ -288,7 +288,29 @@ input.tbd-input:not([data-tbd-icon="none"]) {
   border: 1px solid var(--tbd-border);
   border-radius: 7px;
   background: var(--tbd-surface);
-  scrollbar-width: thin;
+}
+.tbd-time-col::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.tbd-time-col::-webkit-scrollbar-track,
+.tbd-time-col::-webkit-scrollbar-corner {
+  background: transparent;
+}
+.tbd-time-col::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--tbd-muted) 36%, transparent);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+.tbd-time-col::-webkit-scrollbar-thumb:hover {
+  background: var(--tbd-accent);
+  border-width: 1.5px;
+}
+@supports not selector(::-webkit-scrollbar) {
+  .tbd-time-col {
+    scrollbar-width: thin;
+  }
 }
 
 .tbd-time-cell {

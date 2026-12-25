@@ -481,6 +481,39 @@ dialog.tbu-dialog .tbu-hidden {
   line-height: 1.6;
   word-break: break-word;
 }
+dialog.tbu-dialog ::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+dialog.tbu-dialog ::-webkit-scrollbar-track,
+dialog.tbu-dialog ::-webkit-scrollbar-corner {
+  background: transparent;
+}
+dialog.tbu-dialog ::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--tbu-muted) 34%, transparent);
+  border-radius: 999px;
+  border: 3px solid transparent;
+  background-clip: padding-box;
+}
+dialog.tbu-dialog :hover::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--tbu-muted) 54%, transparent);
+  border-width: 2px;
+}
+dialog.tbu-dialog ::-webkit-scrollbar-thumb:hover {
+  background: var(--tbu-accent);
+  border-width: 2px;
+}
+dialog.tbu-dialog ::-webkit-scrollbar-thumb:active {
+  background: var(--tbu-accent-hover);
+  border-width: 2px;
+}
+@supports not selector(::-webkit-scrollbar) {
+  dialog.tbu-dialog .tbu-notes,
+  dialog.tbu-dialog .tbu-notes pre {
+    scrollbar-width: thin;
+    scrollbar-color: var(--tbu-muted) transparent;
+  }
+}
 
 .tbu-notes > :first-child {
   margin-top: 0;
