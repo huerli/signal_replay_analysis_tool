@@ -286,6 +286,26 @@ impl ReplaySession {
         session.fill_double_slip_companions();
         session.rebuild_change_timelines();
 
+        let observed_track_codes: Vec<String> = session
+            .snapshots
+            .rail
+            .keys()
+            .chain(session.track_events.keys())
+            .cloned()
+            .collect();
+        for code in observed_track_codes {
+            if let Some(f) = session.feature_by_code.get(&code) {
+                if f.feature_type == "轨道电路" && !f.name.trim().is_empty() {
+                    let st9 = f.code.get(..9).unwrap_or(&f.code).to_owned();
+                    session
+                        .configured_tracks_by_station
+                        .entry(st9)
+                        .or_default()
+                        .insert(f.name.trim().to_owned());
+                }
+            }
+        }
+
         let mut configured_tracks = Vec::new();
         if let Some(map) = &session.map_data {
             for f in &map.features {
@@ -800,6 +820,10 @@ impl ReplaySession {
                 self.switch_events
                     .get(sw_code)
                     .and_then(|evs| Self::event_value_at(evs, time).map(|(value, _, _)| value))
+                    .or_else(|| {
+                        let idx = self.snapshots.index_at(time)?;
+                        self.snapshots.switch.get(sw_code)?.at(idx)
+                    })
             };
             if let Some(v) = st.filter(|&v| v != -1) {
                 if v != *req_val {
@@ -1187,11 +1211,19 @@ impl ReplaySession {
             .collect()
     }
 
+    fn signal_open_closed_states(source: &str) -> (&'static [i64], &'static [i64]) {
+        if source.eq_ignore_ascii_case("yd") {
+            (&[3], &[4])
+        } else {
+            (&[2, 3, 5, 6, 7, 9, 10, 11, 12, 13], &[1, 4, 8, 14])
+        }
+    }
+
     fn device_cycle_end_time(
         events: &[EventEntry],
         anchor: &str,
         active_states: &[i64],
-        end_state: i64,
+        end_states: &[i64],
     ) -> Option<String> {
         let mut st = None;
         for ev in events {
@@ -1215,7 +1247,7 @@ impl ReplaySession {
         }
         events
             .iter()
-            .find(|ev| ev.time.as_str() > anchor && ev.value == end_state)
+            .find(|ev| ev.time.as_str() > anchor && end_states.contains(&ev.value))
             .map(|ev| ev.time.clone())
     }
 
@@ -1267,9 +1299,10 @@ impl ReplaySession {
         track_codes.extend(Self::split_codes(get("approach_track_circuit_codes")));
 
         let reference = Self::route_reference_time(row);
+        let (sig_open, sig_closed) = Self::signal_open_closed_states(get("signal_source"));
         let mut times = BTreeSet::new();
         for code in &signal_codes {
-            if let Some(evs) = self.signal_events.get(code) {
+            if let Some(evs) = self.signal_events.get(code).filter(|v| !v.is_empty()) {
                 if end_codes.contains(code) {
                     for ev in evs {
                         if ev.time <= reference {
@@ -1278,20 +1311,34 @@ impl ReplaySession {
                     }
                     continue;
                 }
-                let cycle_end = Self::device_cycle_end_time(evs, &reference, &[3], 4);
+                let cycle_end = Self::device_cycle_end_time(evs, &reference, sig_open, sig_closed);
                 for ev in evs {
                     if cycle_end.as_ref().is_none_or(|ce| &ev.time <= ce) {
                         times.insert(ev.time.clone());
                     }
                 }
+            } else if let Some(series) = self.snapshots.signal.get(code) {
+                for (s, e, _) in series.intervals() {
+                    times.insert(self.snapshots.times[s].clone());
+                    if let Some(next) = self.snapshots.times.get(e) {
+                        times.insert(next.clone());
+                    }
+                }
             }
         }
         for code in &track_codes {
-            if let Some(evs) = self.track_events.get(code) {
-                let cycle_end = Self::device_cycle_end_time(evs, &reference, &[1, 2], 0);
+            if let Some(evs) = self.track_events.get(code).filter(|v| !v.is_empty()) {
+                let cycle_end = Self::device_cycle_end_time(evs, &reference, &[1, 2], &[0]);
                 for ev in evs {
                     if cycle_end.as_ref().is_none_or(|ce| &ev.time <= ce) {
                         times.insert(ev.time.clone());
+                    }
+                }
+            } else if let Some(series) = self.snapshots.rail.get(code) {
+                for (s, e, _) in series.intervals() {
+                    times.insert(self.snapshots.times[s].clone());
+                    if let Some(next) = self.snapshots.times.get(e) {
+                        times.insert(next.clone());
                     }
                 }
             }
@@ -1512,6 +1559,7 @@ impl ReplaySession {
 
         let has_raw = !self.snapshots.is_empty();
         let snapshot = self.snapshots.index_at(&target_time);
+        let (sig_open, sig_closed) = Self::signal_open_closed_states(get("signal_source"));
 
         let mut active_signals = HashMap::new();
         for code in &active_signal_set {
@@ -1519,14 +1567,14 @@ impl ReplaySession {
                 && self
                     .signal_events
                     .get(code)
-                    .and_then(|evs| Self::device_cycle_end_time(evs, &reference, &[3], 4))
+                    .and_then(|evs| Self::device_cycle_end_time(evs, &reference, sig_open, sig_closed))
                     .is_some_and(|ce| target_time >= ce);
             let closed_term = end_signals.contains(code)
                 && self
                     .signal_events
                     .get(code)
                     .and_then(|evs| Self::event_state_at(evs, &reference).0)
-                    == Some(4);
+                    .is_some_and(|v| sig_closed.contains(&v));
             if let Some(v) = snapshot.and_then(|i| self.snapshots.signal.get(code)?.at(i)) {
                 active_signals.insert(code.clone(), v);
             } else {
@@ -1596,6 +1644,34 @@ impl ReplaySession {
             }
         };
 
+        let snapshot_track_at = |code: &str, idx_opt: Option<usize>| -> Option<i64> {
+            let i = idx_opt?;
+            if let Some(v) = self
+                .snapshots
+                .rail
+                .get(code)
+                .and_then(|s| s.at(i))
+                .filter(|v| matches!(v, 0 | 1 | 2 | 4))
+            {
+                return Some(v);
+            }
+            let reqs = self
+                .map_data
+                .as_ref()
+                .and_then(|m| m.track_switch_requirements.get(code))?;
+            let states: Vec<i64> = reqs
+                .keys()
+                .filter_map(|sw| self.snapshots.switch_occupy.get(sw)?.at(i))
+                .collect();
+            if states.contains(&1) {
+                Some(1)
+            } else if states.contains(&2) {
+                Some(2)
+            } else {
+                None
+            }
+        };
+
         for code in &path_codes {
             let Some(f) = self.feature_by_code.get(code) else {
                 continue;
@@ -1604,22 +1680,41 @@ impl ReplaySession {
                 continue;
             }
             let evs = self.track_events.get(code).map(Vec::as_slice).unwrap_or(&[]);
-            if let Some(ce) = Self::device_cycle_end_time(evs, &reference, &[1, 2], 0) {
+            if let Some(ce) = Self::device_cycle_end_time(evs, &reference, &[1, 2], &[0]) {
                 if target_time >= ce {
                     extend(f);
                     continue;
                 }
             }
-            let (raw_st, mut src) = Self::event_state_at(evs, &target_time);
+            let (mut raw_st, mut src) = Self::event_state_at(evs, &target_time);
+            if raw_st.is_none() {
+                if let Some(v) = snapshot_track_at(code, snapshot) {
+                    raw_st = Some(v);
+                    src = format!("设备状态快照 {target_time}");
+                }
+            }
             let st = self.displayed_track_state(code, raw_st);
-            let was_occ = evs
+            let mut was_occ = evs
                 .iter()
                 .any(|e| e.value == 1 && e.time.as_str() >= open_time && e.time <= target_time);
+            if !was_occ && evs.is_empty() {
+                if let (Some(open_idx), Some(cur_idx)) =
+                    (self.snapshots.index_at(open_time), snapshot)
+                {
+                    if let Some(series) = self.snapshots.rail.get(code) {
+                        was_occ = series
+                            .intervals()
+                            .any(|(s, e, v)| v == 1 && e > open_idx && s <= cur_idx);
+                    }
+                }
+            }
             let st9 = code.get(..9).unwrap_or(code);
-            let has_tc = self
-                .configured_tracks_by_station
-                .get(st9)
-                .is_some_and(|set| set.contains(&f.name));
+            let has_tc = self.snapshots.rail.contains_key(code)
+                || self.track_events.contains_key(code)
+                || self
+                    .configured_tracks_by_station
+                    .get(st9)
+                    .is_some_and(|set| set.contains(&f.name));
             if !has_tc && st != Some(1) && !was_occ {
                 extend(f);
                 continue;
@@ -1683,11 +1778,28 @@ impl ReplaySession {
                 continue;
             }
             let evs = self.track_events.get(code).map(Vec::as_slice).unwrap_or(&[]);
-            let (raw_st, src) = Self::event_state_at(evs, &target_time);
+            let (mut raw_st, mut src) = Self::event_state_at(evs, &target_time);
+            if raw_st.is_none() {
+                if let Some(v) = snapshot_track_at(code, snapshot) {
+                    raw_st = Some(v);
+                    src = format!("设备状态快照 {target_time}");
+                }
+            }
             let st = self.displayed_track_state(code, raw_st);
-            let was_occ = evs
+            let mut was_occ = evs
                 .iter()
                 .any(|e| e.value == 1 && e.time.as_str() >= open_time && e.time <= target_time);
+            if !was_occ && evs.is_empty() {
+                if let (Some(open_idx), Some(cur_idx)) =
+                    (self.snapshots.index_at(open_time), snapshot)
+                {
+                    if let Some(series) = self.snapshots.rail.get(code) {
+                        was_occ = series
+                            .intervals()
+                            .any(|(s, e, v)| v == 1 && e > open_idx && s <= cur_idx);
+                    }
+                }
+            }
             let (color, width, z, st_name) = if st == Some(1) {
                 ("#e03131", 6.2, 13, "接近区段占用")
             } else if st == Some(2) {
@@ -1720,7 +1832,15 @@ impl ReplaySession {
             extend(f);
             let (sw_state, tooltip) = if f.feature_type == "道岔" {
                 let evs = self.switch_events.get(code).map(Vec::as_slice).unwrap_or(&[]);
-                let (st, src) = Self::event_state_at(evs, &target_time);
+                let (mut st, mut src) = Self::event_state_at(evs, &target_time);
+                if st.is_none() {
+                    if let Some(v) =
+                        snapshot.and_then(|i| self.snapshots.switch.get(code)?.at(i))
+                    {
+                        st = Some(v);
+                        src = format!("设备状态快照 {target_time}");
+                    }
+                }
                 let label = match st {
                     Some(2) => "定位",
                     Some(3) => "反位",
@@ -1746,10 +1866,24 @@ impl ReplaySession {
         for c in &start_codes {
             push_point(c, "#1971c2", 4.0);
         }
-        for c in Self::split_codes(get("via_signal_codes")) {
+        let via_codes: Vec<String> = if !complete_signals.is_empty() {
+            complete_signals
+                .iter()
+                .filter(|c| !start_codes.contains(*c) && !end_signals.contains(*c))
+                .cloned()
+                .collect()
+        } else {
+            Self::split_codes(get("via_signal_codes"))
+        };
+        for c in via_codes {
             push_point(&c, "#15aabf", 3.5);
         }
-        for c in Self::split_codes(get("end_signal_codes")) {
+        let final_end_codes = if !get("complete_end_signal_codes").is_empty() {
+            Self::split_codes(get("complete_end_signal_codes"))
+        } else {
+            Self::split_codes(get("end_signal_codes"))
+        };
+        for c in final_end_codes {
             push_point(&c, "#7048e8", 4.0);
         }
         let sw_codes = Self::split_codes(

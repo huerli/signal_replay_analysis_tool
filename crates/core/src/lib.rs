@@ -312,7 +312,14 @@ fn config(path: &Path, map_devices: &[Value]) -> Result<(Vec<Value>, Vec<DigitPo
         }
         return Ok((devices, points, json!({"yardTables":tables})));
     }
-    let (devices, table) = parse_device_table(&root)?;
+    let (mut devices, table) = parse_device_table(&root)?;
+    if let Some(station) = root["stationCode"].as_str().filter(|s| !s.is_empty()) {
+        for d in &mut devices {
+            if d.get("station").is_none() {
+                d["station"] = json!(station);
+            }
+        }
+    }
     Ok((devices, points, table))
 }
 
@@ -1029,13 +1036,40 @@ pub fn analyze(options: &AnalysisOptions) -> Result<AnalysisResult> {
                 anomalies.push(json!({"category":"conflict","source":path,"line":line,"device":id,"message":"设备表示冲突"}))
             }
         }
-        frames.push(json!({"time":time,"logTime":time,"packetTime":timestamp(p.epoch),"kind":p.kind,"logLine":line,"sourceFile":path,"sourceCode":p.source_code,"sequence":p.sequence,"count":p.count}), mapped);
+        frames.push(
+            json!({
+                "time": time,
+                "logTime": time,
+                "packetTime": timestamp(p.epoch),
+                "kind": p.kind,
+                "sourceFormat": p.source_format,
+                "logLine": line,
+                "sourceFile": path,
+                "sourceCode": p.source_code,
+                "sequence": p.sequence,
+                "count": p.count
+            }),
+            mapped,
+        );
     }
     if frames.is_empty() {
         bail!("所选日志没有可回放帧；仅全量模式需要至少一帧有效全量报文")
     }
     fs::create_dir_all(&options.output_dir)?;
     write_discarded(&options.output_dir, &discarded, &options.logs)?;
+    let mut writer = csv::Writer::from_path(options.output_dir.join("anomalies.csv"))?;
+    writer.write_record(["category", "source", "line", "device", "message"])?;
+    for a in &anomalies {
+        writer.write_record([
+            a["category"].as_str().unwrap_or_default().to_owned(),
+            a["source"].as_str().unwrap_or_default().to_owned(),
+            a["line"].to_string(),
+            a["device"].as_str().unwrap_or_default().to_owned(),
+            a["message"].as_str().unwrap_or_default().to_owned(),
+        ])?;
+    }
+    writer.flush()?;
+    drop(writer);
     let mut result = AnalysisResult {
         summary: json!({"frames":frames.len(),"devices":devices.len(),"anomalies":anomalies.len(),"changes":changes.len(),"source":"rust","deviceMappingAvailable":!devices.is_empty(),"duplicatePolicy":"精确CL01重复去重；相同头/报文时间/完整性编号且短包前缀逐位一致时折叠扩展副本","limitation":if devices.is_empty(){"Digit仅输出原始码位；设备回放需地图类型元数据或映射JSON"}else{""}}),
         frames,
@@ -1123,18 +1157,6 @@ pub fn analyze(options: &AnalysisOptions) -> Result<AnalysisResult> {
             v.to_string(),
             l.to_string(),
             s.map(|s| s.to_string()).unwrap_or_default(),
-        ])?
-    }
-    writer.flush()?;
-    let mut writer = csv::Writer::from_path(options.output_dir.join("anomalies.csv"))?;
-    writer.write_record(["category", "source", "line", "device", "message"])?;
-    for a in anomalies {
-        writer.write_record([
-            a["category"].as_str().unwrap_or_default().to_owned(),
-            a["source"].as_str().unwrap_or_default().to_owned(),
-            a["line"].to_string(),
-            a["device"].as_str().unwrap_or_default().to_owned(),
-            a["message"].as_str().unwrap_or_default().to_owned(),
         ])?
     }
     writer.flush()?;
@@ -1451,7 +1473,14 @@ fn digit_devices(points: &[DigitPoint], metadata: &[Value]) -> Vec<Value> {
                 canonical(r["name"].as_str().unwrap()).starts_with(&(norm.clone() + "-"))
             });
         }
-        out.push(json!({"id":format!("{kind}:{name}"),"name":name,"kind":kind,"refs":refs,"digitMapping":true}));
+        let mut dev = json!({"id":format!("{kind}:{name}"),"name":name,"kind":kind,"refs":refs,"digitMapping":true});
+        if let Some(code) = m["code"].as_str().filter(|s| !s.is_empty()) {
+            dev["code"] = json!(code);
+            if let Some(yard) = code.get(..9).filter(|s| s.bytes().all(|b| b.is_ascii_digit())) {
+                dev["station"] = json!(yard);
+            }
+        }
+        out.push(dev);
     }
     out
 }
