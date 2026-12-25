@@ -1,5 +1,7 @@
 //! Topology-backed route inference and lifecycle reconstruction for snapshots.
 //! Initial snapshots are not movement evidence; unresolved topology never absorbs a real route.
+mod interruptions;
+
 use crate::{
     frames::{DeviceState, Frames, Series},
     AnalysisOptions, AnalysisResult, AnalysisTuning,
@@ -1366,6 +1368,8 @@ struct Attempt {
     frame: usize,
     opened: Moment,
     closed: Option<Moment>,
+    closed_frame: Option<usize>,
+    next_open: Option<Moment>,
     raw: i64,
     initial: bool,
 }
@@ -1399,6 +1403,7 @@ struct RouteRecord {
     entry: bool,
     departure: bool,
     complete_elements: Vec<ElementItem>,
+    interruption: Option<Box<interruptions::Finding>>,
 }
 
 fn key_for(edge: &Edge, station: &str) -> TrackKey {
@@ -1950,9 +1955,9 @@ impl<'a> SnapshotLookup<'a> {
         }
     }
 
-    fn get(&self, index: usize, station: Option<&str>) -> Option<i64> {
+    fn sample(&self, index: usize, station: Option<&str>) -> Option<DeviceState> {
         for series in &self.identities {
-            if let Some(value) = series.at(index).and_then(|s| s.code) {
+            if let Some(value) = series.at(index).filter(|s| s.code.is_some()) {
                 return Some(value);
             }
         }
@@ -1963,7 +1968,11 @@ impl<'a> SnapshotLookup<'a> {
                 return None;
             }
         }
-        self.bare?.at(index)?.code
+        self.bare?.at(index)
+    }
+
+    fn get(&self, index: usize, station: Option<&str>) -> Option<i64> {
+        self.sample(index, station)?.code
     }
 }
 
@@ -2123,6 +2132,7 @@ fn infer_routes_with_yard(
 
     let mut candidate_cache = CandidateCache::default();
     let mut changes: TrackChanges = HashMap::new();
+    let mut traces = HashMap::new();
     for edge in &topo.edges {
         if edge.is_link {
             continue;
@@ -2132,8 +2142,11 @@ fn infer_routes_with_yard(
             continue;
         }
         let mut history = vec![];
+        let mut trace = interruptions::Trace::default();
         let mut previous = None;
-        let unique = tc_name_yards.get(edge.name.as_str()).map_or(true, |ys| ys.len() <= 1);
+        let unique = tc_name_yards
+            .get(edge.name.as_str())
+            .is_none_or(|ys| ys.len() <= 1);
         let mut names = vec![edge.name.as_str()];
         if let Some(alias) = edge.alias_name.as_deref() {
             names.push(alias);
@@ -2143,13 +2156,17 @@ fn infer_routes_with_yard(
             if !matches(i, &edge.code, unique) {
                 continue;
             }
-            if let (Some(time), Some(value)) = (*time, lookup.get(i, None)) {
+            let Some(time) = *time else { continue };
+            let sample = lookup.sample(i, None);
+            trace.observe(i, time, sample);
+            if let Some(value) = sample.and_then(|s| s.code) {
                 if previous != Some(value) {
                     history.push((time, value));
                     previous = Some(value);
                 }
             }
         }
+        traces.insert(key.clone(), trace);
         changes.insert(key, history);
     }
 
@@ -2174,11 +2191,12 @@ fn infer_routes_with_yard(
     }
     occupied.sort();
 
-    let mut attempts = vec![];
+    let mut attempts: Vec<Attempt> = vec![];
     for (si, signal) in topo.signals.iter().enumerate() {
         let unique = sig_name_counts.get(signal.name.as_str()).copied().unwrap_or(0) <= 1;
         let mut pending = None;
         let mut previous = None;
+        let mut continuous = false;
         for (i, frame) in frames.iter().enumerate() {
             if !matches(i, &signal.code, unique) {
                 continue;
@@ -2186,26 +2204,41 @@ fn infer_routes_with_yard(
             let Some(time) = times[i] else {
                 continue;
             };
-            let Some(raw) = signal_lookups[si].get(i, None) else {
+            let sample = signal_lookups[si].sample(i, None);
+            let Some(raw) = sample.and_then(|s| s.code) else {
+                continuous = false;
                 continue;
             };
             let Some(state) = signal_open_state(raw, frame["sourceFormat"].as_str()) else {
+                continuous = false;
                 continue;
             };
+            let known = sample.is_some_and(|s| !s.conflict);
             if state && previous != Some(true) {
+                // Attempts are still grouped by signal here, including openings
+                // that will later be folded into a cascade or a complete route.
+                if let Some(prior) = attempts.last_mut().filter(|a| a.signal == si) {
+                    prior.next_open = Some(time);
+                }
                 pending = Some(attempts.len());
+                continuous = known;
                 attempts.push(Attempt {
                     signal: si,
                     frame: i,
                     opened: time,
                     closed: None,
+                    closed_frame: None,
+                    next_open: None,
                     raw,
                     initial: previous.is_none(),
                 });
             } else if !state {
                 if let Some(pending) = pending.take() {
                     attempts[pending].closed = Some(time);
+                    attempts[pending].closed_frame = (continuous && known).then_some(i);
                 }
+            } else {
+                continuous &= known;
             }
             previous = Some(state);
         }
@@ -2682,7 +2715,7 @@ fn infer_routes_with_yard(
         codes.retain(|c| !c.is_empty());
         row["signal_chain_codes"] = json!(codes.join(","));
 
-        records.push(RouteRecord {
+        let mut record = RouteRecord {
             row,
             attempt: attempt.clone(),
             continuations,
@@ -2700,7 +2733,19 @@ fn infer_routes_with_yard(
             entry,
             departure,
             complete_elements: vec![],
-        });
+            interruption: None,
+        };
+        if !reverse {
+            record.interruption = interruptions::detect(
+                &record,
+                topo,
+                &traces,
+                &signal_lookups[attempt.signal],
+                data,
+            )
+            .map(Box::new);
+        }
+        records.push(record);
     }
 
     finalize_lifecycles(
@@ -2777,6 +2822,18 @@ fn finalize_lifecycles(
 
     // 2. Compute basic-route lifecycle timestamps and differentiated release boundaries.
     for (record, children) in records.iter_mut().zip(&kept_groups) {
+        if let Some(finding) = children
+            .iter()
+            .filter_map(|child| child.interruption.as_ref())
+            .min_by_key(|finding| finding.frame)
+            .filter(|child| {
+                record.interruption.as_ref().is_none_or(|own| child.frame < own.frame)
+            })
+        {
+            let mut finding = finding.clone();
+            finding.segment_id = record.row["route_id"].as_str().unwrap_or_default().to_owned();
+            record.interruption = Some(finding);
+        }
         let mut intervals = vec![(record.attempt.opened, record.attempt.closed)];
         intervals.extend(children.iter().map(|c| (c.attempt.opened, c.attempt.closed)));
 
@@ -3258,6 +3315,12 @@ fn finalize_lifecycles(
 
         let last_seg = segments.last().unwrap();
         append_terminal_elements(topo, last_seg, &mut complete_elements);
+        // Keep the earliest observation once, under the surviving route ID.
+        record.interruption = segments
+            .iter()
+            .filter_map(|segment| segment.interruption.as_ref())
+            .min_by_key(|finding| finding.frame)
+            .cloned();
 
         record.row["complete_route_id"] = record.row["route_id"].clone();
         record.row["complete_route_ids"] = json!(segments
@@ -3364,8 +3427,16 @@ fn finalize_lifecycles(
     records.retain(|record| {
         !complete_subordinates.contains(record.row["route_id"].as_str().unwrap_or_default())
     });
+    let mut reported = HashSet::new();
     for (i, record) in records.iter_mut().enumerate() {
         record.row["route_sequence"] = json!(i + 1);
+        // Two complete routes can reference the same downstream basic route.
+        record
+            .interruption
+            .take_if(|f| !reported.insert(f.segment_id.clone()));
+        if let Some(finding) = &record.interruption {
+            finding.annotate(&mut record.row);
+        }
     }
 }
 
@@ -3400,8 +3471,23 @@ fn export_route_diagnostics(
             "line": frame["logLine"],
             "message": "地图未找到起始信号对应的可用拓扑路径"
         });
+        let index = record.attempt.frame;
+        result.frames.issues.add_range(&issue, index, index + 1);
         issues.push(issue);
     }
+    let mut interruptions = 0;
+    for record in rows {
+        if let Some(finding) = &record.interruption {
+            let issue = finding.issue(&record.row, &result.frames.metadata[finding.frame]);
+            result
+                .frames
+                .issues
+                .add_range(&issue, finding.frame, finding.frame + 1);
+            issues.push(issue);
+            interruptions += 1;
+        }
+    }
+    result.summary["routeInterruptions"] = json!(interruptions);
     let path = options.output_dir.join("anomalies.csv");
     let exists = path.is_file() && std::fs::metadata(&path)?.len() > 0;
     let mut writer = csv::WriterBuilder::new().has_headers(false).from_writer(
@@ -3433,23 +3519,5 @@ fn export_route_diagnostics(
     result.summary["routeAudit"] = json!(issues.len());
     result.summary["anomalies"] =
         json!(result.summary["anomalies"].as_u64().unwrap_or(0) + issues.len() as u64);
-    let mut frames_by_time = HashMap::new();
-    if issues
-        .iter()
-        .any(|issue| issue["time"].as_str().is_some_and(|time| !time.is_empty()))
-    {
-        for (index, frame) in result.frames.metadata.iter().enumerate() {
-            frames_by_time
-                .entry(moment(frame["time"].as_str().unwrap_or_default()))
-                .or_insert(index);
-        }
-    }
-    for issue in &issues {
-        if let Some(time) = issue["time"].as_str().filter(|s| !s.is_empty()) {
-            if let Some(&index) = frames_by_time.get(&moment(time)) {
-                result.frames.issues.add_range(issue, index, index + 1);
-            }
-        }
-    }
     Ok(())
 }

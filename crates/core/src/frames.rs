@@ -181,6 +181,8 @@ pub struct Frames {
     pub(crate) bits: Vec<RawBits>,
     pub(crate) issues: Annotations,
     pub(crate) routes: Annotations,
+    /// First frame after each known packet discontinuity, in replay order.
+    pub(crate) discontinuities: Vec<usize>,
 }
 
 impl Frames {
@@ -190,6 +192,29 @@ impl Frames {
 
     pub fn is_empty(&self) -> bool {
         self.metadata.is_empty()
+    }
+
+    /// Each diagnostic once, irrespective of the number of frames it spans.
+    pub fn diagnostics(&self) -> impl Iterator<Item = &Value> {
+        self.issues.values.iter()
+    }
+
+    /// Unreadable packets have no replay frame. Mark the next sample after
+    /// sorting the input so that an absence cannot be inferred across the gap.
+    pub(crate) fn mark_missing(&mut self, times: Vec<String>) {
+        if times.is_empty() {
+            return;
+        }
+        for time in times {
+            let i = self.metadata.partition_point(|frame| {
+                frame["time"].as_str().unwrap_or_default() < time.as_str()
+            });
+            if i < self.len() {
+                self.discontinuities.push(i);
+            }
+        }
+        self.discontinuities.sort_unstable();
+        self.discontinuities.dedup();
     }
 
     pub(crate) fn push<'a>(

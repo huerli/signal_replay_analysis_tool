@@ -272,6 +272,27 @@ impl ReplaySession {
         session.load_events(&output_dir.join("track_events.csv"), 1);
         session.load_events(&output_dir.join("switch_events.csv"), 2);
         session.load_anomalies(&output_dir.join("anomalies.csv"));
+        // The five-column diagnostics CSV has no event time. Use the original
+        // observation so station replay marks the exact interruption frame.
+        for issue in analyzed_frames
+            .diagnostics()
+            .filter(|v| v["type"] == "route_interruption")
+        {
+            let Some(time) = issue["time"].as_str().filter(|t| !t.is_empty()) else {
+                continue;
+            };
+            session
+                .anomalies_by_time
+                .entry(time.to_owned())
+                .or_default()
+                .push(AnomalyItem {
+                    category: issue["category"].as_str().unwrap_or_default().to_owned(),
+                    object_name: issue["name"].as_str().unwrap_or_default().to_owned(),
+                    source_ip: String::new(),
+                    source_port: String::new(),
+                    detail: issue["message"].as_str().unwrap_or_default().to_owned(),
+                });
+        }
         session.load_frame_times(&output_dir.join("frame_times.csv"));
 
         let csv = output_dir.join("frame_state_maps.csv");

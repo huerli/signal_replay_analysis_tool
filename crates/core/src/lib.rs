@@ -793,6 +793,7 @@ pub fn analyze(options: &AnalysisOptions) -> Result<AnalysisResult> {
     let mut first_record_source = None;
     let mut rejected = vec![];
     let mut packets = vec![];
+    let mut missed = Vec::new();
     let mut anomalies = vec![];
     for path in &options.logs {
         for (line_no, line) in log_lines(path)?.enumerate() {
@@ -863,11 +864,12 @@ pub fn analyze(options: &AnalysisOptions) -> Result<AnalysisResult> {
                 }
                 Err(e) => {
                     let reason = e.to_string();
+                    let time = time_re.find(line).map(|m| m.as_str()).unwrap_or_default();
+                    if !time.is_empty() {
+                        missed.push(time.to_owned());
+                    }
                     rejected.push((
-                        time_re
-                            .find(line)
-                            .map(|m| m.as_str().to_owned())
-                            .unwrap_or_default(),
+                        time.to_owned(),
                         path.display().to_string(),
                         line_no + 1,
                         None,
@@ -994,7 +996,9 @@ pub fn analyze(options: &AnalysisOptions) -> Result<AnalysisResult> {
             .collect()
     };
     let mut discarded = receiver_discarded;
+    let mut unreliable = false;
     for ((time, path, line, p), (keep, issues)) in packets.into_iter().zip(checks) {
+        unreliable |= !issues.is_empty();
         for issue in issues {
             anomalies.push(json!({"category":issue.category,"source":path,"line":line,"message":issue.message}));
         }
@@ -1030,6 +1034,11 @@ pub fn analyze(options: &AnalysisOptions) -> Result<AnalysisResult> {
         if options.full_only && p.kind != "full" {
             continue;
         }
+        // A missed change may leave a stale bit until the next full snapshot.
+        if unreliable {
+            frames.discontinuities.push(frames.len());
+            unreliable = p.kind != "full";
+        }
         let mapped = states(&devices, &bits, &table, baseline);
         for (id, state) in &mapped {
             if state.conflict {
@@ -1052,6 +1061,7 @@ pub fn analyze(options: &AnalysisOptions) -> Result<AnalysisResult> {
             mapped,
         );
     }
+    frames.mark_missing(missed);
     if frames.is_empty() {
         bail!("所选日志没有可回放帧；仅全量模式需要至少一帧有效全量报文")
     }
@@ -1216,6 +1226,7 @@ pub fn analyze_state_logs_with_filter(
     let mut pending = ordered_rows::OrderedRows::new()?;
     let mut stations = HashSet::new();
     let mut errors = vec![];
+    let mut missed = Vec::new();
     let mut found_sources = HashSet::new();
     let mut normalized_mappings = BTreeMap::new();
     let cache = if options.config.is_file() {
@@ -1259,6 +1270,7 @@ pub fn analyze_state_logs_with_filter(
                 }
                 if values.is_empty() {
                     errors.push(format!("{}:{} 无有效状态映射", path.display(), i + 1));
+                    missed.push(time.to_owned());
                     continue;
                 }
             } else {
@@ -1270,6 +1282,7 @@ pub fn analyze_state_logs_with_filter(
                 match decode {
                     Err(e) => {
                         errors.push(format!("{}:{} {e}", path.display(), i + 1));
+                        missed.push(time.to_owned());
                         continue;
                     }
                     Ok(sections) => {
@@ -1288,6 +1301,7 @@ pub fn analyze_state_logs_with_filter(
                         {
                             let names = mapping.get(type_id).map(Vec::as_slice).unwrap_or(&[]);
                             if sections[n].len() != names.len() {
+                                missed.push(time.to_owned());
                                 errors.push(format!(
                                     "{}:{} 码位长度不一致 {}: 帧={}, 码位表={}",
                                     path.display(),
@@ -1331,6 +1345,7 @@ pub fn analyze_state_logs_with_filter(
             }),
         );
     }
+    frames.mark_missing(missed);
     if frames.is_empty() {
         if errors.is_empty() {
             bail!("{}", missing_log_source(&options.source_format, &found_sources));
